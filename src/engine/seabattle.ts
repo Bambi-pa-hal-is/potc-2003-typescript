@@ -1,0 +1,514 @@
+import { bring2Range, Helm, type ShipStats, type Wind } from "./sailing";
+
+/** Cannon fire and a fighting ship, from AIBalls and AICannon in sea_ai.dll and AIBalls.c, AICannon.c, AIShip.c. */
+
+const GRAVITY = 9.81;
+const DISPERSION_DIR = (10 * Math.PI) / 180; // fTempDispersionY
+const DISPERSION_ANG = (5 * Math.PI) / 180; // fTempDispersionX
+
+export interface Gun {
+  /** rCannon.SpeedV0 x ball SpeedV0, in m/s. */
+  speed: number;
+  /** Largest elevation, FireAngMax. */
+  maxAngle: number;
+  reload: number;
+  /** rCannon.DamageMultiply. */
+  multiply: number;
+}
+
+/** A charge, from Goods[] in initGoods.c and the switch in Ship_HullHitEvent. */
+export interface Charge {
+  name: string;
+  /** Index into Goods[]. */
+  good: number;
+  speedV0: number;
+  hull: number;
+  rig: number;
+  crew: number;
+  /** Chance of a serious boom: rand(35) == 17 for round shot. Grapes and knippels never do. */
+  serious: number;
+  /** Chance of starting a fire: rand(30) == 15 for round shot, rand(2) == 1 for bombs. */
+  inflame: number;
+  sound: string;
+}
+
+export const ROUND_SHOT: Charge = { name: "Balls", good: 0, speedV0: 1, hull: 10, rig: 5, crew: 0.25, serious: 1 / 36, inflame: 1 / 31, sound: "ball2bort" };
+
+/** The rules Ship_HullHitEvent keeps per ball type. */
+export const CHARGE_RULES: Record<string, { serious: number; inflame: number; sound: string }> = {
+  balls: { serious: 1 / 36, inflame: 1 / 31, sound: "ball2bort" },
+  grapes: { serious: 0, inflame: 0, sound: "grapes2bort" },
+  knippels: { serious: 0, inflame: 0, sound: "knippel2bort" },
+  bombs: { serious: 1 / 21, inflame: 1 / 3, sound: "bomb2bort" },
+};
+
+/** Ship_HullHitEvent: a ball only lights a fire place within this of where it struck. */
+const FIRE_REACH = 4;
+
+/** One burning fire place. */
+export interface Fire {
+  place: number;
+  /** Seconds until the next Ship_FireDamage, starting with the iRandStartTime before the first. */
+  next: number;
+  /** fTotalFireTime: how much longer it burns. */
+  left: number;
+}
+
+/** AIBalls.SpeedMultiply: the engine runs a ball's clock three times faster than the game's. */
+export const BALL_TIME_SCALE = 3;
+
+/** A 12 pounder with round shot: fire range 350 m at FireAngMax 0.6. */
+export const CANNON_12: Gun = {
+  speed: Math.sqrt((350 * GRAVITY) / Math.sin(1.2)),
+  maxAngle: 0.6,
+  reload: 12,
+  multiply: 1,
+};
+
+/** Cannon_GetRechargeTime, for a full crew. cannons is the skill, 0..10. */
+export function reloadTime(gun: Gun, cannons: number): number {
+  return gun.reload - (cannons / 10) * (gun.reload / 2);
+}
+
+/** The elevation that drops a ball at this distance on level water. */
+export function aimAngle(gun: Gun, distance: number, charge: Charge = ROUND_SHOT): number {
+  const speed = gun.speed * charge.speedV0;
+  const s = (distance * GRAVITY) / (speed * speed);
+  return Math.min(gun.maxAngle, 0.5 * Math.asin(Math.min(1, s)));
+}
+
+/** Cannon_RecalculateParameters: lighter loads leave slower, so the range goes with the square. */
+export function maxRange(gun: Gun, charge: Charge = ROUND_SHOT): number {
+  const speed = gun.speed * charge.speedV0;
+  return (speed * speed * Math.sin(gun.maxAngle * 2)) / GRAVITY;
+}
+
+export class Ball {
+  x: number;
+  y: number;
+  z: number;
+  time = 0;
+  /** The ship whose sails it has gone through: a ball tears canvas and flies on. */
+  holed: Warship | null = null;
+  private readonly cos: number;
+  private readonly sin: number;
+
+  constructor(
+    readonly fromX: number,
+    readonly fromY: number,
+    readonly fromZ: number,
+    readonly yaw: number,
+    readonly angle: number,
+    readonly speed: number,
+    readonly owner: Warship,
+    readonly charge: Charge = ROUND_SHOT,
+  ) {
+    this.x = fromX;
+    this.y = fromY;
+    this.z = fromZ;
+    this.cos = Math.cos(angle);
+    this.sin = Math.sin(angle);
+  }
+
+  step(dt: number): void {
+    this.time += dt;
+    const out = this.speed * this.time * this.cos;
+    this.y = this.fromY + this.speed * this.time * this.sin - (GRAVITY * this.time * this.time) / 2;
+    this.x = this.fromX + Math.sin(this.yaw) * out;
+    this.z = this.fromZ + Math.cos(this.yaw) * out;
+  }
+}
+
+export type Side = -1 | 1; // port, starboard
+
+export interface ShipClass {
+  model: string;
+  stats: ShipStats;
+  hp: number;
+  /** Cannons on each broadside. */
+  broadside: number;
+  length: number;
+  beam: number;
+  /** ShipsTypes[].Weight, which shares out a collision. */
+  weight?: number;
+  /** ShipsTypes[].Class: 1 is the largest. */
+  rating?: number;
+  /** Index into ShipsTypes. */
+  typeIndex?: number;
+}
+
+const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+
+/** Ship_UpdatePerks' TmpPerks that change a fight: the captain's, as CheckOfficersPerk finds them. */
+export interface SeaPerks {
+  HullDamageUp?: boolean;
+  CannonProfessional?: boolean;
+  CriticalShoot?: boolean;
+  CrewDamageUp?: boolean;
+  BasicBattleState?: boolean;
+  AdvancedBattleState?: boolean;
+  ShipDefenseProfessional?: boolean;
+  /** Cannon_GetRechargeTime: FastReload takes a fifth off, ImmediateReload while it runs half. */
+  FastReload?: boolean;
+  ImmediateReload?: boolean;
+  /** Cannon_RecalculateParameters: SpeedV0 a sixth and a bit faster, and so further. */
+  LongRangeShoot?: boolean;
+}
+
+export class Warship {
+  /** The captain's fighting perks. */
+  perks: SeaPerks = {};
+  /** Developer aid, not in the original: nothing lowers her hull, sails or crew, and she cannot sink. */
+  invulnerable = false;
+  private hull = 0;
+  private sails = 0;
+  private men = 0;
+  private goingDown = false;
+  get hp(): number {
+    return this.hull;
+  }
+  set hp(v: number) {
+    this.hull = this.invulnerable ? Math.max(v, this.hull) : v;
+  }
+  get sinking(): boolean {
+    return this.goingDown;
+  }
+  set sinking(v: boolean) {
+    this.goingDown = v && !this.invulnerable;
+  }
+  /** Seconds until each broadside can fire: port, starboard. */
+  readonly loaded: [number, number] = [0, 0];
+  charge: Charge = ROUND_SHOT;
+  /** Ship.Crew.Quantity. Kept as a float, as Ship_ApplyCrewHitpoints does. */
+  get crew(): number {
+    return this.men;
+  }
+  set crew(v: number) {
+    this.men = this.invulnerable ? Math.max(v, this.men) : v;
+  }
+  /** Ship.SP. */
+  get sp(): number {
+    return this.sails;
+  }
+  set sp(v: number) {
+    this.sails = this.invulnerable ? Math.max(v, this.sails) : v;
+  }
+  /** The model's height above the waterline: balls this high go through the rig. */
+  rigHeight = 0;
+  /** The model's width: square sails reach well past the hull. */
+  rigWidth = 0;
+  /** The "fireplace" labels, in ship space: x across, y up, z along. */
+  firePlaces: { x: number; y: number; z: number }[] = [];
+  readonly fires: Fire[] = [];
+
+  constructor(
+    readonly helm: Helm,
+    readonly type: ShipClass,
+    hp: number,
+    readonly gun: Gun,
+    readonly accuracy: number,
+    readonly cannons: number,
+    readonly fit: { crew: number; minCrew: number; sp: number; maxSp: number; defence: number; repair?: number } = { crew: 100, minCrew: 100, sp: 100, maxSp: 100, defence: 0 },
+  ) {
+    this.hp = hp;
+    this.crew = fit.crew;
+    this.sp = fit.sp;
+    this.applyFit();
+  }
+
+  /** Crew.MinRatio: a quarter of the minimum crew can barely work the ship. */
+  get crewRatio(): number {
+    return bring2Range(0, 1, this.fit.minCrew * 0.25, this.fit.minCrew, this.crew);
+  }
+
+  private applyFit(): void {
+    this.helm.rigging = this.fit.maxSp > 0 ? this.sp / this.fit.maxSp : 1;
+    this.helm.people = bring2Range(0.2, 1, 0, 1, this.crewRatio);
+  }
+
+  /** Ship_ChangeCharge: AI_MESSAGE_CANNON_RELOAD empties the guns, and both sides load the new charge. */
+  changeCharge(charge: Charge): void {
+    this.charge = charge;
+    const time = this.reloadSeconds();
+    this.loaded[0] = time;
+    this.loaded[1] = time;
+  }
+
+  /** Cannon_GetRechargeTime: up to four times as long with too few hands. */
+  /** The charge as it leaves the gun: LongRangeShoot's faster ball is aimed and ranged for. */
+  get shot(): Charge {
+    return this.perks.LongRangeShoot ? { ...this.charge, speedV0: this.charge.speedV0 * 1.15 } : this.charge;
+  }
+
+  reloadSeconds(): number {
+    const perk = (this.perks.FastReload ? 0.8 : 1) * (this.perks.ImmediateReload ? 0.5 : 1);
+    return reloadTime(this.gun, this.cannons) * (4 + (1 - 4) * this.crewRatio) * perk;
+  }
+
+  /** Ship_ApplyCrewHitpoints: the Defence skill takes up to 80% off. */
+  private loseCrew(amount: number): void {
+    const after = this.crew - amount * bring2Range(1, 0.2, 0, 1, this.fit.defence);
+    this.crew = Math.max(after, this.fit.minCrew * 0.05, 1);
+    this.applyFit();
+  }
+
+  /** ProcessSailDamage: GetRigDamage is the ball's DamageRig. Cannon size does not come into it. */
+  sailHit(charge: Charge): void {
+    this.sp = Math.max(0, this.sp - charge.rig);
+    this.applyFit();
+  }
+
+  private slot(side: Side): 0 | 1 {
+    return side < 0 ? 0 : 1;
+  }
+
+  ready(side: Side): boolean {
+    return !this.sinking && this.loaded[this.slot(side)] <= 0;
+  }
+
+  reloading(dt: number): void {
+    this.loaded[0] = Math.max(0, this.loaded[0] - dt);
+    this.loaded[1] = Math.max(0, this.loaded[1] - dt);
+  }
+
+  /** A whole broadside, spread along the hull, each ball with Ball_AddBall's scatter. */
+  fire(side: Side, distance: number, random: () => number = Math.random): Ball[] {
+    const { helm, type, gun } = this;
+    const out: Ball[] = [];
+    const fromSkill = 1.2 - this.accuracy / 10;
+    const spread = bring2Range(0.5, 1.2, 0.2, 1.2, fromSkill);
+    const shot = this.shot;
+    const aim = aimAngle(gun, distance, shot);
+    const flight = gun.speed * shot.speedV0;
+    const fx = Math.sin(helm.yaw);
+    const fz = Math.cos(helm.yaw);
+    for (let i = 0; i < type.broadside; i++) {
+      const along = ((i + 0.5) / type.broadside - 0.5) * type.length * 1.3;
+      const x = helm.x + fx * along + fz * side * type.beam;
+      const z = helm.z + fz * along - fx * side * type.beam;
+      const yaw = helm.yaw + (side * Math.PI) / 2 + spread * DISPERSION_DIR * (random() - 0.5);
+      const speed = flight + fromSkill * (10 * DISPERSION_DIR) * (random() - 0.5);
+      const angle = aim + fromSkill * DISPERSION_ANG * (random() - 0.5);
+      out.push(new Ball(x, 2, z, yaw, angle, speed, this, this.charge));
+    }
+    this.loaded[this.slot(side)] = this.reloadSeconds();
+    return out;
+  }
+
+  /** Whether a point is inside the hull. */
+  contains(x: number, y: number, z: number): boolean {
+    const { helm, type } = this;
+    if (y > 8 || y < -1) return false;
+    const dx = x - helm.x;
+    const dz = z - helm.z;
+    const along = dx * Math.sin(helm.yaw) + dz * Math.cos(helm.yaw);
+    const across = dx * Math.cos(helm.yaw) - dz * Math.sin(helm.yaw);
+    return Math.abs(along) < type.length && Math.abs(across) < type.beam;
+  }
+
+  /** Ship_GetTotalFireTime: 5 seconds for a full Repair skill, 35 for none. */
+  fireTime(): number {
+    return 5 + 3 * (10 - Math.trunc((this.fit.repair ?? 0) * 10));
+  }
+
+  /**
+   * Ship_HullHitEvent's bInflame. ship.dll measures to the nearest fire place not already alight, so a
+   * hit next to a burning one lights nothing new unless another is in reach.
+   */
+  inflame(x: number, y: number, z: number, charge: Charge, random: () => number = Math.random): boolean {
+    if (random() >= charge.inflame) return false;
+    const { helm } = this;
+    const dx = x - helm.x;
+    const dz = z - helm.z;
+    const across = dx * Math.cos(helm.yaw) - dz * Math.sin(helm.yaw);
+    const along = dx * Math.sin(helm.yaw) + dz * Math.cos(helm.yaw);
+    let best = -1;
+    let bestDistance = Infinity;
+    this.firePlaces.forEach((p, i) => {
+      if (this.fires.some((f) => f.place === i)) return;
+      const d = Math.hypot(p.x - across, p.y - y, p.z - along);
+      if (d < bestDistance) {
+        bestDistance = d;
+        best = i;
+      }
+    });
+    if (best < 0 || bestDistance >= FIRE_REACH) return false;
+    this.fires.push({ place: best, next: random(), left: this.fireTime() });
+    return true;
+  }
+
+  /** Ship_FireDamage for each fire: a class's worth of hull every second to second and a half. */
+  burn(dt: number, random: () => number = Math.random): void {
+    for (let i = this.fires.length - 1; i >= 0; i--) {
+      const fire = this.fires[i];
+      fire.next -= dt;
+      if (fire.next > 0) continue;
+      this.hp = Math.max(0, this.hp - (8 - (this.type.rating ?? 6)) * (0.5 + random() * 0.5));
+      const wait = 1 + random() * 0.5;
+      fire.left -= wait;
+      fire.next = wait;
+      if (fire.left <= 0) this.fires.splice(i, 1);
+    }
+    if (this.hp <= 0) {
+      this.sinking = true;
+      this.fires.length = 0;
+    }
+  }
+
+  /** Where each fire is in the world, with y above the ship's waterline. */
+  burning(): { x: number; y: number; z: number }[] {
+    const { helm } = this;
+    const fx = Math.sin(helm.yaw);
+    const fz = Math.cos(helm.yaw);
+    return this.fires.map((f) => {
+      const p = this.firePlaces[f.place];
+      return { x: helm.x + fz * p.x + fx * p.z, y: p.y, z: helm.z - fx * p.x + fz * p.z };
+    });
+  }
+
+  /** Whether a point is up in the rig, over the hull. */
+  inRigging(x: number, y: number, z: number): boolean {
+    const { helm, type } = this;
+    if (y <= 8 || y > this.rigHeight) return false;
+    const dx = x - helm.x;
+    const dz = z - helm.z;
+    const along = dx * Math.sin(helm.yaw) + dz * Math.cos(helm.yaw);
+    const across = dx * Math.cos(helm.yaw) - dz * Math.sin(helm.yaw);
+    return Math.abs(along) < type.length && Math.abs(across) < this.rigWidth / 2;
+  }
+
+  /** Ship_HullHitEvent: a serious boom does four to six times the damage and doubles the crew hurt. */
+  hit(gun: Gun, charge: Charge = ROUND_SHOT, random: () => number = Math.random, by: SeaPerks = {}): { damage: number; serious: boolean } {
+    // Ship_HullHitEvent: CriticalShoot adds one in twenty, CannonProfessional one in ten, and ShipDefenseProfessional
+    // takes them all away.
+    let serious = (!!by.CriticalShoot && random() < 1 / 20) || (!!by.CannonProfessional && random() < 1 / 10);
+    serious = random() < charge.serious || serious;
+    if (this.perks.ShipDefenseProfessional) serious = false;
+    // Ship_ApplyHullHitpoints: the shooter's HullDamageUp or CannonProfessional, and our BattleState or defence.
+    const plus = by.CannonProfessional ? 0.3 : by.HullDamageUp ? 0.15 : 0;
+    const minus = this.perks.ShipDefenseProfessional ? 0.4 : this.perks.AdvancedBattleState ? 0.25 : this.perks.BasicBattleState ? 0.15 : 0;
+    const damage = gun.multiply * charge.hull * (serious ? 4 + random() * 2 : 1) * (1 + plus - minus);
+    this.hp = Math.max(0, this.hp - damage);
+    if (this.hp <= 0) this.sinking = true;
+    const crew = charge.crew * gun.multiply * (by.CrewDamageUp ? 1.15 : 1) * (serious ? 2 : 1);
+    if (serious) this.loseCrew(crew * 1.5);
+    this.loseCrew(crew);
+    return { damage, serious };
+  }
+
+  /** Which broadside faces a point, and how far off its line it is. */
+  bearing(x: number, z: number): { side: Side; off: number; distance: number } {
+    const { helm } = this;
+    const to = Math.atan2(x - helm.x, z - helm.z);
+    const relative = wrap(to - helm.yaw);
+    const side: Side = relative < 0 ? -1 : 1;
+    return { side, off: Math.abs(wrap(relative - (side * Math.PI) / 2)), distance: Math.hypot(x - helm.x, z - helm.z) };
+  }
+}
+
+const BROADSIDE_RANGE = 180;
+const FIRE_ARC = 0.25;
+
+/** AIShip's attack task, kept simple: close in, turn side on, and fire when the guns bear. */
+export function fightOrders(ship: Warship, target: Warship): { rudder: number; fire: Side | null; distance: number } {
+  const { helm } = ship;
+  const { x, z } = target.helm;
+  const { side, off, distance } = ship.bearing(x, z);
+  const to = Math.atan2(x - helm.x, z - helm.z);
+  const heading = distance > BROADSIDE_RANGE ? to : to - (side * Math.PI) / 2;
+  const turn = wrap(heading - helm.yaw);
+  const rudder = Math.abs(turn) < 0.05 ? 0 : Math.sign(turn);
+  const inRange = distance < maxRange(ship.gun, ship.shot) * 0.9;
+  return { rudder, fire: inRange && off < FIRE_ARC && ship.ready(side) ? side : null, distance };
+}
+
+/** A trade group's way of fighting: away, with a shot astern or abeam if the guns happen to bear. */
+export function fleeOrders(ship: Warship, target: Warship): { rudder: number; fire: Side | null; distance: number } {
+  const { helm } = ship;
+  const { side, off, distance } = ship.bearing(target.helm.x, target.helm.z);
+  const away = Math.atan2(helm.x - target.helm.x, helm.z - target.helm.z);
+  const turn = wrap(away - helm.yaw);
+  const inRange = distance < maxRange(ship.gun, ship.shot) * 0.9;
+  return { rudder: Math.abs(turn) < 0.05 ? 0 : Math.sign(turn), fire: inRange && off < FIRE_ARC && ship.ready(side) ? side : null, distance };
+}
+
+/** How the two hull boxes overlap, along the axis that parts them soonest, pointing from a to b. */
+function hullOverlap(a: Warship, b: Warship): { depth: number; x: number; z: number; reach: number } | null {
+  const box = (s: Warship) => ({ fx: Math.sin(s.helm.yaw), fz: Math.cos(s.helm.yaw), length: s.type.length, beam: s.type.beam });
+  const A = box(a);
+  const B = box(b);
+  const span = (s: typeof A, x: number, z: number) => s.length * Math.abs(s.fx * x + s.fz * z) + s.beam * Math.abs(s.fz * x - s.fx * z);
+  const dx = b.helm.x - a.helm.x;
+  const dz = b.helm.z - a.helm.z;
+  let best: { depth: number; x: number; z: number; reach: number } | null = null;
+  for (const [x, z] of [[A.fx, A.fz], [A.fz, -A.fx], [B.fx, B.fz], [B.fz, -B.fx]]) {
+    const along = dx * x + dz * z;
+    const reach = span(A, x, z);
+    const depth = reach + span(B, x, z) - Math.abs(along);
+    if (depth <= 0) return null;
+    if (!best || depth < best.depth) best = { depth, x: along < 0 ? -x : x, z: along < 0 ? -z : z, reach };
+  }
+  return best;
+}
+
+export interface ShipTouch {
+  /** Knots the ships run into each other at, and how much of the blow goes along the hull, 0..1. */
+  power: number;
+  slide: number;
+  x: number;
+  z: number;
+}
+
+/**
+ * TOUCH::Collide and Ship_Ship2ShipCollision: hull damage of (1 - slide) x power x 20, with the blow shared
+ * by weight so the lighter ship takes more, then the push and the spin. touch.dll works on the hulls'
+ * contours; this works on the boxes the balls already use. Masts are untouched: no module sends ShpMastDamage.
+ */
+export function ramShips(a: Warship, b: Warship): ShipTouch | null {
+  const hit = hullOverlap(a, b);
+  if (!hit) return null;
+  const ha = a.helm;
+  const hb = b.helm;
+  const weightA = a.type.weight ?? 1;
+  const weightB = b.type.weight ?? 1;
+  const biased = (weightB - weightA) / (2 * Math.max(weightA, weightB, 1));
+  const shareA = biased + 0.5;
+  const shareB = 0.5 - biased;
+  ha.x -= hit.x * hit.depth * shareA;
+  ha.z -= hit.z * hit.depth * shareA;
+  hb.x += hit.x * hit.depth * shareB;
+  hb.z += hit.z * hit.depth * shareB;
+  // On a's side of the overlap, halfway along it between the two centres.
+  const beside = ((hb.x - ha.x) * hit.z - (hb.z - ha.z) * hit.x) / 2;
+  const x = ha.x + hit.x * hit.reach + hit.z * beside;
+  const z = ha.z + hit.z * hit.reach - hit.x * beside;
+
+  const faceA = Math.sin(ha.yaw) * hit.x + Math.cos(ha.yaw) * hit.z;
+  const faceB = Math.sin(hb.yaw) * hit.x + Math.cos(hb.yaw) * hit.z;
+  const vx = Math.sin(ha.yaw) * ha.speed - Math.sin(hb.yaw) * hb.speed;
+  const vz = Math.cos(ha.yaw) * ha.speed - Math.cos(hb.yaw) * hb.speed;
+  const power = Math.hypot(vx, vz);
+  const closing = vx * hit.x + vz * hit.z;
+  if (closing <= 0) return { power: 0, slide: 1, x, z }; // already parting: only the push
+  const slide = 1 - closing / power;
+  for (const [ship, share, face] of [[a, shareA, faceA], [b, shareB, -faceB]] as const) {
+    const hurt = (1 - slide) * power * share * 20;
+    ship.hp = Math.max(0, ship.hp - hurt);
+    if (ship.hp <= 0) ship.sinking = true;
+    const h = ship.helm;
+    h.speed -= closing * share * face;
+    // Struck forward of the middle on one side, she swings one way; the other way round, the other.
+    const dx = x - h.x;
+    const dz = z - h.z;
+    const along = dx * Math.sin(h.yaw) + dz * Math.cos(h.yaw);
+    const across = dx * Math.cos(h.yaw) - dz * Math.sin(h.yaw);
+    const off = Math.max(0, Math.min(1, 1.1 - Math.abs(along) / Math.hypot(along, across || 1)));
+    h.rotate += (along * across < 0 ? 1 : -1) * off * power * share * 0.02;
+  }
+  return { power, slide, x, z };
+}
+
+export function sail(ship: Warship, rudder: number, dt: number, wind: Wind): void {
+  ship.helm.step(dt, rudder, wind);
+  ship.reloading(dt);
+}

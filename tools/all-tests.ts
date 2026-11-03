@@ -1,0 +1,86 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import path from "node:path";
+
+/**
+ * Every check, one after another, with the browser tests in real Chrome windows to watch. It starts the dev server if
+ * none is running, carries on past a failure so all of it gets seen, and ends with a table.
+ *
+ *   npm run all-test               everything except test:input
+ *   npm run all-test -- --input    test:input as well, which takes over the mouse and keyboard
+ *   npm run all-test -- --quick    without the sweep through every location
+ */
+const root = path.resolve(import.meta.dirname, "..");
+const SERVER = "http://127.0.0.1:5180/";
+const args = process.argv.slice(2);
+
+interface Step {
+  name: string;
+  command: string;
+  /** Wants the dev server. */
+  browser?: boolean;
+}
+
+const steps: Step[] = [
+  { name: "Types", command: "npx tsc --noEmit" },
+  { name: "Unit tests", command: "npx vitest run --reporter=verbose" },
+  { name: "Shaders", command: "npx tsx tools/check-shaders.ts" },
+  { name: "Scripts parse", command: "npx tsx tools/audit-scripts.ts" },
+  { name: "Assets parse", command: "npx tsx tools/audit-assets.ts" },
+  { name: "Game boots", command: "npx tsx tools/audit-boot.ts" },
+  { name: "Shops and chests", command: "npx tsx tools/shop-test.ts shots --show", browser: true },
+  { name: "World map and sea", command: "npx tsx tools/map-test.ts shots --show", browser: true },
+  { name: "Talking and fighting", command: "npx tsx tools/play-test.ts shots --show", browser: true },
+  { name: "The opening tutorial", command: "npx tsx tools/tutorial-test.ts shots --show", browser: true },
+  { name: "Quest ships at sea", command: "npx tsx tools/quest-sea-test.ts shots --show", browser: true },
+  { name: "Quest fights", command: "npx tsx tools/group-test.ts --show", browser: true },
+  { name: "Taking a fort", command: "npx tsx tools/fort-test.ts --show", browser: true },
+  { name: "Land encounters", command: "npx tsx tools/fantom-test.ts --show", browser: true },
+  { name: "A battle met on the map", command: "npx tsx tools/battle-test.ts --show", browser: true },
+  { name: "The command menus", command: "npx tsx tools/command-test.ts shots --show", browser: true },
+];
+if (!args.includes("--quick")) steps.push({ name: "Every location", command: "npx tsx tools/shot.ts shots --sweep --show", browser: true });
+if (args.includes("--input")) steps.push({ name: "Real mouse and keys", command: "npx tsx tools/input-test.ts", browser: true });
+
+const serving = async () => {
+  try {
+    return (await fetch(SERVER, { signal: AbortSignal.timeout(2000) })).ok;
+  } catch {
+    return false;
+  }
+};
+
+function run(command: string): Promise<number> {
+  return new Promise((done) => {
+    const child = spawn(command, { cwd: root, shell: true, stdio: "inherit" });
+    child.on("close", (code) => done(code ?? 1));
+    child.on("error", () => done(1));
+  });
+}
+
+let server: ChildProcess | null = null;
+if (steps.some((s) => s.browser) && !(await serving())) {
+  console.log("Starting the dev server");
+  server = spawn("npx vite --logLevel warn", { cwd: root, shell: true, stdio: "ignore" });
+  for (let i = 0; i < 40 && !(await serving()); i++) await new Promise((wait) => setTimeout(wait, 500));
+}
+
+const results: { name: string; ok: boolean; seconds: number }[] = [];
+for (const [i, step] of steps.entries()) {
+  console.log(`\n=== ${i + 1}/${steps.length}  ${step.name} ===`);
+  const start = performance.now();
+  const code = await run(step.command);
+  results.push({ name: step.name, ok: code === 0, seconds: (performance.now() - start) / 1000 });
+}
+
+if (server?.pid) {
+  // Through the shell's whole tree on Windows, or vite outlives it and holds the port.
+  if (process.platform === "win32") spawn("taskkill", ["/pid", String(server.pid), "/T", "/F"], { stdio: "ignore" });
+  else server.kill();
+}
+
+console.log("\n=== Results ===");
+for (const r of results) console.log(`${r.ok ? "pass" : "FAIL"}  ${r.name.padEnd(24)} ${r.seconds.toFixed(0).padStart(5)} s`);
+const failed = results.filter((r) => !r.ok).length;
+console.log(failed ? `\n${failed} of ${results.length} failed` : `\nAll ${results.length} passed`);
+if (!args.includes("--input")) console.log("test:input was left out, as it takes the mouse: add -- --input to include it");
+process.exit(failed ? 1 : 0);

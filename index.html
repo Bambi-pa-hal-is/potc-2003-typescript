@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pirates of the Caribbean</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: Georgia, "Times New Roman", serif; color: #f2e6c9; }
+      #view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+      #crosshair { position: fixed; left: 50%; top: 50%; width: 4px; height: 4px; margin: -2px; border-radius: 50%; background: #f2e6c9b0; pointer-events: none; }
+      #ui { position: fixed; inset: 0; width: 100%; height: 100%; display: block; pointer-events: none; }
+      #ui.active { pointer-events: auto; }
+      #head { position: fixed; pointer-events: none; }
+      #head[hidden] { display: none; }
+      #crosshair[hidden] { display: none; }
+      #movie { position: fixed; inset: 0; width: 100%; height: 100%; background: #000; object-fit: contain; }
+      #movie[hidden] { display: none; }
+      #overlay { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #000a; font-size: 28px; }
+      #overlay[hidden] { display: none; }
+      #overlay.ready { cursor: pointer; }
+      #overlay.error { font-size: 15px; padding: 0 24px; text-align: left; white-space: pre-wrap; user-select: text; font-family: Consolas, monospace; }
+    </style>
+  </head>
+  <body>
+    <canvas id="view"></canvas>
+    <div id="crosshair"></div>
+    <canvas id="ui"></canvas>
+    <canvas id="head" hidden></canvas>
+    <video id="movie" hidden playsinline></video>
+    <div id="overlay"><span id="overlay-text">Starting</span></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

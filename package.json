@@ -1,0 +1,45 @@
+{
+  "name": "potc-web",
+  "private": true,
+  "version": "0.1.0",
+  "license": "GPL-3.0-only",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "check": "tsc --noEmit",
+    "test": "vitest run",
+    "all-test": "tsx tools/all-tests.ts",
+    "audit:assets": "tsx tools/audit-assets.ts",
+    "audit:scripts": "tsx tools/audit-scripts.ts",
+    "check:shaders": "tsx tools/check-shaders.ts",
+    "shirts": "tsx tools/export-shirts.ts",
+    "audit:dialogs": "tsx tools/audit-dialogs.ts",
+    "audit:boot": "tsx tools/audit-boot.ts",
+    "test:browser": "tsx tools/shot.ts shots --sweep",
+    "test:input": "tsx tools/input-test.ts",
+    "test:esc": "tsx tools/esc-test.ts",
+    "test:play": "tsx tools/play-test.ts shots",
+    "test:map": "tsx tools/map-test.ts shots",
+    "test:tutorial": "tsx tools/tutorial-test.ts shots",
+    "test:shop": "tsx tools/shop-test.ts shots",
+    "test:command": "tsx tools/command-test.ts shots",
+    "test:battle": "tsx tools/battle-test.ts shots",
+    "review": "tsx tools/review.ts",
+    "test:tour": "tsx tools/tour-test.ts"
+  },
+  "dependencies": {
+    "three": "0.170.0",
+    "three-mesh-bvh": "0.8.3"
+  },
+  "devDependencies": {
+    "@types/node": "22.10.2",
+    "@types/three": "0.170.0",
+    "@webgpu/glslang": "0.0.15",
+    "playwright-core": "1.49.1",
+    "tsx": "4.19.2",
+    "typescript": "5.7.2",
+    "vite": "6.0.5",
+    "vitest": "2.1.8"
+  }
+}

@@ -85,7 +85,7 @@ const MENU_SCREENS: Record<string, { script: string; ini: string; init: string; 
 /** The tables of globals.c these scripts fill in. The rest of it would replace the character list. */
 const GLOBALS = /^(s\w\w(Man|Women)Names|s\w\wFamilies|Nations)$/i;
 const SCREENS = ["fortcapture.ini", "store.ini", "itemstrade.ini", "itemsbox.ini", "mainmenu.ini", "transfer_main.ini", "transfer_goods.ini", "transfer_crew.ini", "shipyard.ini", "hirecrew.ini", "cannons.ini", "save_load.ini", ...Object.values(MENU_SCREENS).map((s) => `${s.ini}.ini`)];
-const LANGUAGE_FILES = ["GoodsDescribe.txt", "ItemsDescribe.txt", "interface_strings.txt", "commands_name.txt"];
+const LANGUAGE_FILES = ["GoodsDescribe.txt", "ItemsDescribe.txt", "interface_strings.txt", "commands_name.txt", "AbilityDescribe.txt"];
 const MAX_ISLANDS = 8;
 
 /** Something lying in a location to pick up. */

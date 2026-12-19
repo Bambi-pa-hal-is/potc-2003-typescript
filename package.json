@@ -26,7 +26,11 @@
     "test:command": "tsx tools/command-test.ts shots",
     "test:battle": "tsx tools/battle-test.ts shots",
     "review": "tsx tools/review.ts",
-    "test:tour": "tsx tools/tour-test.ts"
+    "walk": "tsx tools/walk.ts",
+    "test:tour": "tsx tools/tour-test.ts",
+    "test:abilities": "tsx tools/abilities-test.ts shots",
+    "test:walk": "tsx tools/walkthrough-test.ts shots",
+    "sbs": "tsx tools/sidebyside.ts"
   },
   "dependencies": {
     "three": "0.170.0",

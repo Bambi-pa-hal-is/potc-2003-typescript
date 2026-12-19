@@ -173,10 +173,16 @@ export const sailVertex = /* glsl */ `
   uniform vec3 sunColor;
   uniform vec3 sunDirection;
   attribute float holes;
+  attribute vec2 damageUv;
+  attribute float triangular;
   varying float vHoles;
+  varying vec2 vDamageUv;
+  varying float vTriangular;
   ${sharedVaryings}
   void main() {
     vHoles = holes;
+    vDamageUv = damageUv;
+    vTriangular = triangular;
     vUv = uv;
     vUv1 = uv;
     vec3 n = normalize(mat3(modelMatrix) * normal);
@@ -208,29 +214,33 @@ export const surfaceFragment = /* glsl */ `
   }
 `;
 
-/** surfaceFragment for a sail, torn through in the cells its hole bits name, each hole a ragged round of its own. */
+/** ShipSail multiplies canvas alpha by the tear atlas on damaged regions. */
 export const sailFragment = /* glsl */ `
   uniform sampler2D base;
+  uniform sampler2D holeMap;
+  uniform bool hasHoleMap;
   uniform float alphaCut;
   uniform vec3 fogColor;
   uniform float fogDensity;
   varying float vHoles;
+  varying vec2 vDamageUv;
+  varying float vTriangular;
   ${sharedVaryings}
   void main() {
     int mask = int(vHoles + 0.5);
-    if (mask != 0) {
-      vec2 at = vUv * vec2(4.0, 3.0);
-      vec2 cell = min(floor(at), vec2(3.0, 2.0));
-      int bit = int(cell.y) * 4 + int(cell.x);
+    vec4 t = texture2D(base, vUv);
+    if (mask != 0 && hasHoleMap) {
+      bool triangle = vTriangular > 0.5;
+      int columns = triangle ? 4 : 3;
+      int x = min(int(vDamageUv.x * float(columns)), columns - 1);
+      int y = min(int(vDamageUv.y * 4.0), 3);
+      int bit = triangle ? x * (x + 1) / 2 + max(0, y - (3 - x)) : x * 4 + y;
       if (((mask >> bit) & 1) == 1) {
-        vec2 f = at - cell - 0.5;
-        float a = atan(f.y, f.x);
-        float seed = float(bit) * 1.7;
-        float r = 0.3 + 0.06 * sin(a * 5.0 + seed) + 0.04 * sin(a * 9.0 + seed * 2.3);
-        if (length(f) < r) discard;
+        // SAILONE::SetTextureCoordinate uses U = 1 + 0.5u with mirrored addressing.
+        vec2 atlas = vec2(1.0 - 0.5 * vDamageUv.x, 0.5 * vDamageUv.y + (triangle ? 0.5 : 0.0));
+        t.a *= texture2D(holeMap, atlas).a;
       }
     }
-    vec4 t = texture2D(base, vUv);
     if (t.a < alphaCut) discard;
     vec3 c = clamp(t.rgb * vLight * 2.0, 0.0, 1.0);
     float fog = exp(-fogDensity * vDepth);
@@ -539,6 +549,12 @@ export const seaVertex = /* glsl */ `
 export const seaFragment = /* glsl */ `
   uniform sampler2D sceneColor;
   uniform sampler2D sceneDepth;
+  uniform sampler2D terrainDepth;
+  uniform sampler2D shoreMap;
+  uniform vec4 shoreBounds;
+  uniform bool hasShoreMap;
+  uniform bool hasTerrainDepth;
+  uniform vec2 terrainCenter;
   uniform sampler2D bumpA;
   uniform sampler2D bumpB;
   uniform sampler2D foamA;
@@ -555,8 +571,6 @@ export const seaFragment = /* glsl */ `
   uniform float roadPower;
   uniform vec3 roadColor1;
   uniform vec3 roadColor2;
-  uniform float cameraNear;
-  uniform float cameraFar;
   uniform float shoreDepth;
   uniform float seaTime;
   varying vec3 vPosition;
@@ -591,11 +605,6 @@ export const seaFragment = /* glsl */ `
     return mix(roadColor1, roadColor2, p) * k;
   }
 
-  float viewDistance(float z) {
-    float ndc = z * 2.0 - 1.0;
-    return 2.0 * cameraNear * cameraFar / (cameraFar + cameraNear - ndc * (cameraFar - cameraNear));
-  }
-
   void main() {
     vec2 screen = gl_FragCoord.xy / resolution;
     float behind = texture2D(sceneDepth, screen).r;
@@ -622,15 +631,52 @@ export const seaFragment = /* glsl */ `
     c += road(R);
 
     // SeaPS_Foam. The original's vertices take this from the Island entity's depth map under the sea, by Sea.Pena.DepthSmall.
-    // Here it comes from how much water lies between the surface and the land drawn behind it, which also follows the swell.
+    // Use terrain alone for shallow water so submerged hulls do not produce beach foam.
     float shore = 0.0;
-    if (behind < 1.0) {
-      float water = max(0.0, (viewDistance(behind) - viewDistance(gl_FragCoord.z)) * abs(E.y));
+    vec2 terrainUv = (vPosition.xz - terrainCenter) / 512.0 + 0.5;
+    if (hasShoreMap) {
+      vec2 mapUv = (vPosition.xz - shoreBounds.xy) / shoreBounds.zw + 0.5;
+      if (all(greaterThan(mapUv, vec2(0.0))) && all(lessThan(mapUv, vec2(1.0)))) {
+        // ISLAND.dll's height table at 0x100015cd and SEA.dll's falloff at 0x10004e9f.
+        float encoded = texture2D(shoreMap, mapUv).r * 255.0;
+        float bottom = encoded == 0.0 ? -20.0 : (2.0 - encoded) * (20.0 / 253.0);
+        float water = vPosition.y - bottom;
+        shore = water < 0.0 ? 1.0 : clamp(1.0 - water / shoreDepth, 0.0, 1.0);
+      }
+    } else if (hasTerrainDepth && all(greaterThan(terrainUv, vec2(0.0))) && all(lessThan(terrainUv, vec2(1.0)))) {
+      float terrain = texture2D(terrainDepth, terrainUv).r;
+      float water = max(0.0, vPosition.y - 32.0 + terrain * 96.0);
       shore = clamp(1.0 - water / shoreDepth, 0.0, 1.0);
-      shore *= shore * (0.75 + 0.25 * sin(seaTime * 0.7 + (vPosition.x + vPosition.z) * 0.13));
+      shore *= shore;
+      if (terrain >= 1.0) {
+        // Some port meshes end at the waterline. Estimate a narrow strip from nearby terrain
+        // at water level, so docks high above the sea do not cast foam onto it.
+        for (int i = 0; i < 8; i++) {
+          float angle = float(i) * 0.785398;
+          vec2 direction = vec2(cos(angle), sin(angle)) / 512.0;
+          // Use the nearest shore in each direction. Distant samples fade out, and
+          // coverage accumulates from multiple directions along a continuous bank.
+          float coverage = 0.0;
+          for (int step = 1; step <= 3; step++) {
+            float radius = float(step) * 1.5;
+            float nearby = texture2D(terrainDepth, terrainUv + direction * radius).r;
+            float heightGap = abs(vPosition.y - 32.0 + nearby * 96.0);
+            float atWaterline = 1.0 - smoothstep(0.0, 2.0, heightGap);
+            coverage = max(coverage, atWaterline * (1.0 - radius / 6.0));
+          }
+          shore += coverage;
+        }
+        shore = min(shore, 0.85);
+        shore *= min(1.0, shoreDepth / 3.0);
+      }
+      vec2 edge = min(terrainUv, 1.0 - terrainUv);
+      shore *= smoothstep(0.0, 0.08, min(edge.x, edge.y)) * (0.75 + 0.25 * sin(seaTime * 0.7 + (vPosition.x + vPosition.z) * 0.13));
     }
     vec3 lace = texture2D(foamA, vBumpUv * 1.7).rgb;
-    c += (lace * foamColor * vFoam) + lace * shore * 1.4 + vec3(shore * shore * 0.25);
+    c += lace * foamColor * vFoam;
+    // Use the weather preset tint for the crest, including the darker night and morning colors.
+    float foamCoverage = shore * (0.35 + 0.65 * max(lace.r, max(lace.g, lace.b)));
+    c += foamColor * foamCoverage;
 
     gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
   }

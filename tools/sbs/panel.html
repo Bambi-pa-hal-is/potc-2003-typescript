@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SBS Control</title>
+<style>
+  :root { --bg:#12161c; --fg:#e8e2d0; --dim:#8d97a5; --line:#2b3340; --accent:#d8b45a; --bad:#e8826f; --ok:#8fcf93; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.4 Segoe UI, system-ui, sans-serif; display:grid; grid-template-columns: 1.1fr 1fr; gap:12px; padding:12px; height:100vh; }
+  h1 { font-size:15px; margin:0 0 6px; color:var(--accent); font-weight:600; }
+  section { border:1px solid var(--line); border-radius:6px; padding:10px; min-height:0; display:flex; flex-direction:column; }
+  #log { flex:1; overflow:auto; font:12px/1.35 Consolas, monospace; white-space:pre-wrap; color:var(--dim); }
+  #state { font-size:15px; margin-bottom:6px; }
+  .tag { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; font-weight:600; }
+  .run { background:#1e3a26; color:var(--ok); } .stop { background:#46301c; color:var(--accent); }
+  textarea { flex:1; min-height:80px; background:#0c0f13; color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:8px; font:14px/1.4 Segoe UI, sans-serif; resize:none; }
+  textarea:disabled { opacity:.45; }
+  button { background:#222a35; color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:6px 12px; font:inherit; cursor:pointer; }
+  button.primary { background:var(--accent); color:#1a1405; border-color:var(--accent); font-weight:600; }
+  .row { display:flex; gap:8px; margin-top:8px; align-items:center; flex-wrap:wrap; }
+  .dif { color:var(--bad); font-size:12px; margin:2px 0; }
+  .hint { color:var(--dim); font-size:12px; }
+  .say { color:var(--dim); font-size:13px; margin-bottom:6px; }
+  @media (max-width: 760px) { body { grid-template-columns: 1fr; height:auto; } }
+</style>
+</head>
+<body>
+<section>
+  <div id="state"></div>
+  <div class="say" id="say"></div>
+  <div id="log"></div>
+</section>
+<section>
+  <h1 id="head">Comment</h1>
+  <div class="hint" id="reason"></div>
+  <textarea id="comment" placeholder="Pause with the § key, then write what is wrong here. Ctrl+Enter (or § again) saves the comment with both games' state and carries on." disabled></textarea>
+  <div class="row">
+    <button class="primary" id="save" disabled>Save comment and resume (§)</button>
+    <button id="resume" disabled>Resume without comment</button>
+    <button id="skip" disabled>Skip this step</button>
+    <button id="pause">Pause (§)</button>
+  </div>
+  <div class="hint" id="snap" style="margin-top:6px"></div>
+  <h1 style="margin-top:10px">Differences between the games: <span id="dcount">0</span></h1>
+  <div id="difs" style="overflow:auto;max-height:22vh"></div>
+</section>
+<script>
+const $ = (id) => document.getElementById(id);
+let wasPaused = false;
+const post = (p, body) => fetch(p, { method: 'POST', body: body ? JSON.stringify(body) : '' }).catch(() => {});
+const send = () => post('/api/resume', { comment: $('comment').value }).then(() => { $('comment').value = ''; });
+$('save').onclick = send;
+$('resume').onclick = () => post('/api/resume', {}).then(() => { $('comment').value = ''; });
+$('skip').onclick = () => post('/api/skip');
+$('pause').onclick = () => post('/api/pause');
+$('comment').addEventListener('keydown', (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
+async function tick() {
+  let s;
+  try { s = await (await fetch('/api/status')).json(); } catch { return; }
+  $('state').innerHTML = (s.paused ? '<span class="tag stop">PAUSED</span> ' : '<span class="tag run">RUNNING</span> ') +
+    (s.step ? 'Step ' + s.step.n + '/' + s.step.of + ': ' + s.step.title : 'starting…');
+  $('say').textContent = s.step ? s.step.say : '';
+  const log = $('log'); const stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
+  log.textContent = s.log.join('\n'); if (stick) log.scrollTop = log.scrollHeight;
+  $('comment').disabled = !s.paused; $('save').disabled = !s.paused; $('resume').disabled = !s.paused; $('skip').disabled = !s.paused;
+  $('pause').disabled = s.paused;
+  $('reason').textContent = s.paused ? (s.autoPaused ? 'The run paused itself: ' : 'Paused: ') + s.pauseReason : '';
+  $('reason').style.color = s.paused && s.autoPaused ? 'var(--bad)' : '';
+  $('snap').textContent = s.snapshot ? 'Saved with this pause: ' + s.snapshot : '';
+  $('dcount').textContent = s.desyncCount;
+  $('difs').innerHTML = s.desyncs.map((d) => '<div class="dif">' + d.kind + ': ' + d.detail.replace(/</g, '&lt;') + '</div>').join('');
+  if (s.paused && !wasPaused) { window.focus(); $('comment').focus(); }
+  if (s.paused && s.submit) send();
+  wasPaused = s.paused;
+}
+setInterval(tick, 500); tick();
+</script>
+</body>
+</html>

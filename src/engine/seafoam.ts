@@ -142,11 +142,16 @@ export class ShipFoam {
       const mesh = o as THREE.Mesh;
       if (mesh.isMesh && mesh.parent === this.hull) meshes.push(mesh);
     });
+    // Trace points are hull-local, while Raycaster intersects meshes in world space.
+    this.hull.updateWorldMatrix(true, true);
     const ray = new THREE.Raycaster();
+    const origin = new THREE.Vector3();
+    const direction = new THREE.Vector3();
     const hit = (from: THREE.Vector3, to: THREE.Vector3): number => {
-      const dir = to.clone().sub(from);
-      const length = dir.length();
-      ray.set(from, dir.normalize());
+      origin.copy(from).applyMatrix4(this.hull.matrixWorld);
+      direction.copy(to).applyMatrix4(this.hull.matrixWorld).sub(origin);
+      const length = direction.length();
+      ray.set(origin, direction.normalize());
       ray.far = length;
       const h = ray.intersectObjects(meshes, false)[0];
       return h ? h.distance / length : 2;

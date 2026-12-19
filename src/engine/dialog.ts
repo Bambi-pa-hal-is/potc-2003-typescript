@@ -51,7 +51,10 @@ function installNatives(vm: Vm, session: DialogSession): void {
   vm.native("strlen", (_, [v]) => toText(v).length);
   vm.native("strcut", (_, [s, a, b]) => toText(s).slice(toNumber(a), toNumber(b) + 1));
   vm.native("findSubStr", (_, [s, sub, from]) => toText(s).indexOf(toText(sub), toNumber(from ?? 0)));
-  vm.native("Trace", () => {});
+  // The scripts' log: silent in play; the side-by-side test turns it on to set it against the original's compile.log.
+  vm.native("Trace", (_, [text]) => {
+    if ((globalThis as { potcTrace?: boolean }).potcTrace) console.log(`[trace] ${toText(text)}`);
+  });
   vm.native("IsEntity", (_, [o]) => (o instanceof Obj ? 1 : 0));
   vm.native("GetMainCharacter", () => session.player);
   vm.native("GetMainCharacterIndex", () => session.mainIndex);

@@ -2,7 +2,7 @@ import * as THREE from "three";
 import { parseBumpZap } from "../formats/bumpzap";
 import { getTexture } from "./assets";
 import { seaFragment, seaVertex } from "./shaders";
-import { gameFile } from "./vfs";
+import { gameFile, gameText } from "./vfs";
 import { harmonicsOf, MAX_WAVE_DISTANCE, SeaWaves } from "./waves";
 import { parseWeather, sunDirection, type Weather } from "./weather";
 
@@ -13,8 +13,55 @@ export const WEATHER_ID = "Blue Sky";
 /** Sun.Glow.Dist and Sun.Glow.Size in Day.c. */
 export const SUN_GLOW_DISTANCE = 3500;
 export const SUN_GLOW_SIZE = 1250;
-/** How deep the water is where beach foam gives out, in metres. Sea.Pena.DepthSmall is 20, read per vertex over a far coarser grid. */
-const SHORE_DEPTH = 1.6;
+/** WhrSea.c sets Sea.Pena.DepthSmall and DepthBig to 20. */
+const SHORE_DEPTH = 20;
+
+export interface ShoreMap {
+  texture: THREE.DataTexture;
+  bounds: THREE.Vector4;
+}
+
+/** Island's tiled 8-bit depth map, stored beside the location's bounds INI. */
+export async function loadShoreMap(path: string): Promise<ShoreMap | null> {
+  const ini = await gameText(path);
+  const value = (key: string) => ini?.match(new RegExp(`^\\s*${key}\\s*=\\s*(.+)$`, "mi"))?.[1].trim();
+  const file = value("DepthFile");
+  const center = value("vBoxCenter")?.split(",").map(Number);
+  const size = value("vBoxSize")?.split(",").map(Number);
+  if (!file || !center || !size || ![center[0], center[2], size[0], size[2]].every(Number.isFinite) ||
+      size[0] <= 0 || size[2] <= 0) return null;
+  const bytes = await gameFile(`${file}.zap`);
+  if (!bytes || bytes.byteLength < 24) return null;
+  const view = new DataView(bytes);
+  const width = view.getUint32(0, true);
+  const tiles = view.getUint32(4, true);
+  const tileSize = view.getUint32(8, true);
+  const blocks = view.getUint32(20, true);
+  const start = 24 + 2 * tiles * tiles;
+  // Some shipped maps have extra bytes after the blocks declared in their header.
+  if (!width || width > 4096 || !tileSize || width !== tiles * tileSize ||
+      bytes.byteLength < start + blocks * tileSize * tileSize) return null;
+  const packed = new Uint8Array(bytes);
+  const pixels = new Uint8Array(width * width);
+  for (let z = 0; z < tiles; z++) {
+    for (let x = 0; x < tiles; x++) {
+      const tile = view.getUint16(24 + 2 * (z * tiles + x), true);
+      if (!(tile & 0x8000) && tile >= blocks) return null;
+      for (let row = 0; row < tileSize; row++) {
+        const out = ((z * tileSize + row) * width + x * tileSize);
+        if (tile & 0x8000) pixels.fill(tile & 0xff, out, out + tileSize);
+        else {
+          const offset = start + (tile * tileSize + row) * tileSize;
+          pixels.set(packed.subarray(offset, offset + tileSize), out);
+        }
+      }
+    }
+  }
+  const texture = new THREE.DataTexture(pixels, width, width, THREE.RedFormat);
+  texture.minFilter = texture.magFilter = THREE.LinearFilter;
+  texture.needsUpdate = true;
+  return { texture, bounds: new THREE.Vector4(center[0], center[2], 2 * size[0], 2 * size[2]) };
+}
 
 function bumpTexture(data: Uint8Array, width: number, height: number): THREE.DataTexture {
   const t = new THREE.DataTexture(data, width, height, THREE.RGBAFormat);
@@ -73,6 +120,12 @@ export class Sea {
       uniforms: {
         sceneColor: { value: null },
         sceneDepth: { value: null },
+        terrainDepth: { value: null },
+        shoreMap: { value: null },
+        shoreBounds: { value: new THREE.Vector4() },
+        hasShoreMap: { value: false },
+        hasTerrainDepth: { value: false },
+        terrainCenter: { value: new THREE.Vector2() },
         bumpA: { value: bumpFrames[0] },
         bumpB: { value: bumpFrames[0] },
         bumpBlend: { value: 0 },
@@ -105,8 +158,6 @@ export class Sea {
         roadPower: { value: s.roadPower },
         roadColor1: { value: new THREE.Vector3(...s.roadColor1) },
         roadColor2: { value: new THREE.Vector3(...s.roadColor2) },
-        cameraNear: { value: 0.1 },
-        cameraFar: { value: 9000 },
         shoreDepth: { value: SHORE_DEPTH },
         seaTime: { value: 0 },
       },
@@ -145,13 +196,17 @@ export class Sea {
   }
 
   /** target's colour and depth are the world as drawn this frame. */
-  update(time: number, camera: THREE.PerspectiveCamera, target: THREE.WebGLRenderTarget): void {
+  update(time: number, camera: THREE.PerspectiveCamera, target: THREE.WebGLRenderTarget, terrainDepth: THREE.DepthTexture | null, terrainCenter: THREE.Vector3, shoreMap: ShoreMap | null): void {
     const u = this.material.uniforms;
-    u.cameraNear.value = camera.near;
-    u.cameraFar.value = camera.far;
     u.seaTime.value = time;
     u.sceneColor.value = target.texture;
     u.sceneDepth.value = target.depthTexture;
+    u.shoreMap.value = shoreMap?.texture ?? null;
+    u.hasShoreMap.value = shoreMap !== null;
+    if (shoreMap) u.shoreBounds.value.copy(shoreMap.bounds);
+    u.terrainDepth.value = terrainDepth;
+    u.hasTerrainDepth.value = terrainDepth !== null;
+    if (terrainDepth) u.terrainCenter.value.set(terrainCenter.x, -terrainCenter.z);
     u.resolution.value.set(target.width, target.height);
     this.waves.harmonics.slice(0, MAX_HARMONICS).forEach((h, i) => {
       u.waves.value[i].set(h.dirX, h.dirZ, h.amplitude, this.waves.phaseOf(h));

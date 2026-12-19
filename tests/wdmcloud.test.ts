@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { STORM_CLOUDS, WdmCloud, stormClouds, stormHeight } from "../src/engine/wdmcloud";
+import { AmbientCloudField, STORM_CLOUD_HEIGHT, WdmCloud, WdmStormCloud, stormCloudColor, stormClouds, stormOpacity } from "../src/engine/wdmcloud";
 
 function seeded(seed: number): () => number {
   let s = seed;
@@ -37,22 +37,66 @@ describe("WdmCloud", () => {
       expect(Math.hypot(p.x, p.y, p.z)).toBeLessThan(60);
     });
   });
+
+  it("clamps and quantizes each puff's diffuse alpha by squared radius", () => {
+    const cloud = new WdmCloud(0, 0, 0, seeded(7));
+    for (const [i, x] of [0, 10, 20].entries()) Object.assign(cloud.puffs[i], { x, y: 0, z: 0 });
+    cloud.update(0, 0.5);
+    expect(cloud.puffs.slice(0, 3).map((p) => p.opacity * 255)).toEqual([10, 45, 63]);
+  });
 });
 
 describe("WdmStorm's clouds", () => {
-  it("puts three clouds on different cells of the grid, 60 to 80 up", () => {
+  it("puts three to six clouds on distinct cells and rotates them 30 units above the sea", () => {
     const random = seeded(3);
     const clouds = stormClouds(random);
-    expect(clouds).toHaveLength(STORM_CLOUDS);
+    expect(clouds.length).toBeGreaterThanOrEqual(3);
+    expect(clouds.length).toBeLessThanOrEqual(6);
     const cells = new Set(clouds.map((c) => `${c.ox},${c.oz}`));
-    expect(cells.size).toBe(STORM_CLOUDS);
+    expect(cells.size).toBe(clouds.length);
     for (const c of clouds) {
-      expect(Math.abs(c.ox)).toBeLessThanOrEqual(80);
-      expect(Math.abs(c.oz)).toBeLessThanOrEqual(80);
-      expect(Math.abs(c.oy)).toBeLessThanOrEqual(5);
+      expect(Math.abs(c.ox)).toBeLessThanOrEqual(30);
+      expect(Math.abs(c.oz)).toBeLessThanOrEqual(30);
+      expect(Math.abs(c.oy)).toBeLessThanOrEqual(2.5);
+      const [x, z] = [c.ox, c.oz];
+      c.update(1);
+      expect(c.ox).not.toBe(x);
+      expect(Math.hypot(c.ox, c.oz)).toBeCloseTo(Math.hypot(x, z));
     }
-    const h = stormHeight(random);
-    expect(h).toBeGreaterThanOrEqual(60);
-    expect(h).toBeLessThanOrEqual(80);
+    expect(STORM_CLOUD_HEIGHT).toBe(30);
   });
+
+  it("uses the storm's native diffuse range and camera and distance fade", () => {
+    expect(stormCloudColor(() => 0)).toBe(0x48484c);
+    expect(stormCloudColor(() => 0.999)).toBe(0x4f4f54);
+    expect(stormOpacity(40, 90, 1)).toBe(0);
+    expect(stormOpacity(140, 90, 1)).toBe(1);
+    expect(stormOpacity(90, 135, 0.5)).toBeCloseTo(0.125);
+    expect(stormOpacity(200, 180, 1)).toBe(0);
+  });
+
+  it("flashes one puff and restores its native dark tint", () => {
+    const cloud = new WdmStormCloud(0, 0, 0, 0, () => 0);
+    const before = cloud.puffs.map((puff) => puff.color);
+    for (let i = 0; i < 20; i++) cloud.update(0.049);
+    cloud.update(0.04);
+    expect(cloud.puffs.map((puff) => puff.color)).toEqual([0xa0cfff, ...before.slice(1)]);
+    for (let i = 0; i < 7; i++) cloud.update(0.05);
+    expect(cloud.puffs.map((puff) => puff.color)).toEqual(before);
+  });
+});
+
+it("drifts eight ordinary cloud groups and fades them when viewed from below", () => {
+  const field = new AmbientCloudField(seeded(3));
+  expect(field.groups).toHaveLength(8);
+  expect(new Set(field.groups.map(({ x, z }) => `${x},${z}`)).size).toBe(8);
+  expect(field.groups.every((group) => group.clouds.length === 3 && group.y >= 60 && group.y <= 80)).toBe(true);
+  const group = field.groups[0];
+  group.x = 1001;
+  group.vx = 2;
+  field.update(1, 0);
+  expect(group.vx).toBeLessThan(0);
+  expect(group.clouds.every((cloud) => cloud.puffs.every((puff) => puff.opacity === 0))).toBe(true);
+  field.update(1, 200);
+  expect(group.clouds.every((cloud) => cloud.puffs.every((puff) => puff.opacity > 0))).toBe(true);
 });

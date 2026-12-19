@@ -47,6 +47,8 @@ export interface SavedGame {
     date: { year: number; month: number; day: number; hour: number; minute: number };
     /** chr_ai.hp of everyone hurt, by their place in the people list. */
     wounds: [number, number][];
+    /** LAi_group_SetRelation's table: who is at war with whom, which no sheet holds. Older saves have none. */
+    groupRelations?: [string, string][];
   };
   player: SavedObj;
   sheets: Record<string, SavedObj>;

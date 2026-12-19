@@ -60,8 +60,10 @@ They live in `src/engine/config.ts`.
 | Space at sea | Fire the broadside facing the enemy |
 | M at sea | Open the world map from anywhere |
 | Enter on foot | The land command menu: fast travel in towns, potions, talk, open, take, Rush with the perk |
-| Tab at sea | The deck camera, and back; the mouse buttons walk the deck |
+| Tab at sea | Switch to the deck camera or back to the ship camera |
+| W A S D, Space on deck | Walk and jump. The mouse buttons also walk forward and back |
 | Enter at sea | The command menu: the ship, then her commands (sails, charge, SailTo, abilities, map, moor, board); arrows to choose, Enter to give the order, Esc to put it away |
+| Q at sea | Open the same command menu with a cursor. Hover and click icons, or press Q or Esc to close |
 | Z at sea | Look through the spyglass, if you have one |
 | Shift at sea | Speed time up four times |
 | E at sea | Land, within reach of a port or bay; otherwise open the world map |
@@ -169,7 +171,32 @@ folder is ignored by git and must not be published.
 
 `npm run review` (dev server running) opens a guided tour in Chrome for a person to look the game over: each stop
 puts you somewhere and says what to look at or judge, and Page Down moves on. The same tour is at
-`http://localhost:5180/?tour` in any browser. `npm run test:tour` walks it headless to check every stop sets up.
+`http://localhost:5180/?tour` in any browser. `npm run test:tour` walks it headless to check every stop sets up. Stops 13–22 visit ten additional ports to review their shipped shoreline foam maps.
+
+`npm run walk` (or `http://localhost:5180/?walk`) is the same for the main quest: 30 steps, each set up as the scripts hold it (quest book, who stands where, the tutorial for step 1), with a small panel on the right. `?walk=9` starts at step 9, `npm run walk -- 9` does the same in Chrome. Page Down / Page Up move between steps; leaving a step's scene ticks it off on the panel. Moving between steps forgives a bad reputation and an alarm, so a brawl in one place does not follow you.
+
+### Side by side with the original
+
+`npm run sbs` starts the retail game from `..\test-install` (windowed, 1024x768) and this port in a Chrome window next to it,
+with a control panel underneath, and plays the main quest (the 30 steps of `src/dev/walkthrough-data.ts`) in both by itself.
+The test copy of the game comes from `python tools/make_overlay.py ..\test-install`; the harness script (`src/scripts/harness.c`,
+put there by `tools/sbs_install.py` on every start) goes only into the test copy, never into the retail install.
+
+- Both games get the same commands: walk the route's next door (teleport onto the door's locator, then use it), teleport to a
+  person, talk, answer. Teleporting only happens inside a location, never from one loading screen to the next. Between islands the
+  games go through the real sea and the real world map; only the sailing on the map is skipped, by putting the map ship
+  at the destination island (the original's debug teleport does the same: `teleport.c`). No ships are met on the way.
+- Both players are invulnerable and have all the gold. In the original a script frame handler does it; in the port it is F8/F9.
+- After every move the two games' reports are compared: location, doors, who is there, `quest.main_line`, and every line and every
+  answer of every conversation. A difference is logged and pauses the run (`--no-autopause` only logs it).
+- The **§ key** (the key left of 1; found by scan code, so it works on any layout; Pause/Break also works) is a global hotkey that neither game uses. It pauses both. The panel takes the focus: type a comment and press
+  Ctrl+Enter, or § again, saves it. The panel's Pause button does the same as the key. Each pause writes a folder in
+  `sbs-sessions/<run>/NNN-reason/` with both games' state (`state-*.json`), a screenshot of each, a save of each
+  (`port-save.json`, `original-save.bin`) and `comment.txt`; `comments.md` in the run folder lists them all.
+- `--start N` begins at step N of a new game, without the story before it (no checkpoints are saved); `--resume N` loads the checkpoint a run from step 1 saved at step N, `--port-only` / `--orig-only` drive one game, `--no-autopause` logs differences without stopping.
+
+The channel into the original: a script `frame` handler reads `RESOURCE\INI\TEXTS\ENGLISH\harness.txt` (the engine rereads a
+language file on every open) and answers with `Trace` lines in `compile.log`. No native code is involved.
 
 `npm run all-test` runs everything below, with the browser tests in real Chrome windows to watch, and ends with a
 table of what passed. It starts the dev server if it needs to. Add `-- --quick` to leave out the sweep through every

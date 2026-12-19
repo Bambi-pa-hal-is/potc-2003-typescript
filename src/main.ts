@@ -70,6 +70,16 @@ async function main(): Promise<void> {
   let savesOpen = false;
   let started = false;
   let screenShown = false;
+  let mouseCommands = false;
+  const finishMouseCommands = () => {
+    if (!mouseCommands || game.commands.open) return;
+    mouseCommands = false;
+    if (!busy()) lock();
+  };
+  const commandAt = (e: MouseEvent) => {
+    const rect = uiCanvas.getBoundingClientRect();
+    return renderer.commandAt(game.commands, (e.clientX - rect.left) * 640 / rect.width, (e.clientY - rect.top) * 480 / rect.height);
+  };
 
   const openMenu = () => {
     if (!game.shops || inMenu || screen?.open) return;
@@ -126,6 +136,19 @@ async function main(): Promise<void> {
       escDown = true;
       ignoreUnlockUntil = performance.now() + 500;
     }
+    if (mouseCommands && !line && !screen?.open) {
+      const key = e.code === "Escape" || e.code === "KeyQ" ? "cancel"
+        : e.code === "ArrowLeft" ? "left"
+        : e.code === "ArrowRight" ? "right"
+        : e.code === "Enter" || e.code === "NumpadEnter" ? "confirm" : null;
+      if (key) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!e.repeat) game.commandKey(key);
+        finishMouseCommands();
+      }
+      return;
+    }
     // E backs out of what E opened. Esc does too, but browsers do not count it as the player doing anything, so
     // they will not give the mouse back after it. E counts. Repeats are ignored, or holding it would shut the shop.
     if (e.code === "KeyE" && !e.repeat && !inMenu && (screen?.open || line)) {
@@ -158,6 +181,9 @@ async function main(): Promise<void> {
     if (game.status.dialog) {
       const row = renderer.dialogAnswerAt(e.clientY);
       if (row >= 0) picked = row;
+    } else if (mouseCommands && game.commands.open && !screen?.open) {
+      const hit = commandAt(e);
+      if (typeof hit === "number") game.commands.index = hit;
     } else if (inMenu && screen?.open) {
       const node = renderer.hit(screen, e.clientX, e.clientY);
       if (node) screen.select(node.name);
@@ -197,6 +223,10 @@ async function main(): Promise<void> {
       return game.shopAction(() => screen.boxInfo(side, index));
     }
     if (screen?.open) game.shopCommand(screen.current, "deactivate");
+    else if (mouseCommands) {
+      game.commandKey("cancel");
+      finishMouseCommands();
+    }
   });
   uiCanvas.addEventListener("click", (e) => {
     if (game.status.dialog) {
@@ -205,10 +235,25 @@ async function main(): Promise<void> {
       if (row >= 0 || !game.status.dialog.links.length) answer();
       return;
     }
+    if (mouseCommands && game.commands.open && !screen?.open) {
+      const hit = commandAt(e);
+      if (typeof hit === "number") {
+        game.commands.index = hit;
+        game.commandKey("confirm");
+      } else if (hit) game.commandKey(hit);
+      finishMouseCommands();
+      return;
+    }
     if (!screen?.open) return;
     const node = renderer.hit(screen, e.clientX, e.clientY);
     if (!node) return;
     if (node.kind === "FOURIMAGES") return game.shopAction(() => screen.clickFour(node.name, renderer.fourSlotAt(node, e.clientX, e.clientY)));
+    if (node.kind === "FORMATEDTEXT" && screen.textList(node.name)) return game.shopAction(() => screen.clickTextList(node.name, renderer.textRowAt(node, e.clientY, e.clientX)));
+    if (node.kind === "SCROLLER") {
+      const [, top, , bottom] = (node.value("position") ?? "").split(",").map(Number);
+      const [, y] = renderer.toArea(e.clientX, e.clientY);
+      return game.shopAction(() => screen.clickScroller((y - top) / (bottom - top)));
+    }
     if (node.kind === "QUESTTITLE") return game.shopAction(() => screen.clickQuest(node.name, renderer.questRowAt(node, e.clientY, e.clientX)));
     if (node.kind === "CHANGER") return game.shopAction(() => screen.clickChanger(node.name, renderer.changerPlaceAt(node, e.clientX, e.clientY)));
     if (node.kind === "SCROLLIMAGE" && screen.grid(node.name)) {
@@ -275,7 +320,11 @@ async function main(): Promise<void> {
         game.selectWeapon(4);
         break;
       case "KeyQ":
-        game.recoil();
+        if (!game.atSea) game.recoil();
+        else if (game.commands.open || game.commandKey("activate")) {
+          mouseCommands = true;
+          release();
+        }
         break;
       case "KeyF":
         game.fire();
@@ -335,6 +384,10 @@ async function main(): Promise<void> {
     });
     // ?tour: a guided look round for a person to judge what the tests cannot (src/dev/tour.ts).
     if (new URLSearchParams(location.search).has("tour")) void import("./dev/tour").then((m) => m.startTour(game));
+    // ?walk: the main quest step by step, with teleports and a line on what to do (src/dev/walkthrough.ts).
+    if (new URLSearchParams(location.search).has("walk")) void import("./dev/walkthrough").then((m) => m.startWalk(game));
+    // ?sbs: the side-by-side test with the original game (tools/sidebyside.ts drives it through window.sbs).
+    if (new URLSearchParams(location.search).has("sbs")) void import("./dev/sidebyside").then((m) => m.installSbs(game));
   }
 
   canvas.addEventListener("mousemove", (e) => {
@@ -355,7 +408,7 @@ async function main(): Promise<void> {
   });
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
-  const busy = () => !!game.status.dialog || !!screen?.open || game.shopLaunching || !!endMovie;
+  const busy = () => !!game.status.dialog || !!screen?.open || game.shopLaunching || !!endMovie || mouseCommands;
   document.addEventListener("pointerlockchange", () => {
     if (locked()) {
       overlay.hidden = true;
@@ -439,8 +492,9 @@ async function main(): Promise<void> {
     if (game.status.dialog !== shownLine) dialogChanged(game.status.dialog);
     const open = !!screen?.open;
     if (open !== screenShown) screenChanged(open);
-    uiCanvas.classList.toggle("active", open || !!game.status.dialog);
-    crosshair.hidden = open || !!game.status.dialog;
+    finishMouseCommands();
+    uiCanvas.classList.toggle("active", open || !!game.status.dialog || mouseCommands);
+    crosshair.hidden = open || !!game.status.dialog || mouseCommands;
     const w = uiCanvas.clientWidth;
     const h = uiCanvas.clientHeight;
     if (open && screen) renderer.draw(screen, dt, w, h);

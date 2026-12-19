@@ -96,6 +96,23 @@ export class WalkMesh {
     return { node: best, y: this.height(best, pos.x, pos.z) };
   }
 
+  /** The middle of the walkable triangle nearest this point: a place to stand for someone whose spot is inside furniture. */
+  nearestPoint(pos: Vec3): Vec3 {
+    const { node } = this.findNearest(pos);
+    if (node < 0) return { ...pos };
+    const p = this.ptc;
+    let x = 0;
+    let y = 0;
+    let z = 0;
+    for (let j = 0; j < 3; j++) {
+      const v = p.indices[node * 3 + j];
+      x += this.vx(v) / 3;
+      y += this.vy(v) / 3;
+      z += this.vz(v) / 3;
+    }
+    return { x, y, z };
+  }
+
   private inside2D(t: number, x: number, z: number): boolean {
     const p = this.ptc;
     for (let j = 0; j < 3; j++) {

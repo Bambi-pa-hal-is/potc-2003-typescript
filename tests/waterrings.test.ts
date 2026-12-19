@@ -5,10 +5,13 @@ import { MAX_RINGS, RING_TIME, WaterRings, ringAlpha, ringSize } from "../src/en
 const make = () => new WaterRings(new THREE.Texture(), new THREE.Color(1, 1, 1), { value: null }, { value: new THREE.Vector2(1, 1) }, () => 0.5);
 
 describe("WaterRings", () => {
-  it("grows from 0.4 to 3.4 over 2.8 s and fades", () => {
+  it("matches the native growth and fade envelope", () => {
     expect(ringSize(0)).toBeCloseTo(0.4);
-    expect(ringSize(RING_TIME)).toBeCloseTo(3.4);
-    expect(ringAlpha(0)).toBe(1);
+    expect(ringSize(RING_TIME)).toBeCloseTo(1.9);
+    expect(ringAlpha(0)).toBe(0);
+    expect(ringAlpha(0.1)).toBe(25 / 255);
+    expect(ringAlpha(0.2)).toBe(50 / 255);
+    expect(ringAlpha(0.5)).toBe(37 / 255);
     expect(ringAlpha(RING_TIME)).toBe(0);
   });
 

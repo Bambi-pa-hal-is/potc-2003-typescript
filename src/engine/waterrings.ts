@@ -4,17 +4,17 @@ import { depthCheck } from "./splash";
 /**
  * WaterRings.dll (WaterRings.cpp), which Location.dll's characters call on each step in water: a ring of ring.tga
  * laid on the water where the foot came down, turned to the walker's heading with a little play (a third of pi
- * either way), growing from 0.4 to 3.4 either way over 2.8 seconds, its size activeTime * 3 / 2800 + 0.4, 0.01 above
+ * either way), growing from 0.4 to 1.9 over its 1.4-second life, 0.01 above
  * the water. 25 at most; a step when all are in use leaves none. Each ring is a 3 by 3 grid over the left half of
- * ring.tga. Walking, running and swimming are told apart (the message's three flags), but the draw code that would
- * use them, and the ring's alpha, did not decompile: the port fades each ring out over its life. Drawn as
+ * ring.tga. Walking, running and swimming are told apart by the message. Drawn as
  * waterring.sha draws it: the picture's own colour, unlit, its alpha times the ring's.
  */
 
 export const MAX_RINGS = 25;
-export const RING_TIME = 2.8; // seconds: 2800 ms
+export const RING_TIME = 1.4;
+const FADE_IN = 0.2;
 const START_SIZE = 0.4;
-const GROWTH = 3 / RING_TIME;
+const GROWTH = 3 / 2.8;
 
 export type RingKind = "walk" | "run" | "swim";
 
@@ -32,9 +32,10 @@ export function ringSize(time: number): number {
   return START_SIZE + time * GROWTH;
 }
 
-/** The port's fade, as the original's alpha could not be read: full at the step, gone at the end. */
+/** 0x100019d7: the native draw routine writes a diffuse alpha byte, peaking at 50. */
 export function ringAlpha(time: number): number {
-  return Math.max(0, 1 - time / RING_TIME);
+  const fade = time < FADE_IN ? time / FADE_IN : 1 - (time - FADE_IN) / (RING_TIME - FADE_IN);
+  return Math.trunc(Math.max(0, fade) * 50) / 255;
 }
 
 const fragment = /* glsl */ `
@@ -101,6 +102,7 @@ export class WaterRings {
       uniforms: { map: { value: texture }, ambient: { value: ambient }, sceneDepth, viewport },
       transparent: true,
       depthWrite: false,
+      depthTest: false, // Test world depth in the shader, independently of the separate sea pass.
       side: THREE.DoubleSide,
     });
     this.mesh = new THREE.Mesh(geometry, material);

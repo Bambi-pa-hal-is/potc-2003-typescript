@@ -9,6 +9,7 @@ import { Obj, toNumber, toText, type Value, type Vm } from "../script/vm";
 
 const MSG_INTERFACE_INIT = 45010;
 const MSG_INTERFACE_MSG_TO_NODE = 45045;
+const MSG_INTERFACE_SET_SCROLLER = 45034;
 
 export class IniFile {
   readonly sections = new Map<string, [string, string][]>();
@@ -57,6 +58,16 @@ export interface UiNode {
   /** The node's own value, or the default for its kind from defaultnode.ini. */
   value(key: string): string | undefined;
   values(key: string): string[];
+}
+
+/**
+ * CXI_FORMATEDTEXT in list mode, as the abilities screen uses it: every message 0 to the node adds a group,
+ * a row lineSpace high, and the node reports which groups are in view.
+ */
+export interface TextList {
+  groups: string[];
+  first: number;
+  sel: number;
 }
 
 /** A logbook entry of quests_texts.txt. */
@@ -159,6 +170,9 @@ export class XInterface {
   gridItemName: (mine: boolean, index: number) => string = () => "";
   /** Each grid's first shown entry. */
   private readonly gridFirst = new Map<string, number>();
+  private readonly lists = new Map<string, TextList>();
+  /** Where a SCROLLER's roller stands, 0 to 1, from MSG_INTERFACE_SET_SCROLLER. */
+  readonly scrollers = new Map<string, number>();
   private helpOverride = "";
   /** quests_texts.txt. */
   questTexts = new Map<string, QuestText>();
@@ -193,6 +207,8 @@ export class XInterface {
     this.iniName = iniName;
     this.gridHover = "";
     this.gridFirst.clear();
+    this.lists.clear();
+    this.scrollers.clear();
     this.helpOverride = ""; // ShowHelpString's line belonged to the last screen
     this.nodes = [];
     this.strings.clear();
@@ -243,6 +259,7 @@ export class XInterface {
       const answer = this.onMessage(code, args);
       if (answer !== undefined) return answer;
       if (code === MSG_INTERFACE_INIT) this.load(text(args[3]));
+      if (code === MSG_INTERFACE_SET_SCROLLER) this.scrollers.set(text(args[3]).toLowerCase(), toNumber(args[4]));
       if (code === this.vm.defines.get("msg_interface_init_qtext_show")) this.showQuest(args[4] as Obj, toNumber(args[5]));
       // Message 0 to the help node puts its text back after ShowHelpString.
       if (code === MSG_INTERFACE_MSG_TO_NODE && text(args[3]).toLowerCase() === "contexthelp") this.helpOverride = "";
@@ -252,6 +269,10 @@ export class XInterface {
       // Message 0 with a rectangle moves a node, as the skill screen moves its pointer to the chosen row.
       else if (code === MSG_INTERFACE_MSG_TO_NODE && toNumber(args[4]) === 0 && args.length >= 9 && this.node(text(args[3]))) {
         this.node(text(args[3]))!.rect = [toNumber(args[5]), toNumber(args[6]), toNumber(args[7]), toNumber(args[8])];
+      }
+      // A list of text groups: message 0 adds one, 2 scrolls to a fraction, 4 asks which are in view.
+      else if (code === MSG_INTERFACE_MSG_TO_NODE && this.node(text(args[3]))?.kind === "FORMATEDTEXT" && [0, 2, 4].includes(toNumber(args[4]))) {
+        this.textListMessage(this.node(text(args[3]))!, toNumber(args[4]), args[5]);
       }
       // SetNewPicture: message 2 to a PICTURE node swaps its texture.
       else if (code === MSG_INTERFACE_MSG_TO_NODE && toNumber(args[4]) === 2 && this.node(text(args[3]))?.kind === "PICTURE") {
@@ -407,6 +428,7 @@ export class XInterface {
     if (n.kind === "SCROLLIMAGE" && !this.stepped) this.stepped = this.stepScroll(n, command);
     if (n.kind === "FOURIMAGES" && !this.stepped) this.stepped = this.stepFour(command);
     if (n.kind === "CHANGER" && !this.stepped) this.stepped = this.stepChanger(n, command);
+    if (n.kind === "FORMATEDTEXT" && !this.stepped) this.stepped = this.stepTextList(n, command);
     if (n.kind === "QUESTTITLE" && !this.stepped) this.stepped = this.stepQuest(command);
     if (n.kind === "QUESTTEXT" && !this.stepped) this.stepped = this.stepQuestPage(command);
     const line = n.values("command").find((c) => c.split(",")[0].trim().toLowerCase() === command);
@@ -470,6 +492,71 @@ export class XInterface {
     if (!by) return false;
     this.questScroll = Math.max(0, this.questScroll + by);
     return true;
+  }
+
+  textList(name: string): TextList | undefined {
+    return this.lists.get(name.toLowerCase());
+  }
+
+  /** How many rows of a list fit in its box. */
+  listRows(n: UiNode): number {
+    const [, top, , bottom] = (n.value("position") ?? "0,0,0,0").split(",").map(Number);
+    return Math.max(1, Math.floor((bottom - top) / Number(n.value("linespace") ?? 32)));
+  }
+
+  private textListMessage(n: UiNode, message: number, arg: Value | undefined): void {
+    const key = n.name.toLowerCase();
+    const list = this.lists.get(key) ?? { groups: [], first: 0, sel: 0 };
+    this.lists.set(key, list);
+    const rows = this.listRows(n);
+    if (message === 0) list.groups.push(toText(arg ?? ""));
+    else if (message === 2) {
+      list.first = Math.round(toNumber(arg ?? 0) * Math.max(0, list.groups.length - rows));
+      list.sel = Math.max(list.first, Math.min(list.first + rows - 1, list.sel));
+      this.textListChanged(n, list);
+    } else if (arg instanceof Obj) {
+      // The groups in view, each with the top of its row: the script counts them to place its icons.
+      const space = Number(n.value("linespace") ?? 32);
+      const up = Number(n.value("upoffset") ?? 0);
+      for (let i = 0; i < rows && list.first + i < list.groups.length; i++) arg.set(`l${i}`, up + i * space);
+    }
+  }
+
+  private textListChanged(n: UiNode, list: TextList): void {
+    const span = Math.max(0, list.groups.length - this.listRows(n));
+    list.first = Math.max(0, Math.min(span, list.first));
+    this.fire("evntUpdateFormtText", [n.name, list.first, 0]);
+    this.fire("SetScrollerPos", [n.name, span ? list.first / span : 0]);
+  }
+
+  private stepTextList(n: UiNode, command: string): boolean {
+    const list = this.lists.get(n.name.toLowerCase());
+    if (!list?.groups.length) return false;
+    if (command === "activate" || command === "click") {
+      this.fire("FormatedTextActivate", [n.name, list.sel]);
+      return true;
+    }
+    const rows = this.listRows(n);
+    const by = { upstep: -1, downstep: 1, speedup: -rows, speeddown: rows }[command];
+    if (!by) return false;
+    list.sel = Math.max(0, Math.min(list.groups.length - 1, list.sel + by));
+    if (list.sel < list.first) list.first = list.sel;
+    else if (list.sel >= list.first + rows) list.first = list.sel - rows + 1;
+    this.textListChanged(n, list);
+    return true;
+  }
+
+  /** A click on a row of a text list: it is chosen and activated. */
+  clickTextList(node: string, row: number): void {
+    const list = this.lists.get(node.toLowerCase());
+    if (!list || row < 0 || list.first + row >= list.groups.length) return;
+    list.sel = list.first + row;
+    this.command(node, "click");
+  }
+
+  /** A click on a scroller's track: the script is told where, and scrolls its list. */
+  clickScroller(fraction: number): void {
+    this.fire("ScrollPosChange", [Math.max(0, Math.min(1, fraction))]);
   }
 
   /** A click on a row of the quest list. */

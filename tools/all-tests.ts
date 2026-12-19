@@ -37,6 +37,8 @@ const steps: Step[] = [
   { name: "Land encounters", command: "npx tsx tools/fantom-test.ts --show", browser: true },
   { name: "A battle met on the map", command: "npx tsx tools/battle-test.ts --show", browser: true },
   { name: "The command menus", command: "npx tsx tools/command-test.ts shots --show", browser: true },
+  { name: "The abilities screen", command: "npx tsx tools/abilities-test.ts shots --show", browser: true },
+  { name: "The main quest walk", command: "npx tsx tools/walkthrough-test.ts shots --show", browser: true },
 ];
 if (!args.includes("--quick")) steps.push({ name: "Every location", command: "npx tsx tools/shot.ts shots --sweep --show", browser: true });
 if (args.includes("--input")) steps.push({ name: "Real mouse and keys", command: "npx tsx tools/input-test.ts", browser: true });

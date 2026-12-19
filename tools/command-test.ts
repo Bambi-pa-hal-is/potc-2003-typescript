@@ -97,6 +97,32 @@ const pick = async (note: string) => {
   return at;
 };
 
+await page.evaluate(() => { (window as any).potc.helm.sail = 1; });
+await press("q");
+await page.waitForFunction(() => document.querySelector("#ui.active") && !document.pointerLockElement);
+check("Q opens the sea menu and releases the cursor", (await menu()).stage === "ship");
+const clickIcon = async (slot: number) => page.mouse.click((48 + slot * 68) * 2, 432 * 1.5);
+await clickIcon(0);
+const mouseRow = await menu();
+const sails = mouseRow.notes.indexOf("Sails");
+check("clicking the ship opens its command row", mouseRow.stage === "commands" && sails >= 0, mouseRow);
+if (sails >= 0) {
+  const slot = Math.min(4, sails);
+  if (sails > 4) await press("ArrowRight", sails);
+  await page.mouse.move((48 + slot * 68) * 2, 432 * 1.5);
+  check("hover highlights the Sails icon", (await menu()).index === sails);
+  await clickIcon(slot);
+  check("clicking Sails opens its settings", (await menu()).stage === "speed");
+  await clickIcon(0);
+  await page.waitForFunction(() => document.pointerLockElement === document.querySelector("#view"));
+  check("clicking a setting furls the sails and restores pointer lock",
+    !(await menu()).open && await page.evaluate(() => (window as any).potc.helm.sail === 0));
+}
+await press("q");
+await press("Escape");
+await page.waitForFunction(() => !!document.pointerLockElement);
+check("Esc closes the mouse menu and restores pointer lock", !(await menu()).open);
+
 await press("Enter");
 let m = await menu();
 check("Enter brings up the player's ship", m.open && m.stage === "ship" && m.hud, m);

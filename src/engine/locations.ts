@@ -156,6 +156,7 @@ export interface ModelSetup {
   /** uvslide: u0, v0, u1, v1 in texture widths per second. */
   slide: [number, number, number, number];
   reflection: number;
+  foam: boolean;
   locator: { group: string; name: string } | null;
   rotate: [number, number, number] | null;
 }
@@ -170,6 +171,7 @@ function modelSetup(entry: Attr): ModelSetup {
     level: level ? Number(level) : null,
     slide: [n("uvslide.u0"), n("uvslide.v0"), n("uvslide.u1"), n("uvslide.v1")],
     reflection: n("reflection"),
+    foam: entry.str("foam") === "1",
     locator: group && name ? { group, name } : null,
     rotate: entry.get("rotate") ? [n("rotate.x"), n("rotate.y"), n("rotate.z")] : null,
   };

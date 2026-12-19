@@ -35,6 +35,19 @@ async function onMap(g: G): Promise<void> {
   g.stormGenerator.update = () => null;
 }
 
+export const PORT_FOAM_STOPS = [
+  ["Redmond", "REDMOND_PORT", "sea_1_back"],
+  ["Greenford", "Greenford_port", "reload2_back"],
+  ["Greenford (quest version)", "Fake_Greenford_port", "reload2_back"],
+  ["Falaise de Fleur harbor", "Falaise_de_fleur_port_01", "sea_back"],
+  ["Falaise de Fleur shipyard", "Falaise_de_fleur_port_02", "locationext_back"],
+  ["Isla Muelle", "Muelle_port", "reload1_back"],
+  ["Conceição", "Conceicao_port", "reload2_back"],
+  ["Douwesen", "Douwesen_port", "reload2_back"],
+  ["Quebradas Costillas", "QC_port", "reload1"],
+  ["Khael Roa", "KhaelRoa_port", "reload2"],
+] as const;
+
 const STOPS: Stop[] = [
   {
     title: "Oxbay port: the log, and rings on the water",
@@ -72,14 +85,15 @@ const STOPS: Stop[] = [
   {
     title: "A fair sea: bow foam, flags, rigging, gulls",
     look: [
-      "W for more sail. Watch the foam pushed up each side of the bow as she gathers speed.",
+      "The ship starts underway. Look for foam along both sides of the bow, including against open water.",
       "Flags stream downwind from the mastheads; ropes and shrouds run between the masts.",
-      "Gulls circle high up (specks, as in the original). Tab puts you on deck; Tab again comes back.",
+      "Gulls circle high up. Tab puts you on deck, WASD walks and Space jumps. Tab again returns to the helm.",
       "Opinion: the foam's strength, the flags' movement, the rigging's thickness.",
     ],
     setup: async (g) => {
       await atSea(g);
       g.helm.sail = 1;
+      g.helm.speed = 10; // Start underway so the speed-dependent bow foam is visible on arrival.
     },
   },
   {
@@ -116,14 +130,26 @@ const STOPS: Stop[] = [
   {
     title: "A sea fight",
     look: [
-      "An enemy ship 300 m off is hostile. Space fires the broadside facing her; W, S, A, D sail.",
-      "She reloads and fires back, and keeps clear of the island. F8 makes you invulnerable if it gets too hot.",
-      "Opinion: is the fight too easy or too hard? Does she move like a ship in the original?",
+      "Both ships hold position broadside to broadside. Aim the camera at the enemy and press Space to fire.",
+      "She reloads and fires back. Boarding is disabled for this stop. F8 makes you invulnerable.",
+      "Opinion: how do the broadsides, reloads and damage feel?",
     ],
     setup: async (g) => {
       const type = g.shops.randomShip();
-      await atSea(g, [{ type, x: 210, z: 210, sails: "parus_england.tga" }]);
-      for (const e of g.enemies) g.turnHostile(e);
+      const yaw = 0.8;
+      const distance = 45;
+      await atSea(g, [{ type, yaw, x: distance * Math.cos(yaw), z: -distance * Math.sin(yaw), sails: "parus_england.tga" }]);
+      const hold = (helm: G) => {
+        helm.speed = helm.sail = helm.rotate = 0;
+        helm.step = () => {};
+      };
+      hold(g.helm);
+      for (const enemy of g.enemies) {
+        g.turnHostile(enemy);
+        hold(enemy.war.helm);
+        g.session.vm.call("Character_SetAbordageEnable", [enemy.captain, 0]);
+      }
+      g.seaYaw = yaw + Math.PI / 2;
     },
   },
   {
@@ -162,6 +188,7 @@ const STOPS: Stop[] = [
     title: "The command menu at sea",
     look: [
       "Enter opens the menu: your ship first, then her commands. Arrows choose, Enter gives the order, Esc puts it away.",
+      "Q opens the same menu with a cursor. Hover to highlight an icon and click to select it.",
       "Try Sails, Reload (charges) and SailTo. Opinion: does it feel like the original's menu?",
     ],
     setup: async (g) => {
@@ -172,7 +199,7 @@ const STOPS: Stop[] = [
   {
     title: "The world map: storm clouds, calendar, compass, wakes",
     look: [
-      "A storm sits off your bow: banks of white cloud slowly turning. Sail into it and you are in a storm at sea.",
+      "A dark storm bank turns off your bow. Sail into it to enter a storm at sea.",
       "Top right: the calendar's brass dial with its rolling date and the sky window. Bottom right: the compass.",
       "W to sail: a faint wake trails behind. Opinion: the clouds' look, and where the dial and compass sit.",
     ],
@@ -199,7 +226,7 @@ const STOPS: Stop[] = [
   {
     title: "The world map: a battle between two ships",
     look: [
-      "Two ships at war lie just ahead, firing on each other in smoke.",
+      "Two ships at war hold position just ahead for this review. Watch the smoke from their broadsides.",
       "Sail near and E joins the battle at sea, where they go on fighting each other.",
       "Opinion: the smoke on the map, and the battle at sea.",
     ],
@@ -209,11 +236,32 @@ const STOPS: Stop[] = [
       g.mapShip.z = 150;
       g.mapShip.yaw = 0;
       const Ship = g.mapShip.constructor;
-      const first = { kind: "warring", ship: new Ship(10, 175, 0), life: 900, goal: null, nation: 0, fadeIn: 1, fade: 1 } as G;
-      first.partner = { kind: "warring", ship: new Ship(-2, 175, Math.PI), life: 900, goal: null, nation: 0, fadeIn: 1, fade: 1, partner: first };
+      const first = { kind: "warring", ship: new Ship(6, 170, 0), life: 900, goal: null, nation: 0, fadeIn: 1, fade: 1 } as G;
+      first.partner = { kind: "warring", ship: new Ship(-6, 170, Math.PI), life: 900, goal: null, nation: 0, fadeIn: 1, fade: 1, partner: first };
+      for (const entry of [first, first.partner]) {
+        entry.ship.speed = 0;
+        entry.ship.steer = () => {};
+      }
       for (let i = 0; i < 40 && !g.encounters.some((x: G) => x.e.kind === "warring"); i++) g.addEncounter(first);
+      for (const entry of g.encounters) {
+        if (!entry.smoke || (entry.e !== first && entry.e !== first.partner)) continue;
+        let firstRoll = true;
+        entry.smoke.sim.update(0.05, entry.e.ship, 1, () => {
+          if (!firstRoll) return Math.random();
+          firstRoll = false;
+          return 0;
+        });
+      }
     },
   },
+  ...PORT_FOAM_STOPS.map(([name, location, locator]): Stop => ({
+    title: `${name}: shoreline foam`,
+    look: ["Look along the waterline for foam around the shore. Walk along the waterfront to see it from different angles."],
+    setup: async (g) => {
+      await g.enter(location, "reload", locator);
+      await settled(g);
+    },
+  })),
   {
     title: "End of the tour",
     look: ["That is all. Page Up goes back; reload the page without ?tour to play normally."],

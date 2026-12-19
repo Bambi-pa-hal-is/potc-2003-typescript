@@ -17,10 +17,11 @@ import { BrowserStore, dumpObj, restoreObj, SAVE_VERSION, type SavedGame } from 
 import { ShipModel } from "./ship";
 import { FireEffects } from "./shipfire";
 import { Battery, cannonDamage, FORT_ABORDAGE, FORT_NORMAL } from "./fort";
-import { ramShips, Ball, BALL_TIME_SCALE, CANNON_12, fightOrders, fleeOrders, maxRange, sail, Warship, type SeaPerks, type ShipClass, type Side } from "./seabattle";
+import { ramShips, Ball, BALL_TIME_SCALE, CANNON_12, fightOrders, fleeOrders, followOrders, maxRange, sail, Warship, type SeaPerks, type ShipClass, type Side } from "./seabattle";
 import { MapCompass, MapCounter } from "./mapcounter";
-import { Splashes, depthCheck } from "./splash";
-import { stormClouds, stormHeight, type WdmCloud } from "./wdmcloud";
+import { Splashes } from "./splash";
+import { Rain } from "./rain";
+import { AmbientCloudField, stormClouds, stormOpacity, STORM_CLOUD_HEIGHT, STORM_KILL_DISTANCE, type WdmCloud } from "./wdmcloud";
 import { ShipFoam } from "./seafoam";
 import { GameLog } from "../ui/gamelog";
 import { WaterRings, type RingKind } from "./waterrings";
@@ -42,7 +43,7 @@ import { loadLocationTable, type LocationDef, type ModelSetup, type ReloadLink }
 import { isOnDuty, loadPeople, type PersonDef } from "./people";
 import { followRadius, emptyInput, Player, type PlayerInput } from "./player";
 import { schemesFor, SoundSystem } from "./sound";
-import { Sea, SUN_GLOW_DISTANCE, SUN_GLOW_SIZE, WEATHER_ID } from "./sea";
+import { loadShoreMap, type ShoreMap, Sea, SUN_GLOW_DISTANCE, SUN_GLOW_SIZE, WEATHER_ID } from "./sea";
 import {  compositeFragment, quadVertex, skyFragment, skyVertex } from "./shaders";
 import type { Order, Stage } from "./actors";
 import { bootStory, doorOpen, LOCATION_LOAD, LOCATION_UNLOAD, location as storyLocation } from "./story";
@@ -69,10 +70,29 @@ const CHARACTER_FADE_DISTANCE = 0.8;
 /** How close an actor comes to start a conversation. */
 const ACTOR_TALK_DISTANCE = 1.8;
 const ABSENT_ACTOR_SECONDS = 2;
+/** How long someone whose address is this place may take to be logged in before their errand is called absent. */
+const ABSENT_ARRIVING_SECONDS = 10;
+/**
+ * A quest errand's walk as Location.dll does it, measured with Frida on Massoni's walk to Oxbay_town's gate: about
+ * 1.52 m a second, a turn of about 0.13 s before the first step, and there within 0.3 m (the goto's arrival radius).
+ */
+const ERRAND_WALK_SPEED = 1.52;
+const ERRAND_ARRIVE = 0.3;
+const ERRAND_SET_OFF = 0.13;
+/** What actors are told and finish, beside the scripts' Trace lines, when the side-by-side test asks for it. */
+const sbsTrace = (line: string) => {
+  if ((globalThis as { potcTrace?: boolean }).potcTrace) console.log(`[trace] ${line}`);
+};
 const QUEST_FADE_SECONDS = 0.5; // LAi_Fade's quests run at 0.5 and 1
 const DEFAULT_LOCATOR_RADIUS = 1;
 /** Characters block each other as circles of this radius. */
 const BODY_RADIUS = 0.55;
+/**
+ * Locator checks are on a character's centre, and bodies here keep each other 1.1 m apart, which the original's smaller
+ * characters did not. Tutorial_FollowTheSpyglass needs the player and Hatcher both inside 0.5 m of one locator, which
+ * 1.1 m of separation made impossible. Every radius gets this much extra.
+ */
+const LOCATOR_BODY_SLACK = 0.3;
 const MAX_PEOPLE = 40;
 
 /** Standing clips by script type. The first the skeleton has is used. */
@@ -80,6 +100,8 @@ const IDLE_CLIPS: Record<string, string[]> = {
   Sit: ["Sit_Look_Around", "idle_2"],
   Barman: ["Barman_idle", "idle_2"],
   Huber: ["Gov_think_1", "Gov_Look_Around", "idle_2"],
+  // LAi_type_poor_Init: the beggar's idle actions are Ground_sitting, Ground_look_around and Ground_Scratch.
+  Poor: ["Ground_sitting", "idle_2"],
 };
 const WANDERERS = new Set(["Citizen", "Patrol", "Waitress"]);
 
@@ -135,7 +157,15 @@ const SEA_ACTION_MAP = 9;
 /** Shadow.Density.Head and Foot of the weather in use, argb(255,96,96,96) and argb(255,96,96,64). */
 const SHADOW_DENSITY_HEAD: [number, number, number] = [96 / 255, 96 / 255, 96 / 255];
 const SHADOW_DENSITY_FOOT: [number, number, number] = [96 / 255, 96 / 255, 64 / 255];
-const MAP_CAMERA_RADIUS = 190;
+/**
+ * WorldMap.dll's camera (REA: the constructor at 0x10001000, the init at 0x100010e0, the update at 0x10001150 and its
+ * placement at 0x10001610). The script gives the height, worldMap.wdmCameraY = 250 (the camera clamps it to 50..300);
+ * the constructor's pitch is 1.0 rad; the camera looks at a point height / tan(pitch) ahead of its own position, so it
+ * is height / sin(pitch) from what it looks at.
+ */
+const MAP_CAMERA_HEIGHT = 250;
+const MAP_CAMERA_PITCH = 1.0;
+const MAP_CAMERA_RADIUS = MAP_CAMERA_HEIGHT / Math.sin(MAP_CAMERA_PITCH);
 const MAP_TO_SEA_ENCOUNTERS_SCALE = 10; // WDM_MAP_TO_SEA_ENCOUNTERS_SCALE
 /** objActivePerkShower.Textures: each texture's pictures across and down, the lit halves counted in. */
 const PERK_GRIDS: Record<string, [number, number]> = { sea_abilitys: [8, 2], landcommands: [4, 4], timespeed: [1, 1], sinking: [1, 1] };
@@ -145,6 +175,16 @@ const ISLAND_HIT = 3;
 const DECK_EYE_HEIGHT = 1.6;
 const DECK_STEP_UP = 0.5;
 const DECK_WALK_SPEED = 4;
+interface DeckView {
+  x: number;
+  z: number;
+  floor: number;
+  eyeHeight: number;
+  yaw: number;
+  pitch: number;
+  jump: number;
+  velocity: number;
+}
 /** Where SailTo hands the helm back: within a long broadside of her target. */
 const SAIL_TO_ARRIVED = 150;
 const MAP_CONTACT_DISTANCE = 12;
@@ -170,18 +210,9 @@ const HULL_BEAM = 3;
 const STORM_LOCK_SECONDS = 60; // iStormLockSeconds
 /** The harbour limit does not apply out at sea, and storms use the waves' full height. */
 const OPEN_SEA_HEIGHT = 1000;
-/** Rain.NumDrops is 10000; a fifth of them drawn as lines reads the same, and costs far less. */
-/** The Rain object WhrCreateRainEnvironment fills from the weather: these are what it falls with. */
-interface RainParams {
-  drops: number;
-  radius: number;
-  height: number;
-  speed: number;
-  length: number;
-  color: number;
-}
-/** Drops drawn at most: the storm weathers ask for 10,000, which this many in the eye's box looks the same as. */
-const MAX_RAIN_DROPS = 4000;/** The original's R key speeds time at sea. Here Shift does, as it is already the run key. */
+/** A quarter of the original rain vertices per block keeps the browser draw cost down. */
+const MAX_RAIN_DROPS = 2500;
+/** The original's R key speeds time at sea. Here Shift does, as it is already the run key. */
 const SEA_TIME_SCALE = 4;
 const SAIL_NAMES: Record<number, string> = { 0: "Sails furled", 0.5: "Half sail", 1: "Full sail" };
 
@@ -199,6 +230,10 @@ interface SeaEnemy {
   hostile: boolean;
   /** Her group in AIGroups[], if she is a quest ship. */
   group: string | null;
+  /** A companion of the player's: sails with the flagship and fights whoever is at war with her. */
+  friend?: boolean;
+  /** A companion's place in the line (0 is the first). */
+  slot?: number;
   /** AIShipMoveController's look ahead for land: when to look again, and which way she is turning off it. */
   shoreCheck?: number;
   shoreTurn?: number;
@@ -238,6 +273,8 @@ interface SeaFoe {
   /** Where a quest group waits in the island's locators, and her place in its line. */
   locator?: { group: string; name: string };
   line?: number;
+  /** One of the player's companions: put by the flagship. */
+  friend?: boolean;
 }
 
 /** The spyglass in use. */
@@ -251,6 +288,8 @@ const BATTLE_SPACING = 160;
 const FANTOM_SLOTS = 32;
 /** MIN_ENEMY_DISTANCE_TO_DISABLE_MAP_ENTER, and the same for coming ashore. */
 const MIN_ENEMY_DISTANCE = 400;
+/** How far a companion looks for a ship to fight. */
+const COMPANION_SIGHT = 900;
 /** AIGroup::fDistanceBetweenGroupShips: a group lies in line astern. */
 const GROUP_SPACING = 250;
 const RELATION_CHECK_SECONDS = 1;
@@ -264,6 +303,10 @@ const SEA_FADE_IN = 0.5;
 
 /** LAi_group: nobody, the player's crew, or LAI_GROUP_BRDENEMY. */
 const CREW = 1;
+/** Seconds, at least, between an NPC's swings. */
+const NPC_ATTACK_GAP = 0.8;
+/** How near the player an officer must be to look for someone to fight. */
+const OFFICER_SEEK_RANGE = 6;
 const BOARDERS = 2;
 /** Ship_CheckMainCharacter runs on SHIP_CHECK_RELOAD_ENABLE's second, not every frame. */
 const ABORDAGE_CHECK_SECONDS = 1;
@@ -275,6 +318,10 @@ interface Person {
   side: number;
   /** Who a boarder is fighting. Null is the player. */
   foe: Person | null;
+  /** How close a chasing fighter was last time she made headway, and for how long she has not. */
+  chaseMark?: { distance: number; time: number };
+  /** Seconds until the next fight trace line. */
+  traceAt?: number;
   character: Character;
   walker: Walker | null;
   pos: Vec3;
@@ -321,6 +368,8 @@ export class Game {
   private peacefulMusic: string | null = null;
   private wasAir = false;
   private readonly sheets = new Map<PersonDef, Obj>();
+  /** Where everyone was meant to be at the last login or recast: a quest that moves someone here logs them in. */
+  private readonly lastLocation = new Map<PersonDef, string>();
   private gunReady = 1;
   private respawn = 0;
   loading = false;
@@ -386,6 +435,15 @@ export class Game {
   /** BallSplash: where balls fall in. */
   private splashes: Splashes | null = null;
   private splashesLoading = false;
+  private shoreMap: ShoreMap | null = null;
+  private shoreTarget: THREE.WebGLRenderTarget | null = null;
+  private readonly shoreCamera = new THREE.OrthographicCamera(-256, 256, 256, -256, 0, 96);
+  private readonly shoreDepthMaterial = new THREE.MeshDepthMaterial({
+    colorWrite: false,
+    // Keep the shoreline and seabed, excluding elevated surfaces such as pier decking.
+    clippingPlanes: [new THREE.Plane(new THREE.Vector3(0, -1, 0), 0.5)],
+  });
+  private hasShoreMeshes = false;
   private readonly afterSea = new THREE.Scene();
   /** The level's mirrored frame inside afterSea, and the world's depth that what is drawn there hides behind. */
   private readonly afterSeaWorld = new THREE.Group();
@@ -400,7 +458,6 @@ export class Game {
   private sinks: { schedule: SinkSchedule; slots: ({ piece: Flotsam; mesh: THREE.Object3D } | null)[] }[] = [];
   /** WaterRings.dll: rings where feet come down in water. */
   private waterRings: WaterRings | null = null;
-  private ringsLoading = false;
   private foamTexture: THREE.Texture | null = null;
   /** rigging.dll's FLAG: each ship's flags, by nation. */
   private readonly flags = new Map<ShipModel, ShipFlags>();
@@ -416,7 +473,7 @@ export class Game {
   private butterflies: { flight: ButterflyFlight; meshes: ButterflyMeshes } | null = null;
   private butterflyGround = 0;
   /** SeaDeckCamera: where on deck the eye stands, in the ship's own frame, and where it looks. Null for the ship camera. */
-  private deckView: { x: number; z: number; yaw: number; pitch: number } | null = null;
+  private deckView: DeckView | null = null;
   /** DeckCamera_Forward and DeckCamera_Backward: the mouse buttons held. */
   private deckWalk = 0;
   /** SHIPPOINTER: the arrow over the ship being chosen in the command menu, and how far through its bob it is. */
@@ -458,6 +515,16 @@ export class Game {
   private flagship: Warship | null = null;
   /** The location the player's ship lies at: SetCharacterShipLocation. New games begin in Oxbay's port. */
   private shipAt = "oxbay_port";
+
+  /**
+   * The ship lies at this location. The scripts read it from the main character (location.from_sea: SetPlayerShipLocation
+   * on landing, what the Ship_location quest condition and GetCharacterShipLocation test), so it goes there too.
+   */
+  moorShip(location: string): void {
+    this.shipAt = location.toLowerCase();
+    this.session.player.set("location.from_sea", location);
+  }
+
   /** The middle of the weather's Wind.Speed.Min and Max, at its Wind.Angle. */
   private wind: Wind = { angle: 2, speed: 6.5 };
   /** Each file of Weather/Init, for finding a preset in. */
@@ -497,15 +564,15 @@ export class Game {
     scaleY: number;
     next: number;
     life: number;
-    flashLife: number;
+    flickerMask: number;
+    intensity: number;
     thunder: { delay: number; pos: Vec3 }[];
   } | null = null;
-  private rain: THREE.LineSegments | null = null;
-  private rainDrops: Float32Array | null = null;
-  private rainParams: RainParams | null = null;
-  private storms: { storm: MapStorm; height: number; age: number; clouds: { cloud: WdmCloud; sprites: THREE.Sprite[] }[] }[] = [];
+  private rain: Rain | null = null;
+  private storms: { storm: MapStorm; opacity: number; fading: boolean; clouds: { cloud: WdmCloud; sprites: THREE.Sprite[] }[] }[] = [];
   /** clouds.tga cut into its four pictures. */
   private cloudFrames: THREE.Texture[] | null = null;
+  private ambientClouds: { field: AmbientCloudField; sprites: THREE.Sprite[][][] } | null = null;
   private readonly stormGenerator = new StormGenerator();
   private alarmedAtSea = false;
   /** The hull between fights lives on the character sheet, where the shipyard and capture scripts read it. */
@@ -616,6 +683,8 @@ export class Game {
 
     const size = this.renderer.getDrawingBufferSize(new THREE.Vector2());
     this.target?.dispose();
+    this.shoreTarget?.dispose();
+    this.shoreTarget = null;
     this.target = new THREE.WebGLRenderTarget(size.x, size.y, {
       samples: 4,
       depthTexture: new THREE.DepthTexture(size.x, size.y, THREE.UnsignedIntType),
@@ -676,11 +745,22 @@ export class Game {
     this.shops?.outfitPlayer(armed);
     session.player.set("FaceId", this.faces.get("blaze") ?? 0);
     this.sheets.clear();
+    // Some ids are made twice, in different places (Oxbay_Street_merchant_1 in the port and in the town, Falaise de
+    // Fleur Soldier 14 and 15): they are two characters, so the n-th made with an id is the n-th character with it.
+    const byId = new Map<string, Obj[]>();
+    for (const c of session.characters) {
+      const id = c?.get("id")?.toLowerCase();
+      if (id) byId.set(id, [...(byId.get(id) ?? []), c]);
+    }
+    const taken = new Map<string, number>();
     for (const def of this.peopleDefs) {
       // The scripts' character is the one quests change. A sheet is only for those they leave out.
-      const known = session.indexOf(def.id);
-      if (known >= 0) {
-        this.sheets.set(def, session.characterAt(known));
+      const id = def.id.toLowerCase();
+      const nth = taken.get(id) ?? 0;
+      taken.set(id, nth + 1);
+      const known = byId.get(id)?.[nth];
+      if (known) {
+        this.sheets.set(def, known);
         continue;
       }
       const sheet = new Obj();
@@ -729,25 +809,21 @@ export class Game {
     }
   }
 
-  /** Location.dll's step in water: a ring for WaterRings, once its picture is in. */
+  /** Location.dll's step in water: a ring for WaterRings. */
   private ringStep(pos: Vec3, yaw: number, kind: RingKind): void {
-    if (!this.location?.hasSea) return;
-    if (!this.waterRings) {
-      if (this.ringsLoading) return;
-      this.ringsLoading = true;
-      void getTexture("ring.tga").then((t) => {
-        this.ringsLoading = false;
-        if (!t || this.waterRings) return;
-        this.waterRings = new WaterRings(t, this.lighting.ambient, this.afterSeaDepth, this.afterSeaViewport);
-        if (!this.afterSeaWorld.parent) {
-          this.afterSeaWorld.scale.z = -1;
-          this.afterSea.add(this.afterSeaWorld);
-        }
-        this.afterSeaWorld.add(this.waterRings.mesh);
-      });
-      return;
+    if (this.location?.hasSea) this.waterRings?.add(pos.x, pos.z, yaw, kind);
+  }
+
+  private async loadWaterRings(): Promise<void> {
+    if (this.waterRings) return;
+    const texture = await getTexture("ring.tga");
+    if (!texture || this.waterRings) return;
+    this.waterRings = new WaterRings(texture, this.lighting.ambient, this.afterSeaDepth, this.afterSeaViewport);
+    if (!this.afterSeaWorld.parent) {
+      this.afterSeaWorld.scale.z = -1;
+      this.afterSea.add(this.afterSeaWorld);
     }
-    this.waterRings.add(pos.x, pos.z, yaw, kind);
+    this.afterSeaWorld.add(this.waterRings.mesh);
   }
 
   private onPlayerClipEvent(event: string): void {
@@ -992,10 +1068,34 @@ export class Game {
     await this.setLightning(preset);
   }
 
+  /**
+   * LAi_Character_CanDialog: may the player start a conversation with them? Not with chr_ai.disableDlg set, and an actor
+   * (LAi_type_actor_CanDialog) only while coming to talk (LAi_ActorDialog: dialoggo) or waiting to be spoken to
+   * (LAi_ActorWaitDialog: dialogwait). Massoni walking to citizen018 outside Oxbay cannot be stopped for a word.
+   */
+  canTalkTo(person: Person): boolean {
+    const sheet = person.sheet;
+    if (!sheet) return true;
+    if (Number(sheet.get("chr_ai.disableDlg") || 0) !== 0) return false;
+    if (String(sheet.get("chr_ai.type") ?? "").toLowerCase() !== "actor") return true;
+    const order = this.orders.get(sheet);
+    if (order?.kind === "dialog") return !order.to || order.to === this.session.player;
+    // dialogwait: only with the one named (LAi_type_actor_CanDialog compares dlgchr with whoever asks)
+    return order?.kind === "stand" && order.by === "LAi_ActorWaitDialog" && (!order.with || order.with === this.session.player);
+  }
+
   /** The original stops the world with SetTimeScale(0). Here only the person spoken to stops. */
   private async talk(person: Person): Promise<void> {
     if (!person.sheet) return;
-    const line = await this.session.start(person.sheet);
+    // The dialog file may take a moment to fetch: until the first line is up, the conversation is still to begin, and the
+    // quest that waits for it to end (afterTalk) must not take the empty screen for an end.
+    this.talkStarting++;
+    let line: Awaited<ReturnType<typeof this.session.start>>;
+    try {
+      line = await this.session.start(person.sheet);
+    } finally {
+      this.talkStarting--;
+    }
     if (this.respawn > 0 || person.dead || person.hostile || this.alarm.active) return;
     if (!line) {
       this.showMessage(`${person.def.name} has nothing to say.`);
@@ -1017,6 +1117,71 @@ export class Game {
     return name || person.def.name;
   }
 
+  /** A walkable place a little way from the player, on the player's floor, nearest to where someone is coming from. */
+  private besidePlayer(from: Vec3): Vec3 | null {
+    return this.besidePoint(this.player.pos, from);
+  }
+
+  /** The same beside anyone: a walkable place a little way from them, on their floor, nearest to where someone is coming from. */
+  private besidePoint(pos: Vec3, from: Vec3): Vec3 | null {
+    const { mesh } = this;
+    if (!mesh) return null;
+    const toward = Math.atan2(from.x - pos.x, from.z - pos.z);
+    for (const radius of [1.2, 0.8]) {
+      for (let k = 0; k < 8; k++) {
+        const a = toward + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * (Math.PI / 4);
+        const x = pos.x + Math.sin(a) * radius;
+        const z = pos.z + Math.cos(a) * radius;
+        const found = mesh.findNode({ x, y: pos.y, z });
+        if (found.node >= 0 && Math.abs(found.y - pos.y) < 1.8) return { x, y: found.y, z };
+      }
+    }
+    return null;
+  }
+
+  /** Up from the chair for someone who was seated: no sitting order, and a walker on the floor beside the table. */
+  private getUp(who: Obj, by: string): void {
+    // The chair is no longer where they are: a walker on the nearest floor to it, and no sitting order.
+    this.orders.set(who, { kind: "stand", by });
+    const person = this.people.find((p) => p.sheet === who);
+    sbsTrace(`${by}: ${who.get("id")} gets up (${person ? (person.walker ? "on their feet already" : "from a chair") : "not here"})`);
+    if (!person || person.walker || !this.mesh) return;
+    // The original puts them a short way from the table, on the floor: the nearest of the place's goto points that
+    // stands on the walk mesh (its own nearest triangle can be a table top).
+    const mesh = this.mesh;
+    // On the same floor: a tavern has two, and the nearest goto point on the plan can be one storey down.
+    const floor = this.gotoPoints()
+      .filter((g) => mesh.findNode(g).node >= 0 && Math.abs(g.y - person.pos.y) < 2.5)
+      .sort((a, b) => Math.hypot(a.x - person.pos.x, a.z - person.pos.z) - Math.hypot(b.x - person.pos.x, b.z - person.pos.z))[0];
+    // But first of all where the script just sent them: PlaceCharacter puts the officer at the goto locator nearest the
+    // player (ChangeCharacterAddressGroup), which is the short way from the table they are seen to be moved.
+    const address = this.addressOf(person.def);
+    const spot = address.location.toLowerCase() === this.location?.id.toLowerCase() ? this.findLocator(address.group, address.locator) : undefined;
+    const placed = spot ? { x: spot.matrix[12], y: spot.matrix[13], z: spot.matrix[14] } : undefined;
+    const start = placed && mesh.findNode(placed).node >= 0 ? placed : floor ?? mesh.nearestPoint(person.pos);
+    sbsTrace(`${by}: stands at ${start.x.toFixed(1)},${start.z.toFixed(1)} (${placed ? "the locator the script gave" : "the nearest floor"}); the player is at ${this.player.pos.x.toFixed(1)},${this.player.pos.z.toFixed(1)}`);
+    person.yaw = Math.atan2(person.pos.x - start.x, person.pos.z - start.z) + Math.PI;
+    person.walker = new Walker(this.mesh, start, person.yaw, this.gotoPoints(), Math.random, CITIZEN_PACE);
+    person.pos = person.walker.pos;
+    person.idle = person.def.type === "Sit" ? "idle_1" : person.idle;
+    person.character.animator.play(person.idle);
+
+  }
+
+  /** The officers beside the player's portrait (SetOfficersIndex: Fellows.Passengers.Officers.id1 to id3): face and health. */
+  private officersHud(): { portrait: string; health: number }[] {
+    const { player, characters } = this.session;
+    const out: { portrait: string; health: number }[] = [];
+    for (let i = 1; i <= 3; i++) {
+      const index = toNumber(player.get(`Fellows.Passengers.Officers.id${i}`) ?? -1);
+      const officer = index > 0 ? characters[index] : undefined;
+      if (!officer || officer === player) continue;
+      const max = Number(officer.get("chr_ai.hp_max")) || 1;
+      out.push({ portrait: `interfaces\\portraits\\64\\face_${toNumber(officer.get("FaceId"))}.tga`, health: Math.max(0, Math.min(1, Number(officer.get("chr_ai.hp")) / max)) });
+    }
+    return out;
+  }
+
   /** What the interface draws over the 3D view this frame. */
   overlayView(selected: number): OverlayView {
     const { status } = this;
@@ -1030,6 +1195,7 @@ export class Game {
       },
       hud: {
         portrait: `interfaces\\portraits\\64\\face_${this.faces.get("blaze") ?? 0}.tga`,
+        officers: this.officersHud(),
         icons: [...(this.session.player.path("MessageIcons", false)?.children.values() ?? [])].map((m) => toNumber(m.get("pic"))),
         health: Math.max(0, status.hp / status.maxHp),
         gun: this.weapon === 2 && this.player.fighting ? this.gunReady : -1,
@@ -1050,7 +1216,7 @@ export class Game {
   }
 
   /** The battle interface: the navigator at the top right, and the ship's own icon at the lower left. */
-  private seaHud(): Pick<HudView, "navigator" | "shipIcon"> {
+  private seaHud(): Pick<HudView, "navigator" | "shipIcon" | "fleet"> {
     const { flagship, helm, shops } = this;
     if (!flagship || !helm || !shops || this.loading) return {};
     const loaded = (i: 0 | 1) => 1 - Math.min(1, flagship.loaded[i] / flagship.reloadSeconds());
@@ -1068,6 +1234,11 @@ export class Game {
         ships: this.enemies.map(({ war }) => ({ x: war.helm.x - helm.x, z: war.helm.z - helm.z, yaw: war.helm.yaw, dead: war.sinking })),
       },
       shipIcon: icon ? { ...icon, hull: flagship.hp / flagship.type.hp, sail: flagship.fit.maxSp ? flagship.sp / flagship.fit.maxSp : 1 } : undefined,
+      // BattleInterface's ship list: each companion's ship beside the flagship's, with her own hull and sails
+      fleet: this.enemies.flatMap((e) => {
+        const own = e.friend && !e.war.sinking ? shops.shipIcon(e.captain) : null;
+        return own ? [{ ...own, hull: Math.max(0, e.war.hp / e.war.type.hp), sail: e.war.fit.maxSp ? e.war.sp / e.war.fit.maxSp : 1 }] : [];
+      }),
     };
   }
 
@@ -1179,6 +1350,7 @@ export class Game {
     storm = false,
     groups: string[] = [],
   ): Promise<void> {
+    this.session.player.set("location.from_sea", ""); // reload.c: to the sea, the ship is no longer moored
     const shops = this.shops;
     const island = islandId ? shops?.island(islandId) : null;
     const info = shops?.ship();
@@ -1202,18 +1374,21 @@ export class Game {
     vm.globals.set("bseaactive", 1);
     const quest = this.questFoes(shops, island?.id ?? null, groups).filter((q) => !foes.some((f) => f.captain === q.captain));
     if (quest.length) foes = [...foes.filter((f) => f.captain), ...quest];
+    foes = [...foes, ...this.companionFoes(shops)];
     await this.chooseWeather(storm);
     const lighting = this.lightingName;
     const base = island ? `RESOURCE/MODELS/${island.folder}` : "";
-    const [land, seabed, locatorFile, ship, foeModels, mapIslands] = await Promise.all([
+    const [land, seabed, locatorFile, ship, foeModels, mapIslands, shoreMap] = await Promise.all([
       island ? loadStaticModel(`${base}/${island.model}`, lighting, "", this.lighting) : null,
       island ? loadStaticModel(`${base}/${island.model}_seabed`, lighting, "", this.lighting) : null,
       island ? gameFile(`${base}/${island.locators}.gm`) : null,
       ShipModel.load(info.model, "parus_england.tga", this.lighting),
       Promise.all(foes.map((f) => ShipModel.load(f.type.model, f.sails ?? NATION_SAILS[PIRATE], this.lighting))),
       shops.mapIslands(),
+      island ? loadShoreMap(`RESOURCE/foam/islands/${island.model}.ini`) : null,
     ]);
     if (!ship || (island && (!land || !locatorFile))) {
+      shoreMap?.texture.dispose();
       this.loading = false;
       this.fadeIn(SEA_FADE_IN);
       this.showMessage(`The way to ${island?.id ?? "the open sea"} could not be loaded.`);
@@ -1227,10 +1402,14 @@ export class Game {
     this.mapWake = null;
     this.mapSea = null;
     this.clearLevel();
+    this.shoreMap = shoreMap;
     this.mesh = null; // no walk mesh at sea: this is what sends frame() to updateSea
     this.lights = [];
-    if (land) this.level.add(land.group);
-    if (seabed) this.level.add(seabed.group);
+    for (const terrain of [land, seabed]) {
+      if (!terrain) continue;
+      this.level.add(terrain.group);
+      this.addShoreMeshes(terrain.group);
+    }
     this.level.add(ship.group);
     const geometry = land ? collisionGeometry(land.gm) : null;
     if (geometry) {
@@ -1279,6 +1458,8 @@ export class Game {
     }
     this.helm = helm;
     this.shipModel = ship;
+    this.deckView = null;
+    this.deckWalk = 0;
     this.flagWidth = ship.width;
     this.seaIsland = island?.id ?? null;
     this.boardable = null;
@@ -1311,6 +1492,13 @@ export class Game {
       h.x = foe.x;
       h.z = foe.z;
       h.yaw = foe.yaw ?? Math.atan2(helm.x - foe.x, helm.z - foe.z);
+      if (foe.friend) {
+        // CompanionsLogin: astern of the flagship on its heading, each further ship a place farther back
+        const line = foe.line ?? 0;
+        h.x = helm.x - Math.sin(helm.yaw) * (70 + 45 * line) + Math.cos(helm.yaw) * (line % 2 === 0 ? 40 : -40);
+        h.z = helm.z - Math.cos(helm.yaw) * (70 + 45 * line) - Math.sin(helm.yaw) * (line % 2 === 0 ? 40 : -40);
+        h.yaw = helm.yaw;
+      }
       h.sail = foe.sinking ? 0 : 1;
       model.group.position.set(h.x, 0, h.z);
       model.group.rotation.y = h.yaw;
@@ -1322,9 +1510,9 @@ export class Game {
       war.rigWidth = width;
       war.firePlaces = model.firePlaces;
       war.sinking = !!foe.sinking; // ShipDead with KILL_BY_ABORDAGE: she goes down once the prize is left
-      const fights = !foe.group || shops.isEnemy(captain, foe.group);
-      h.sail = foe.sinking || !fights ? 0 : 1;
-      this.enemies.push({ war, model, sunk: 0, captain, width, hostile: fights && !foe.sinking, group: foe.group ?? null });
+      const fights = !foe.friend && (!foe.group || shops.isEnemy(captain, foe.group));
+      h.sail = foe.friend ? 1 : foe.sinking || !fights ? 0 : 1;
+      this.enemies.push({ war, model, sunk: 0, captain, width, hostile: fights && !foe.sinking, group: foe.group ?? null, friend: foe.friend, slot: foe.line });
     });
     const hostile = this.enemies.some((e) => e.hostile);
     this.seaYaw = helm.yaw;
@@ -1417,6 +1605,21 @@ export class Game {
     );
   }
 
+  /** The player's companions (Fellows.Companions.id1..3, as SetCompanionIndex fills them) that have a ship afloat. */
+  private companionFoes(shops: Shops): SeaFoe[] {
+    const { player, characters } = this.session;
+    const out: SeaFoe[] = [];
+    for (let i = 1; i <= 3; i++) {
+      const index = toNumber(player.get(`Fellows.Companions.id${i}`) ?? -1);
+      const captain = index > 0 ? characters[index] : undefined;
+      if (!captain || captain === player) continue;
+      const type = shops.classOf(captain);
+      if (!type || toNumber(captain.get("Ship.HP")) <= 0) continue;
+      out.push({ type, captain, friend: true, line: out.length, x: 0, z: 0, sails: NATION_SAILS[toNumber(player.get("nation"))] });
+    }
+    return out;
+  }
+
   /** Every ship of the quest groups due here. Groups named by Sea_LoginGroupNow go once. */
   private questFoes(shops: Shops, island: string | null, groups: string[] = []): SeaFoe[] {
     const { vm } = this.session;
@@ -1495,18 +1698,19 @@ export class Game {
     if (!helm || !ship) return;
     this.alarm.update(dt);
     if (this.status.dialog) Object.assign(input, emptyInput());
-    if (input.forward && !this.wasForward) helm.sailUp();
-    if (input.backward && !this.wasBackward) helm.sailDown();
+    const onDeck = !!this.deckView && !this.scope;
+    if (!onDeck && input.forward && !this.wasForward) helm.sailUp();
+    if (!onDeck && input.backward && !this.wasBackward) helm.sailDown();
     this.wasForward = input.forward;
     this.wasBackward = input.backward;
-    let rudder = (input.right ? 1 : 0) - (input.left ? 1 : 0);
-    if (rudder || input.forward || input.backward) this.sailTarget = null;
+    let rudder = onDeck ? 0 : Number(input.right) - Number(input.left);
+    if (!onDeck && (rudder || input.forward || input.backward)) this.sailTarget = null;
     rudder = this.autopilot(rudder, dt);
     const before = { x: helm.x, z: helm.z };
     const steps = input.sprint ? SEA_TIME_SCALE : 1;
     for (let i = 0; i < steps; i++) helm.step(dt, rudder, this.wind);
     this.updateStorm(dt * steps);
-    this.updateBattle(dt * steps, input.jumpPressed);
+    this.updateBattle(dt * steps, !onDeck && input.jumpPressed);
     if (!this.helm) return; // the ship went down
     this.updateAbordage(dt);
     if (this.loading) return; // a stronger crew has come over the side
@@ -1557,7 +1761,6 @@ export class Game {
       input.lookX = 0;
       input.lookY = 0;
     }
-    input.jumpPressed = false;
     const target = new THREE.Vector3(helm.x, this.shipY + SEA_CAMERA_HEIGHT, helm.z);
     const cos = Math.cos(this.seaPitch);
     const eye = new THREE.Vector3(
@@ -1567,12 +1770,13 @@ export class Game {
     );
     eye.y = Math.max(eye.y, (waves?.sample(eye.x, eye.z).y ?? 0) + 2);
     if (scope) this.lookThroughScope(helm);
-    else if (this.deckView && !this.flagship?.sinking) this.placeDeckCamera(this.deckView, g, dt);
+    else if (this.deckView && !this.flagship?.sinking) this.placeDeckCamera(this.deckView, ship, dt);
     else {
       this.deckView = null; // SeaCameras_SetDieCamera: a sinking ship is watched from outside
       this.camera.position.set(eye.x, eye.y, -eye.z);
       this.camera.lookAt(target.x, target.y, -target.z);
     }
+    input.jumpPressed = false;
     this.player.pos.x = helm.x;
     this.player.pos.z = helm.z;
 
@@ -1957,9 +2161,13 @@ export class Game {
    * BICommandsActivate and LICommandsActivate, then Left, Right, Confirm and Cancel: the sea's menu at the helm, the
    * land's on foot. Returns whether the key was the menu's.
    */
+  get atSea(): boolean {
+    return !!this.helm;
+  }
+
   commandKey(key: "activate" | "left" | "right" | "confirm" | "cancel"): boolean {
     const { commands } = this;
-    const atSea = !!this.helm;
+    const atSea = this.atSea;
     const onFoot = !!this.mesh && !this.mapShip && !this.status.dialog && !this.shops?.ui.open && this.respawn <= 0 && !this.over;
     if (this.loading || this.scope || (!atSea && !onFoot) || (commands.open && atSea !== this.commandsAtSea)) {
       commands.close();
@@ -2128,7 +2336,7 @@ export class Game {
         }
         if (!this.mayLeaveSea()) return;
         if (order.id === "Moor" && this.mooring) {
-          this.shipAt = this.mooring.go.toLowerCase();
+          this.moorShip(this.mooring.go);
           await this.enter(this.mooring.go, "reload", this.mooring.emerge);
           return;
         }
@@ -2173,78 +2381,22 @@ export class Game {
     if (this.helm && !this.loading && this.mayLeaveSea()) await this.enterMap();
   }
 
-  /**
-   * WhrCreateRainEnvironment: the weather's Rain, on land and at sea alike, falling in a box round the camera, which is
-   * all a player can see of it. Its colour is the weather's argb, its alpha left out as the rain module leaves it.
-   */
+  /** WhrCreateRainEnvironment fills the rain parameters from the active weather. */
   private setRain(): void {
-    if (this.rain) {
-      this.rain.parent?.remove(this.rain);
-      this.rain.geometry.dispose();
-      (this.rain.material as THREE.Material).dispose();
-      this.rain = null;
-      this.rainDrops = null;
-    }
-    const r = this.session.vm.globals.get("rain") as Obj | undefined;
-    const drops = Math.min(MAX_RAIN_DROPS, toNumber(r?.get("NumDrops") ?? 0));
-    if (!r || drops <= 0 || this.mapShip) return;
-    const n = (key: string, fallback: number) => Number(r.get(key)) || fallback;
-    const params: RainParams = { drops, radius: n("Radius", 30), height: n("Height", 30), speed: n("Speed", 18), length: n("DropLength", 2.12), color: n("Color", 0x494949) & 0xffffff };
-    const positions = new Float32Array(drops * 6);
-    const spots = new Float32Array(drops * 3);
-    for (let i = 0; i < drops; i++) {
-      spots[i * 3] = (Math.random() - 0.5) * 2 * params.radius;
-      spots[i * 3 + 1] = Math.random() * params.height;
-      spots[i * 3 + 2] = (Math.random() - 0.5) * 2 * params.radius;
-    }
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3).setUsage(THREE.DynamicDrawUsage));
-    // The weathers' grey of 73 on its own is all but lost against a grey sky: drawn added on, as rain catches the light.
-    // Where there is sea the rain is drawn after it, as the original draws its rain after the sea, and hides only
-    // behind what of the world is nearer; otherwise the sea's own pass painted over it.
-    const material = this.location?.hasSea
-      ? new THREE.ShaderMaterial({
-          vertexShader: "void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
-          fragmentShader: `${depthCheck}
-            uniform vec3 color;
-            void main() { hideBehindWorld(); gl_FragColor = vec4(color, 1.0); }`,
-          uniforms: { color: { value: new THREE.Color(params.color) }, sceneDepth: this.afterSeaDepth, viewport: this.afterSeaViewport },
-          transparent: true,
-          blending: THREE.AdditiveBlending,
-          depthWrite: false,
-          depthTest: false,
-        })
-      : new THREE.LineBasicMaterial({ color: params.color, transparent: true, blending: THREE.AdditiveBlending, fog: false, depthWrite: false });
-    const rain = new THREE.LineSegments(geometry, material);
-    rain.frustumCulled = false;
-    this.rain = rain;
-    this.rainDrops = spots;
-    this.rainParams = params;
-    (this.location?.hasSea ? this.afterSea : this.scene).add(rain);
-  }
-
-  /** Each drop falls at the weather's speed and comes round again at the top of the box. */
-  private updateRain(dt: number): void {
-    const { rain, rainDrops, rainParams: p } = this;
-    if (!rain || !rainDrops || !p) return;
-    const eye = this.camera.position;
-    const positions = rain.geometry.getAttribute("position") as THREE.BufferAttribute;
-    const a = positions.array as Float32Array;
-    for (let i = 0; i < p.drops; i++) {
-      const o = i * 3;
-      rainDrops[o + 1] -= p.speed * dt;
-      if (rainDrops[o + 1] < 0) rainDrops[o + 1] += p.height;
-      const x = eye.x + rainDrops[o];
-      const y = eye.y - p.height / 2 + rainDrops[o + 1];
-      const z = eye.z + rainDrops[o + 2];
-      a[i * 6] = x;
-      a[i * 6 + 1] = y;
-      a[i * 6 + 2] = z;
-      a[i * 6 + 3] = x;
-      a[i * 6 + 4] = y - p.length;
-      a[i * 6 + 5] = z;
-    }
-    positions.needsUpdate = true;
+    this.rain?.dispose();
+    this.rain = null;
+    const rain = this.session.vm.globals.get("rain") as Obj | undefined;
+    const drops = Math.min(MAX_RAIN_DROPS, toNumber(rain?.get("NumDrops") ?? 0));
+    if (!rain || drops <= 0 || this.mapShip) return;
+    const n = (key: string, fallback = 0) => rain.has(key) ? toNumber(rain.get(key)) : fallback;
+    const atSea = this.location?.hasSea;
+    this.rain = new Rain({
+      drops, radius: n("Radius", 30), height: Math.max(1, n("Height", 30)), speed: n("Speed", 18),
+      length: n("DropLength", 2.12), color: n("Color", 0x494949) & 0xffffff,
+      windAngle: this.wind.angle, windSpeed: this.wind.speed, windJitter: n("WindSpeedJitter"),
+      blendTime: n("TimeBlend"), maxBlend: n("MaxBlend", 255),
+    }, atSea ? { sceneDepth: this.afterSeaDepth, viewport: this.afterSeaViewport } : undefined);
+    (atSea ? this.afterSea : this.scene).add(this.rain.group);
   }
 
   private async setLightning(preset?: Obj): Promise<void> {
@@ -2275,7 +2427,8 @@ export class Game {
     bolt.center.set(0.5, 1);
     bolt.visible = flash.visible = false;
     this.scene.add(flash, bolt);
-    this.lightning = { bolt, flash, columns, rows, next: 1 + Math.random(), life: 0, flashLife: 0, thunder: [],
+    this.lightning = { bolt, flash, columns, rows, next: 1 + Math.random(), life: 0, intensity: 0, thunder: [],
+      flickerMask: toNumber(preset.get("Lightning.FlickerTime")),
       scaleX: toNumber(preset.get("Lightning.ScaleX")), scaleY: toNumber(preset.get("Lightning.ScaleY")) };
   }
 
@@ -2290,11 +2443,20 @@ export class Game {
       this.sound.play("thunder", sound.pos);
       return false;
     });
-    bolt.visible = (strike.life -= dt) > 0;
-    flash.visible = (strike.flashLife -= dt) > 0;
+    // WEATHER.dll 0x100059a0 flickers on the remaining millisecond count, then fades from full.
+    if (strike.life > 0) {
+      strike.intensity = (Math.trunc(strike.life * 1000) & strike.flickerMask) !== 0 ? 1 : 0;
+      strike.life -= dt;
+      if (strike.life <= 0) strike.intensity = 1;
+    }
+    if (strike.life <= 0) strike.intensity = Math.max(0, strike.intensity - dt * 10);
+    bolt.visible = flash.visible = strike.intensity > 0;
+    bolt.material.color.setScalar(strike.intensity);
+    flash.material.color.setScalar(strike.intensity);
     if ((strike.next -= dt) > 0) return;
     strike.next = 0.2 + Math.random() * 1.2;
-    if (this.shops?.ui.open) return;
+    const interfaceStates = this.session.vm.globals.get("interfacestates") as Obj | undefined;
+    if (toNumber(interfaceStates?.get("Launched") ?? 0)) return;
     const near = Math.floor(Math.random() * 31) === 15;
     const distance = near ? 20 + Math.random() * 200 : 1000 + Math.random() * 2000;
     const angle = Math.random() * 2 * Math.PI;
@@ -2310,10 +2472,13 @@ export class Game {
     flash.position.copy(bolt.position);
     flash.scale.set(1500, 1500, 1);
     strike.life = 0.1 + Math.random() * 0.1;
-    strike.flashLife = strike.life / 2;
+    strike.intensity = 1;
+    bolt.material.color.setScalar(1);
+    flash.material.color.setScalar(1);
     bolt.visible = flash.visible = true;
     if (distance < 120 || Math.floor(Math.random() * 4) === 1) {
-      strike.thunder.push({ delay: Math.trunc(distance / 333), pos: { x, y, z: -z } });
+      // The script passes this integer directly to PostEvent, whose delay is in milliseconds.
+      strike.thunder.push({ delay: Math.trunc(distance / 333) / 1000, pos: { x, y, z: -z } });
     }
   }
 
@@ -2361,11 +2526,8 @@ export class Game {
     }
     if (this.flagship) this.saveShip(this.flagship, this.session.player);
     await this.chooseWeather(false);
-    if (this.rain) {
-      this.rain.parent?.remove(this.rain);
-      this.rain.geometry.dispose();
-      this.rain = null;
-    }
+    this.rain?.dispose();
+    this.rain = null;
     this.storms = [];
     this.helm = null;
     this.flagship = null;
@@ -2398,6 +2560,11 @@ export class Game {
     }
     this.mapSea = mapSea;
     this.level.add(mapSea.group);
+    if (await this.loadMapCloudFrames()) {
+      const field = new AmbientCloudField();
+      const sprites = field.groups.map((group) => group.clouds.map((cloud) => this.makeMapCloud(cloud)));
+      this.ambientClouds = { field, sprites };
+    }
     this.mapShipModels = nations.map((n) => n!.group);
     this.mapView = new MapInstance(ship.group);
     this.mapView.addTo(this.level);
@@ -2422,7 +2589,7 @@ export class Game {
     this.mapWake = this.newWake(this.mapShip) ?? null;
     this.session.events?.fire("wdmCreateMap");
     this.seaYaw = start.yaw;
-    this.seaPitch = 0.95;
+    this.seaPitch = MAP_CAMERA_PITCH;
     this.status.location = "Caribbean";
     this.peacefulMusic = "music_map";
     this.sound.setSchemes(["sea_map"]);
@@ -2595,9 +2762,18 @@ export class Game {
       // A quest can turn a group on the player at any time, as Story_French_Squadron does.
       if (recheck && !enemy.hostile && enemy.group && this.shops?.isEnemy(enemy.captain, enemy.group)) this.turnHostile(enemy);
       // Who she fights: the group her task names while any of it floats, as two encounters met in battle do, else the player once hostile.
-      const target = this.groupFoe(enemy) ?? (enemy.hostile ? flagship : null);
+      const target = enemy.friend ? this.hostileNear(war) : this.groupFoe(enemy) ?? (enemy.hostile ? flagship : null);
       if (target && !war.helm.sail) war.helm.sail = 1;
-      const orders = !target ? { rudder: 0, fire: null, distance: 0 } : enemy.captain.get("Ship.Mode") === "Trade" ? fleeOrders(war, target) : fightOrders(war, target);
+      let orders: { rudder: number; fire: Side | null; distance: number } = !target
+        ? { rudder: 0, fire: null, distance: 0 }
+        : enemy.captain.get("Ship.Mode") === "Trade" && !enemy.friend
+          ? fleeOrders(war, target)
+          : fightOrders(war, target);
+      if (enemy.friend && !target) {
+        const follow = followOrders(war, flagship, enemy.slot ?? 0);
+        war.helm.sail = follow.sail;
+        orders = { rudder: follow.rudder, fire: null, distance: 0 };
+      }
       const before = { x: h.x, z: h.z };
       sail(war, this.keepOffShore(enemy, orders.rudder, dt), dt, this.wind);
       if (h.aground) {
@@ -2618,7 +2794,7 @@ export class Game {
       const { ball, mesh } = shot;
       ball.step(dt * BALL_TIME_SCALE);
       mesh.position.set(ball.x, ball.y, ball.z);
-      const struck = ships.find((s) => s !== ball.owner && !s.sinking && s.contains(ball.x, ball.y, ball.z));
+      const struck = ships.find((s) => s !== ball.owner && !s.sinking && !this.sameSide(ball.owner, s) && s.contains(ball.x, ball.y, ball.z));
       if (!struck && this.ballOnFort(ball)) {
         this.level.remove(mesh);
         return false;
@@ -2648,7 +2824,7 @@ export class Game {
           }
         }
       } else {
-        const rig = ships.find((s) => s !== ball.owner && !s.sinking && s !== ball.holed && s.inRigging(ball.x, ball.y, ball.z));
+        const rig = ships.find((s) => s !== ball.owner && !s.sinking && !this.sameSide(ball.owner, s) && s !== ball.holed && s.inRigging(ball.x, ball.y, ball.z));
         if (rig) {
           ball.holed = rig;
           rig.sailHit(ball.charge);
@@ -2740,6 +2916,27 @@ export class Game {
     this.shops?.fireAtFriend(enemy.captain, !!this.seaIsland);
     for (const e of this.enemies) if (e === enemy || (e.group && e.group === enemy.group)) this.turnHostile(e);
     this.showMessage(`${enemy.captain.get("Ship.Name") || "She"} returns fire!`);
+  }
+
+  /** The player's ship and her companions do not shoot each other. */
+  private sameSide(a: Warship, b: Warship): boolean {
+    const ours = (w: Warship) => w === this.flagship || this.enemies.some((e) => e.friend && e.war === w);
+    return ours(a) && ours(b);
+  }
+
+  /** A companion's target: the nearest ship at war with the player that is still afloat and not far off. */
+  private hostileNear(war: Warship): Warship | null {
+    let best: Warship | null = null;
+    let nearest = COMPANION_SIGHT;
+    for (const other of this.enemies) {
+      if (other.friend || !other.hostile || other.war.sinking) continue;
+      const d = Math.hypot(other.war.helm.x - war.helm.x, other.war.helm.z - war.helm.z);
+      if (d < nearest) {
+        nearest = d;
+        best = other.war;
+      }
+    }
+    return best;
   }
 
   /** AITASK_ATTACK on another group: the nearest of its ships still afloat. */
@@ -2943,7 +3140,8 @@ export class Game {
   private pickFoe(person: Person): { at: Vec3; distance: number; person: Person | null } | null {
     let best: { at: Vec3; distance: number; person: Person | null } | null = null;
     const consider = (at: Vec3, who: Person | null) => {
-      const distance = Math.hypot(at.x - person.pos.x, at.z - person.pos.z);
+      // Height counts: someone a storey up is not within reach however near they are on the plan.
+      const distance = Math.hypot(at.x - person.pos.x, at.y - person.pos.y, at.z - person.pos.z);
       if (!best || distance < best.distance) best = { at, distance, person: who };
     };
     for (const other of this.people) {
@@ -2953,9 +3151,34 @@ export class Game {
     return best;
   }
 
+  /** An officer with no fight on hand, out of reach of the player: runs to them. True when that was all this frame. */
+  private followPlayer(person: Person, dt: number): boolean {
+    const { pos } = this.player;
+    const distance = Math.hypot(pos.x - person.pos.x, pos.y - person.pos.y, pos.z - person.pos.z);
+    // a fight already begun goes on, and one is begun only near the player
+    if (person.foe && !person.foe.dead) return false;
+    if (distance < OFFICER_SEEK_RANGE) return false;
+    const { walker } = person;
+    if (!walker) return false;
+    person.foe = null;
+    walker.chase(pos, RUN_SPEED, dt);
+    person.yaw = walker.yaw;
+    person.character.animator.play("run");
+    return true;
+  }
+
   private updateBoarder(person: Person, dt: number): void {
+    // LAi_type_officer: an officer keeps with the player, and looks for someone to fight only while within 6 m of them
+    // (LAi_type_officer_CharacterUpdate), going after the one they found until it falls.
+    if (person.side === CREW && person.sheet?.get("chr_ai.type").toLowerCase() === "officer" && this.followPlayer(person, dt)) return;
     const foe = this.pickFoe(person);
     person.foe = foe?.person ?? null;
+    // For the side-by-side test: where each fighter is and whom she is after, every two seconds.
+    person.traceAt = (person.traceAt ?? 0) - dt;
+    if (person.traceAt <= 0 && person.sheet) {
+      person.traceAt = 2;
+      sbsTrace(`fight: ${person.sheet.get("id")} side ${person.side} at ${person.pos.x.toFixed(1)},${person.pos.y.toFixed(1)},${person.pos.z.toFixed(1)} -> ${foe ? `${foe.person?.sheet?.get("id") ?? "the player"} ${foe.distance.toFixed(1)} m` : "no one"}`);
+    }
     if (foe) {
       this.fightPlayer(person, foe.distance, dt, foe.at);
       return;
@@ -3190,6 +3413,12 @@ export class Game {
     this.pushDate();
     if (this.mapDate.day !== today) this.session.events?.post("NextDay", 0);
     this.updateEncounters(dt, mapShip);
+    if (this.ambientClouds) {
+      const { field, sprites } = this.ambientClouds;
+      field.update(dt, this.camera.position.y);
+      field.groups.forEach((group, i) => group.clouds.forEach((cloud, j) =>
+        this.placeMapCloud(cloud, sprites[i][j], group.x, group.y, group.z)));
+    }
     this.updateMapStorms(dt, mapShip);
     if (!this.mapShip) return;
     const target = this.mapMerchant
@@ -3207,20 +3436,32 @@ export class Game {
     if (fresh) void this.addMapStorm(fresh);
     for (const entry of this.storms) {
       const { storm, clouds } = entry;
+      const dx = ship.x - storm.x;
+      const dz = ship.z - storm.z;
+      const distance = Math.hypot(dx, dz);
+      if (distance > 0) {
+        // WdmStorm::Update slowly turns toward the player, biased by their heading.
+        const tx = dx / distance + Math.sin(ship.yaw) * 0.1;
+        const tz = dz / distance + Math.cos(ship.yaw) * 0.1;
+        const length = Math.hypot(tx, tz);
+        const turn = Math.min(1, dt * 0.03);
+        storm.dirX += (tx / length - storm.dirX) * turn;
+        storm.dirZ += (tz / length - storm.dirZ) * turn;
+        const direction = Math.hypot(storm.dirX, storm.dirZ);
+        if (direction > 0) {
+          storm.dirX /= direction;
+          storm.dirZ /= direction;
+        }
+      }
       storm.x += storm.dirX * storm.speed * dt;
       storm.z += storm.dirZ * storm.speed * dt;
       storm.life -= dt;
-      entry.age += dt;
-      // The port's own fade: in over the first three seconds, out over the last three.
-      const alpha = Math.max(0, Math.min(1, entry.age / 3, storm.life / 3));
+      entry.fading ||= storm.life <= 0 || distance > STORM_KILL_DISTANCE || Math.abs(storm.x) > 800 || Math.abs(storm.z) > 800;
+      entry.opacity = THREE.MathUtils.clamp(entry.opacity + dt * (entry.fading ? -0.3 : 0.1), 0, 1);
+      const alpha = stormOpacity(this.camera.position.y, distance, entry.opacity);
       for (const { cloud, sprites } of clouds) {
-        cloud.update(dt);
-        cloud.puffs.forEach((p, i) => {
-          const s = sprites[i];
-          s.position.set(storm.x + cloud.ox + p.x, entry.height + cloud.oy + p.y, storm.z + cloud.oz + p.z);
-          (s.material as THREE.SpriteMaterial).rotation = p.angle;
-          (s.material as THREE.SpriteMaterial).opacity = alpha;
-        });
+        cloud.update(dt, alpha);
+        this.placeMapCloud(cloud, sprites, storm.x, STORM_CLOUD_HEIGHT, storm.z);
       }
       if (Math.hypot(storm.x - ship.x, storm.z - ship.z) < STORM_RADIUS) {
         void this.leaveMap(this.mapIsland, [], true).catch((error: Error) => this.onError?.(error));
@@ -3228,7 +3469,7 @@ export class Game {
       }
     }
     this.storms = this.storms.filter((entry) => {
-      if (entry.storm.life > 0) return true;
+      if (!entry.fading || entry.opacity > 0) return true;
       for (const { sprites } of entry.clouds) for (const s of sprites) {
         this.level.remove(s);
         s.material.dispose();
@@ -3237,12 +3478,10 @@ export class Game {
     });
   }
 
-  private async addMapStorm(storm: MapStorm): Promise<void> {
-    const entry = { storm, height: stormHeight(), age: 0, clouds: [] as { cloud: WdmCloud; sprites: THREE.Sprite[] }[] };
-    this.storms.push(entry);
+  private async loadMapCloudFrames(): Promise<boolean> {
     if (!this.cloudFrames) {
       const map = await getTexture("clouds.tga", "WorldMap");
-      if (!map) return;
+      if (!map) return false;
       this.cloudFrames = [0, 1, 2, 3].map((f) => {
         const t = map.clone();
         t.repeat.set(0.5, 0.5);
@@ -3251,23 +3490,45 @@ export class Game {
         return t;
       });
     }
-    if (!this.mapShip || !this.storms.includes(entry)) return;
-    // WdmStorm: three WdmClouds, each puff a turning picture of clouds.tga.
-    for (const cloud of stormClouds()) {
-      const sprites = cloud.puffs.map((p) => {
-        const material = new THREE.SpriteMaterial({ map: this.cloudFrames![p.frame], transparent: true, opacity: 0, fog: false, depthWrite: false });
-        // worldmap.sha's WdmClouds: the colour is the puff's own (white), the picture gives only its alpha.
-        material.onBeforeCompile = (shader) => {
-          shader.fragmentShader = shader.fragmentShader.replace("#include <map_fragment>", "diffuseColor.a *= texture2D( map, vMapUv ).a;");
-        };
-        material.customProgramCacheKey = () => "wdmclouds";
-        const s = new THREE.Sprite(material);
-        s.scale.setScalar(p.size * 2);
-        this.level.add(s);
-        return s;
-      });
-      entry.clouds.push({ cloud, sprites });
-    }
+    return true;
+  }
+
+  private makeMapCloud(cloud: WdmCloud): THREE.Sprite[] {
+    return cloud.puffs.map((p) => {
+      const material = new THREE.SpriteMaterial({ map: this.cloudFrames![p.frame], color: p.color, transparent: true, opacity: 0, fog: false, depthWrite: false });
+      // WdmClouds takes RGB from the puff and multiplies its alpha by the atlas.
+      material.onBeforeCompile = (shader) => {
+        shader.fragmentShader = shader.fragmentShader.replace("#include <map_fragment>", "diffuseColor.a *= texture2D( map, vMapUv ).a;");
+      };
+      material.customProgramCacheKey = () => "wdmclouds";
+      const sprite = new THREE.Sprite(material);
+      sprite.userData.tint = p.color;
+      sprite.scale.setScalar(p.size * 2);
+      sprite.visible = false;
+      this.level.add(sprite);
+      return sprite;
+    });
+  }
+
+  private placeMapCloud(cloud: WdmCloud, sprites: THREE.Sprite[], x: number, y: number, z: number): void {
+    cloud.puffs.forEach((p, i) => {
+      const sprite = sprites[i];
+      sprite.position.set(x + cloud.ox + p.x, y + cloud.oy + p.y, z + cloud.oz + p.z);
+      sprite.material.rotation = p.angle;
+      sprite.material.opacity = p.opacity;
+      if (sprite.userData.tint !== p.color) {
+        sprite.material.color.setHex(p.color);
+        sprite.userData.tint = p.color;
+      }
+      sprite.visible = p.opacity > 0;
+    });
+  }
+
+  private async addMapStorm(storm: MapStorm): Promise<void> {
+    const entry = { storm, opacity: 0, fading: false, clouds: [] as { cloud: WdmCloud; sprites: THREE.Sprite[] }[] };
+    this.storms.push(entry);
+    if (!(await this.loadMapCloudFrames()) || !this.mapShip || !this.storms.includes(entry)) return;
+    entry.clouds = stormClouds().map((cloud) => ({ cloud, sprites: this.makeMapCloud(cloud) }));
   }
 
   private updateEncounters(dt: number, ship: MapShip): void {
@@ -3555,12 +3816,21 @@ export class Game {
   /** Quests' orders, by character. */
   private readonly orders = new Map<Obj, Order>();
   private fightLocked = false;
-  private inLocators = new Set<string>();
+  private inLocators = new Map<Obj, Set<string>>();
   /** Someone's address changed while a location is loaded. */
   private castChanged = false;
+  /** Errands that completed on arrival, by whether it was a run: their completion is handled after the recast. */
+  private readonly postedGoto = new Map<Obj, boolean>();
   private playerHp = NaN;
   /** A quest for the end of the conversation an actor started. */
   private afterTalk = "";
+  /** locCameraToPos: where the scene holds the camera (it looks at the player from there), and where it is on its way. */
+  private cameraSpot: Vec3 | null = null;
+  private cameraEye: THREE.Vector3 | null = null;
+  /** Conversations whose first line is still being fetched. */
+  private talkStarting = 0;
+  /** Seconds an actor with an order has been missing from the place they are addressed to. */
+  private readonly absentSince = new Map<Obj, number>();
   private readonly stage: Stage = {
     order: (who, order) => {
       const person = this.people.find((p) => p.sheet === who);
@@ -3570,22 +3840,54 @@ export class Game {
       if (seated && (order?.kind === "dialog" || order?.kind === "stand")) order.sit = true;
       if (order) this.orders.set(who, order);
       else this.orders.delete(who);
+      sbsTrace(`order: ${who.get("id")} ${order ? `${order.kind}${"locator" in order ? ` ${order.group}:${order.locator}` : ""}${"quest" in order ? ` quest "${order.quest}"` : ""}${"by" in order && order.by ? ` (${order.by})` : ""}${"sit" in order && order.sit ? " SITTING" : ""}` : "none"}`);
       // Up from the chair and back on the floor.
       if (seated && !order && who === this.session.player && this.mesh) {
         this.player.place(this.mesh, this.player.pos, this.player.viewYaw);
       }
     },
+    officer: (who) => this.getUp(who, "LAi_SetOfficerType"),
+    cameraToPos: (at) => {
+      this.cameraSpot = at;
+      if (!at) this.cameraEye = null;
+    },
+    where: (who) => (who === this.session.player ? this.player.pos : this.people.find((p) => p.sheet === who)?.pos ?? null),
+    walkable: (x, y, z) => !this.mesh || this.mesh.findNode({ x, y, z }).node >= 0,
     hold: (who) => {
       const order = this.orders.get(who);
+      // Made an actor while standing about in their trade's pose (the shipyard owner's governor-style thinking): the
+      // plain idle from here on.
+      const loaded = this.people.find((p) => p.sheet === who);
+      if (loaded) {
+        const plain = ["idle_2", "idle_1"].find((c) => loaded.character.animator.has(c));
+        if (plain && loaded.idle !== plain && loaded.idle !== "Sit_Look_Around") loaded.idle = plain;
+      }
       // Entering actor type from sit type starts in stay mode in LAi_actor.c.
       if (order && "sit" in order && order.sit && who.get("chr_ai.type.mode") === "stay") {
         this.stage.order(who, null);
       }
-      if (!this.orders.has(who) || order?.kind === "attack") this.stage.order(who, { kind: "stand" });
+      if (!this.orders.has(who) || order?.kind === "attack") this.stage.order(who, { kind: "stand", by: "hold" });
+    },
+    stayMode: (who) => {
+      const order = this.orders.get(who);
+      if (!order || ("sit" in order && order.sit)) this.stage.order(who, { kind: "stand", by: "LAi_ActorSetStayMode" });
+      // An actor made to stand from the chair (the shipyard owner called to the player) must be able to walk: a seated
+      // person has no walker, and the stand order must not carry the sitting on.
+      // (Their seat is their post: the chair's own people have no order saying so, only no walker.)
+      const seatedPerson = who !== this.session.player ? this.people.find((p) => p.sheet === who && !p.walker && !p.dead) : undefined;
+      if (seatedPerson || (order && "sit" in order && order.sit && who !== this.session.player)) this.getUp(who, "LAi_ActorSetStayMode");
     },
     moved: (who) => {
       if (who !== this.session.player) {
         this.castChanged = true;
+        // LoginCharacter restarts an errand left over from elsewhere. Its locator is not here, so LAi_tmpl_goto teleports
+        // and completes, and that completion is a posted event (LAi_Character_TemplateComplite): by the time it is
+        // handled the same reaction may have given a new errand, and it is that one's quest that fires. So Massoni,
+        // still bound for Oxbay_town's reload12, talks at once in Oxbay_town_exit instead of walking to citizen018.
+        const order = this.orders.get(who);
+        const arriving = who.get("location").toLowerCase() === this.location?.id.toLowerCase() && !this.people.some((p) => p.sheet === who);
+        sbsTrace(`moved: ${who.get("id")} to ${who.get("location")} (loaded ${this.location?.id}, here ${!arriving}, order ${order?.kind}${order && "locator" in order ? ` ${order.locator} found ${!!this.findLocator(order.group, order.locator)}` : ""})`);
+        if (arriving && order?.kind === "goto" && !this.findLocator(order.group, order.locator)) this.postedGoto.set(who, order.run);
         return;
       }
       const location = who.get("location");
@@ -3646,6 +3948,7 @@ export class Game {
 
   /** An order is over: they stand there as an actor, go where it said next, and the quest hears of it. */
   private orderDone(who: Obj, order: Extract<Order, { quest: string }>): void {
+    sbsTrace(`order done: ${who.get("id")} ${order.kind}${"locator" in order ? ` ${order.group}:${order.locator}` : ""} -> quest "${order.quest}"`);
     this.orders.set(who, { kind: "stand" });
     if ("then" in order && order.then) this.session.vm.entry("ChangeCharacterAddressGroup", [who, ...order.then]);
     this.questDone(order.quest);
@@ -3726,28 +4029,33 @@ export class Game {
    */
   private updateLocators(): void {
     const { session, location } = this;
-    const groups = [...(session.player.path("Quests.LocatorCheck", false)?.children.keys() ?? [])];
-    if (!groups.length || !location) return;
+    if (!location) return;
     const place = storyLocation(session, location.id);
     if (!place) return;
-    const { pos } = this.player;
-    const now = new Set<string>();
-    for (const group of groups) {
-      const radii = place.path(`locators_radius.${group}`, false);
-      for (const l of this.locators) {
-        if (l.groupName.toLowerCase() !== group) continue;
-        const radius = Number(radii?.path(l.name, false)?.value || radii?.value) || DEFAULT_LOCATOR_RADIUS;
-        const inside = Math.hypot(l.matrix[12] - pos.x, l.matrix[13] - pos.y, l.matrix[14] - pos.z) < radius;
-        if (inside) now.add(`${group}|${l.name}`);
+    // The main character and anyone else a quest is watching (a guide who must reach a place with the player).
+    const subjects: { sheet: Obj; pos: Vec3 }[] = [{ sheet: session.player, pos: this.player.pos }];
+    for (const person of this.people) if (!person.dead && person.sheet) subjects.push({ sheet: person.sheet, pos: person.pos });
+    const next = new Map<Obj, Set<string>>();
+    for (const { sheet, pos } of subjects) {
+      const groups = [...(sheet.path("Quests.LocatorCheck", false)?.children.keys() ?? [])];
+      const now = new Set<string>();
+      for (const group of groups) {
+        const radii = place.path(`locators_radius.${group}`, false);
+        for (const l of this.locators) {
+          if (l.groupName.toLowerCase() !== group) continue;
+          const radius = (Number(radii?.path(l.name, false)?.value || radii?.value) || DEFAULT_LOCATOR_RADIUS) + LOCATOR_BODY_SLACK;
+          if (Math.hypot(l.matrix[12] - pos.x, l.matrix[13] - pos.y, l.matrix[14] - pos.z) < radius) now.add(`${group}|${l.name}`);
+        }
       }
+      next.set(sheet, now);
     }
-    const report = (event: string, key: string) => {
+    const report = (event: string, sheet: Obj, key: string) => {
       const [group, name] = key.split("|");
-      session.events?.fire(event, [place, session.player, group, name, 0]);
+      session.events?.fire(event, [place, sheet, group, name, 0]);
     };
-    for (const key of this.inLocators) if (!now.has(key)) report("Location_CharacterExitFromLocator", key);
-    for (const key of now) if (!this.inLocators.has(key)) report("Location_CharacterEntryToLocator", key);
-    this.inLocators = now;
+    for (const [sheet, before] of this.inLocators) for (const key of before) if (!next.get(sheet)?.has(key)) report("Location_CharacterExitFromLocator", sheet, key);
+    for (const [sheet, now] of next) for (const key of now) if (!this.inLocators.get(sheet)?.has(key)) report("Location_CharacterEntryToLocator", sheet, key);
+    this.inLocators = next;
   }
 
   /** Where someone an order refers to is. Null, the main character. */
@@ -3760,8 +4068,20 @@ export class Game {
   private updateAbsentActors(dt: number): void {
     for (const [who, order] of this.orders) {
       if (who === this.session.player || !("left" in order) || this.people.some((p) => p.sheet === who)) continue;
+      // An errand to a locator waits for them to be logged in somewhere, as LAi_tmpl_goto only runs for one who is.
+      if (order.kind === "goto") continue;
+      // LoginCharacter has them in the place the moment it loads; here they come in a beat later (a model to fetch). One
+      // whose address is this place is on the way in, not absent: the scene waits for them, as it does in the original.
+      if (this.loading) continue;
+      if (who.get("location").toLowerCase() === this.location?.id.toLowerCase()) {
+        this.absentSince.set(who, (this.absentSince.get(who) ?? 0) + dt);
+        if ((this.absentSince.get(who) ?? 0) < ABSENT_ARRIVING_SECONDS) continue;
+      }
       order.left = Math.min(order.left, ABSENT_ACTOR_SECONDS) - dt;
-      if (order.left <= 0) this.orderDone(who, order);
+      if (order.left <= 0) {
+        this.absentSince.delete(who);
+        this.orderDone(who, order);
+      }
     }
   }
 
@@ -3788,7 +4108,16 @@ export class Game {
       person.walker?.teleport(to);
       person.pos = person.walker?.pos ?? to;
     }
-    const arriving = this.peopleDefs.filter((def) => here(def) && !this.people.some((p) => p.def === def));
+    // ChangeCharacterAddressGroup logs in only the one it moves here from elsewhere, and LoginCharacter checks the hour
+    // first: the night patrols assigned to Redmond's port stay out at noon when a quest moves someone else.
+    const arriving = this.peopleDefs.filter(
+      (def) =>
+        here(def) &&
+        this.lastLocation.get(def) !== id &&
+        isOnDuty(def, this.mapDate.hour) &&
+        !this.people.some((p) => p.def === def),
+    );
+    this.noteLocations();
     const loaded = await Promise.all(arriving.map((def) => this.loadPerson(def, this.gotoPoints())));
     if (this.location !== location) return;
     for (const person of loaded) {
@@ -3796,6 +4125,29 @@ export class Game {
       this.people.push(person);
       this.bindPerson(person);
     }
+    // LAi_type_actor_TemplateComplite: an actor reset to waiting ignores it; otherwise the errand they have now, if it is
+    // the same template (goto or runto), is the one completed.
+    const posted = [...this.postedGoto];
+    this.postedGoto.clear();
+    for (const [who, run] of posted) {
+      const order = this.orders.get(who);
+      if (order?.kind === "goto" && order.run === run) this.orderDone(who, order);
+    }
+  }
+
+  /**
+   * Location.dll's busy test (FUN_1002ca60), asked by a walker within 2 m of its goal: is anyone else standing on it?
+   * Someone is when within their radius (0.7, squared distance against radius * 0.8) and height (1.8 * 0.8) of it.
+   */
+  private goalTaken(walker: Person, goal: Vec3): boolean {
+    if ((goal.x - walker.pos.x) ** 2 + (goal.z - walker.pos.z) ** 2 >= 4) return false;
+    const taken = (pos: Vec3) => (goal.x - pos.x) ** 2 + (goal.z - pos.z) ** 2 <= 0.7 * 0.8 && Math.abs(goal.y - pos.y) <= 1.8 * 0.8;
+    if (taken(this.player.pos)) return true;
+    return this.people.some((p) => p !== walker && !p.dead && taken(p.pos));
+  }
+
+  private noteLocations(): void {
+    for (const def of this.peopleDefs) this.lastLocation.set(def, this.addressOf(def).location.toLowerCase());
   }
 
   private gotoPoints(): Vec3[] {
@@ -3887,10 +4239,44 @@ export class Game {
     const { walker, character } = person;
     const { pos } = this.player;
     const sheet = person.sheet!;
+    if (order.kind === "dialog" && order.to && order.to !== this.session.player && order.to !== sheet) {
+      // A talk with another character (a French soldier to the shipyard owner): walks up, talks for a while, and that is the
+      // whole of it. There is no conversation on the screen: only the player's own have one.
+      const there = this.whereIs(order.to);
+      order.left -= dt;
+      const near = !!there && Math.hypot(there.x - person.pos.x, there.z - person.pos.z) < ACTOR_TALK_DISTANCE;
+      if (!near && order.left > 0 && walker && there) {
+        walker.chase(there, WALK_SPEED, dt);
+        person.yaw = walker.yaw;
+        character.animator.play("walk");
+        return;
+      }
+      if (walker && there && !near) {
+        const beside = this.besidePoint(there, person.pos);
+        if (beside) walker.teleport(beside);
+        person.pos = walker.pos;
+      }
+      if (walker && there) {
+        walker.faceToward(there, dt);
+        person.yaw = walker.yaw;
+      }
+      character.animator.play(person.idle);
+      order.talk = (order.talk ?? 0) - dt;
+      if (order.talk <= 0) this.orderDone(sheet, order);
+      return;
+    }
     if (order.kind === "dialog") {
       order.left -= dt;
       if (distance < ACTOR_TALK_DISTANCE || order.left <= 0 || !walker) {
         if (this.status.dialog || this.shops?.ui.open || this.loading) return;
+        // Out of time on the way (held up behind a barrel): LAi_tmpl_follow_Teleport puts them beside the player first.
+        if (distance > ACTOR_TALK_DISTANCE && walker && this.mesh) {
+          const spot = this.besidePlayer(person.pos);
+          if (spot) {
+            walker.teleport(spot);
+            person.pos = walker.pos;
+          }
+        }
         this.orders.set(sheet, { kind: "stand", sit: order.sit });
         this.afterTalk = order.quest;
         void this.talk(person);
@@ -3903,15 +4289,55 @@ export class Game {
     }
     if (order.kind === "goto") {
       const spot = this.findLocator(order.group, order.locator);
-      if (spot && walker && !order.started) {
-        order.started = walker.goTo({ x: spot.matrix[12], y: spot.matrix[13], z: spot.matrix[14] }, order.run ? RUN_SPEED : WALK_SPEED);
+      const goal = spot ? { x: spot.matrix[12], y: spot.matrix[13], z: spot.matrix[14] } : null;
+      const speed = order.run ? RUN_SPEED : ERRAND_WALK_SPEED;
+      if (goal && walker && !order.started) order.started = walker.goTo(goal, speed, ERRAND_ARRIVE);
+      if (goal && walker && order.started && (order.turned ?? 0) < ERRAND_SET_OFF && order.left > 0) {
+        order.turned = (order.turned ?? 0) + dt;
+        order.left -= dt;
+        walker.faceToward(goal, dt);
+        person.yaw = walker.yaw;
+        character.animator.play(person.idle);
+        return;
       }
       order.left -= dt;
+      if (order.wait && order.wait > 0 && order.left > 0) {
+        // LAi_tmpl_goto_BusyPos: they stand until the wait runs down to a second, then set off again.
+        order.wait -= dt;
+        character.animator.play(person.idle);
+        if (order.wait <= 1 && goal && walker) {
+          order.wait = 0;
+          order.started = walker.goTo(goal, speed, ERRAND_ARRIVE);
+        }
+        return;
+      }
+      if (goal && walker && order.started && walker.walking && order.left > 0 && this.goalTaken(person, goal)) {
+        // Location.dll's goto step: within 2 m of a locator that someone else stands on, the walker posts
+        // Location_CharacterBusyPos and waits; after a few such tries ((rand & 3) + 1 < tries) it gives up, and
+        // LAi_tmpl_goto_FailureGoToPoint teleports them there and completes. So Massoni, sent to Oxbay_town's
+        // reload12 while the player stands on it, is still on his way when the player goes through.
+        order.busy = (order.busy ?? 0) + 1;
+        if (Math.floor(Math.random() * 4) + 1 < order.busy) {
+          walker.teleport(goal);
+          person.pos = walker.pos;
+          this.orderDone(sheet, order);
+          return;
+        }
+        walker.walking = false;
+        order.wait = 3 + Math.floor(Math.random() * 4) * 0.5; // chr.chr_ai.tmpl.wait = 3.0 + rand(4)*0.5
+        character.animator.play(person.idle);
+        return;
+      }
       if (walker && order.started && walker.walking && order.left > 0) {
         walker.update(dt, false);
         person.yaw = walker.yaw;
         character.animator.play(order.run ? "run" : "walk");
         return;
+      }
+      // Out of time on the way: LAi_tmpl_goto_Teleport puts them on the locator, then it completes.
+      if (order.left <= 0 && goal && walker) {
+        walker.teleport(goal);
+        person.pos = walker.pos;
       }
       this.orderDone(sheet, order);
       return;
@@ -4099,6 +4525,7 @@ export class Game {
         alarm: this.alarm.level,
         date: { year, month, day, hour, minute },
         wounds: [...wounds],
+        groupRelations: [...this.groupRelations],
       },
       player: dumpObj(this.session.player),
       sheets,
@@ -4141,6 +4568,11 @@ export class Game {
     if (saved.mapSeen) await shops.restoreMapSeen(saved.mapSeen);
     shops.restoreBoxes(Object.fromEntries(Object.entries(saved.boxes ?? {}).map(([key, s]) => [key, (place: Obj) => restoreObj(place, s)])));
     this.shipAt = world.shipAt;
+    if (world.groupRelations) {
+      this.groupRelations.clear();
+      for (const [key, relation] of world.groupRelations) this.groupRelations.set(key, relation);
+      this.groupsDirty = true;
+    }
     Object.assign(this.mapDate, world.date);
     this.pushDate();
     this.fighter.hp = world.hp;
@@ -4338,8 +4770,19 @@ export class Game {
       walker?.chase(at, RUN_SPEED, dt);
       if (walker) person.yaw = walker.yaw;
       animator.play("fight run");
+      // One that runs on the spot (the walk mesh gives no way to a foe who is another's target) is put at the foe's side.
+      const mark = person.chaseMark;
+      if (!mark || mark.distance - distance > 0.25) person.chaseMark = { distance, time: 0 };
+      else if ((mark.time += dt) > 3 && person.foe && walker && Math.abs(at.y - person.pos.y) < 2.5) {
+        const away = Math.atan2(person.pos.x - at.x, person.pos.z - at.z);
+        sbsTrace(`unstuck: ${person.def.name} ran on the spot for 3 s after ${person.foe.def.name}`);
+        walker.teleport({ x: at.x + Math.sin(away) * FIGHT_REACH * 0.8, y: at.y, z: at.z + Math.cos(away) * FIGHT_REACH * 0.8 });
+        person.pos = walker.pos;
+        person.chaseMark = undefined;
+      }
       return;
     }
+    person.chaseMark = undefined;
     if (walker) {
       walker.faceToward(at, dt);
       person.yaw = walker.yaw;
@@ -4351,8 +4794,10 @@ export class Game {
       person.fighter.blocking = true;
       person.blockTime = blockSeconds(person.fighter);
       animator.play("block");
-    } else if (Math.random() < rates.attack * dt) {
+    } else if (person.cooldown <= 0 && Math.random() < rates.attack * dt) {
       person.acting = true;
+      // Not measured against the original: a breath between blows, so a crowd does not swing every time its clip ends.
+      person.cooldown = NPC_ATTACK_GAP + Math.random() * NPC_ATTACK_GAP;
       animator.play(`attack_${1 + Math.floor(Math.random() * 4)}`, { loop: false, restart: true });
     } else animator.play("fight stand_1");
   }
@@ -4408,6 +4853,8 @@ export class Game {
     const def = this.table.get(locationId.toLowerCase());
     if (!def) throw new Error(`no location ${locationId}`);
     this.loading = true;
+    this.cameraSpot = null; // a new place starts with the camera behind the player (locCameraInit)
+    this.cameraEye = null;
     if (this.scope) this.toggleSpyglass();
     await this.fadeOut(def.attrs.str("image") ?? "loading\\battle.tga", RELOAD_FADE); // locations.c, Locations[].image
     if (this.location) this.session.events?.fire(LOCATION_UNLOAD);
@@ -4439,13 +4886,16 @@ export class Game {
     this.applyAtmosphere(def);
     const list = this.night ? def.nightModels : def.models;
     const backdrop = def.back ? `${def.back}${this.insideBack}` : null;
-    const [models, back, grass] = await Promise.all([
+    const [models, back, grass, shoreMap] = await Promise.all([
       Promise.all(list.map((m) => loadStaticModel(`${base}/${m}`, this.lightingName, "", this.lighting))),
       backdrop ? loadStaticModel(`${base}/${backdrop}`, this.lightingName, "", this.lighting) : null,
       def.grass ? loadGrass(`${base}/${def.grass}`, this.lighting, this.time) : Promise.resolve(null),
+      def.hasSea ? loadShoreMap(`RESOURCE/foam/${def.modelsPath}/${def.id}.ini`) : null,
+      def.hasSea ? this.loadWaterRings() : undefined,
     ]);
 
     this.clearLevel();
+    this.shoreMap = shoreMap;
     this.cameraGap = CAMERA_RADIUS; // BornCamera
     if (back) this.level.add(back.group); // scenery past the glass, which nobody can reach
     models.forEach((model, i) => {
@@ -4453,6 +4903,7 @@ export class Game {
       const setup = def.setups.get(list[i]);
       if (setup) applyModelSetup(model.group, setup, this.time);
       this.level.add(model.group);
+      if (def.hasSea && setup?.foam) this.addShoreMeshes(model.group);
       const geometry = collisionGeometry(model.gm);
       if (geometry) {
         geometry.computeBoundsTree();
@@ -4610,7 +5061,19 @@ export class Game {
     if (spot) group.position.set(spot.matrix[12], spot.matrix[13], spot.matrix[14]);
   }
 
+  private addShoreMeshes(group: THREE.Object3D): void {
+    this.hasShoreMeshes = true;
+    group.traverse((object) => {
+      if (object instanceof THREE.Mesh) object.layers.enable(1);
+    });
+  }
+
   private clearLevel(): void {
+    this.hasShoreMeshes = false;
+    this.shoreMap?.texture.dispose();
+    this.shoreMap = null;
+    for (const sprite of this.ambientClouds?.sprites.flat(2) ?? []) sprite.material.dispose();
+    this.ambientClouds = null;
     this.fadingItems = [];
     this.butterflies = null;
     for (const foam of this.foams.values()) foam.dispose();
@@ -4687,9 +5150,12 @@ export class Game {
   private async spawnPeople(def: LocationDef): Promise<void> {
     const mesh = this.mesh!;
     const id = def.id.toLowerCase();
+    this.noteLocations();
     const here = this.peopleDefs
       .filter((p) => this.addressOf(p).location.toLowerCase() === id && isOnDuty(p, this.mapDate.hour))
-      .filter((p) => this.wounds.get(p) !== 0 || !p.attrs.has("location.norebirth"))
+      // The dead stay dead where LAi_NoRebirthEnable marked them: quests set that on the live sheet at any time (the
+      // Oxbay gate guards, Story_FraSoldiers_attack_in_jungles_2), so the sheet is the one to read.
+      .filter((p) => this.wounds.get(p) !== 0 || !(this.sheets.get(p) ?? p.attrs).has("location.norebirth"))
       .slice(0, MAX_PEOPLE);
     const gotos = this.gotoPoints();
     const loaded = await Promise.all(here.map((person) => this.loadPerson(person, gotos)));
@@ -4707,6 +5173,9 @@ export class Game {
         if (wound === 0) this.rebirth(person);
         const address = this.addressOf(person);
         const spot = this.findLocator(address.group, address.locator);
+        // LoginCharacter deletes whoever TeleportCharacterToLocator cannot place ("error teleportation"): Ed Postle's
+        // merchant1 is not in Oxbay_town, nor Virginie Ruinart's goto merchant02 in Falaise_de_fleur_location_03.
+        if (!spot && !this.fantomDefs.includes(person)) return null;
         const start = spot
           ? { x: spot.matrix[12], y: spot.matrix[13], z: spot.matrix[14] }
           : gotos[Math.floor(Math.random() * gotos.length)];
@@ -4724,13 +5193,15 @@ export class Game {
         const sheet = this.sheets.get(person);
         const liveType = sheet?.get("chr_ai.type").toLowerCase();
         const seated = liveType ? liveType === "sit" : person.type === "Sit";
-        const idleType = seated ? "Sit" : person.type === "Sit" ? "" : person.type;
+        // An actor (a quest has taken them over: LAi_type_actor) stands with the plain idle, whatever their trade.
+        const idleType = seated ? "Sit" : liveType === "actor" || person.type === "Sit" ? "" : person.type;
         const pace = person.type === "Patrol" ? PATROL_PACE : CITIZEN_PACE;
         const walker = seated
           ? null
           : new Walker(mesh, start, yaw, WANDERERS.has(person.type) ? gotos : [], Math.random, pace);
         const idle =
           (IDLE_CLIPS[idleType] ?? ["idle_2", "idle_1"]).find((c) => character.animator.has(c)) ?? "idle_1";
+        if (person.type === "Sit" || seated) sbsTrace(`loaded ${person.id}: chr_ai.type "${liveType ?? ""}", seated ${seated}, idle ${idle}, walker ${!!walker}`);
         character.animator.play(idle);
         character.update(Math.random() * 4); // so a crowd does not breathe in step
         const fighter = makeFighter(wound || person.hp, person.maxHp, person.fencing);
@@ -4786,7 +5257,8 @@ export class Game {
     for (const d of this.fantomDefs) this.sheets.delete(d);
     this.fantomDefs = [];
     for (let i = 0; i < FANTOM_SLOTS; i++) table[base + i]?.set("id", "");
-    const near = this.locators.filter((l) => !/^(reload|goto|sit|item|randitem|box|camera|characters?|sound|rld)$/i.test(l.groupName));
+    // The goto points too: LAi_FindNearestFreeLocator reads them from the loaded location (PlaceCharacter, an officer joining).
+    const near = this.locators.filter((l) => !/^(reload|sit|item|randitem|box|characters?|sound|rld)$/i.test(l.groupName));
     for (const l of near) {
       place.set(`locators.${l.groupName}.${l.name}.x`, l.matrix[12]).set(`locators.${l.groupName}.${l.name}.y`, l.matrix[13]).set(`locators.${l.groupName}.${l.name}.z`, l.matrix[14]);
     }
@@ -4892,7 +5364,36 @@ export class Game {
     }
   }
 
+  /**
+   * The doors as the story has them now. A location's door list is read once when it loads, and a door without a
+   * destination is left out; but quests open and re-point doors while the player is there (renting the room at the
+   * Falaise de Fleur tavern gives its stairs door a destination). So the list follows the live script location.
+   */
+  private refreshDoors(): void {
+    const def = this.location;
+    if (!def) return;
+    const live = storyLocation(this.session, def.id);
+    const entries = live?.path("reload", false)?.children.values();
+    if (!live || !entries) return;
+    const doors: ReloadLink[] = [];
+    for (const entry of entries) {
+      const name = entry.get("name");
+      const go = entry.get("go");
+      if (!name || !go) continue;
+      const known = def.reloads.find((r) => r.name === name);
+      doors.push({
+        name,
+        go,
+        emerge: entry.get("emerge"),
+        label: entry.get("label") || go,
+        radius: known?.radius ?? (Number(live.get(`locators_radius.reload.${name}`)) || 1),
+      });
+    }
+    def.reloads = doors;
+  }
+
   private updateNearby(): void {
+    this.refreshDoors();
     this.nearbyDoor = null;
     this.nearbyPerson = null;
     this.nearbyBox = null;
@@ -4918,7 +5419,7 @@ export class Game {
     if (this.nearbyDoor || this.alarm.active) return;
     best = REACH * REACH;
     for (const person of this.people) {
-      if (person.dead || person.hostile || this.boarding) continue;
+      if (person.dead || person.hostile || this.boarding || !this.canTalkTo(person)) continue;
       const d = (person.pos.x - pos.x) ** 2 + (person.pos.z - pos.z) ** 2;
       if (d < best && Math.abs(person.pos.y - pos.y) < 2) {
         best = d;
@@ -5006,7 +5507,7 @@ export class Game {
       }
       if (!this.mayLeaveSea()) return;
       if (this.mooring) {
-        this.shipAt = this.mooring.go.toLowerCase();
+        this.moorShip(this.mooring.go);
         await this.enter(this.mooring.go, "reload", this.mooring.emerge);
       } else await this.enterMap();
       return;
@@ -5059,8 +5560,18 @@ export class Game {
   toggleCamera(): void {
     if (this.helm) {
       if (this.scope) return; // bCanSwitchCameras is off while the glass is up
-      this.deckView = this.deckView ? null : { x: 0, z: 0, yaw: 0, pitch: 0 };
       this.deckWalk = 0;
+      if (this.deckView) {
+        this.deckView = null;
+        return;
+      }
+      const ship = this.shipModel;
+      if (!ship?.deckPath) return;
+      const { x, z } = ship.deckStart ?? { x: 0, z: 0 };
+      const floor = this.deckFloor(ship.deckPath, x, z);
+      if (floor === null) return;
+      const eyeHeight = ship.deckStart ? THREE.MathUtils.clamp(ship.deckStart.y - floor, 0.5, 2) : DECK_EYE_HEIGHT;
+      this.deckView = { x, z, floor, eyeHeight, yaw: 0, pitch: 0, jump: 0, velocity: 0 };
       return;
     }
     this.player.firstPerson = !this.player.firstPerson;
@@ -5074,44 +5585,55 @@ export class Game {
     else if (this.deckWalk === step) this.deckWalk = 0;
   }
 
-  /**
-   * SeaDeckCamera: 1.6 above the deck under the eye, found by a ray down onto the ship, turned by the mouse within
-   * 1.5 up and down, walking at the speed the buttons give and kept to where there is deck. It moves with the ship
-   * and rocks with her.
-   */
-  private placeDeckCamera(view: { x: number; z: number; yaw: number; pitch: number }, ship: THREE.Object3D, dt: number): void {
+  /** SetStartPos traces from above. MultiTrace chooses the nearest level within StepUp during movement. */
+  private deckFloor(path: THREE.Mesh, x: number, z: number, previous?: number): number | null {
+    this.raycaster.set(new THREE.Vector3(x, 500, z), new THREE.Vector3(0, -1, 0));
+    this.raycaster.far = 1000;
+    const hits = this.raycaster.intersectObject(path);
+    if (previous === undefined) return hits[0]?.point.y ?? null;
+    let nearest: number | null = null;
+    let distance = DECK_STEP_UP;
+    for (const hit of hits) {
+      const gap = Math.abs(hit.point.y - previous);
+      if (gap > distance) continue;
+      distance = gap;
+      nearest = hit.point.y;
+    }
+    return nearest;
+  }
+
+  /** Deck camera motion stays in the ship frame, including the added WASD controls and jump. */
+  private placeDeckCamera(view: DeckView, ship: ShipModel, dt: number): void {
     const input = this.input;
     const sensitivity = 0.01 * config.mouseSensitivity;
     view.yaw += input.lookX * sensitivity;
     view.pitch = Math.max(-1.5, Math.min(1.5, view.pitch - input.lookY * sensitivity));
     input.lookX = 0;
     input.lookY = 0;
-    ship.updateMatrixWorld();
-    const deckAt = (x: number, z: number): number | null => {
-      const from = ship.localToWorld(new THREE.Vector3(x, 60, z));
-      const down = ship.localToWorld(new THREE.Vector3(x, 0, z)).sub(from).normalize();
-      this.raycaster.set(from, down);
-      this.raycaster.far = 80;
-      // The deck, not the rigging above it.
-      const hit = this.raycaster.intersectObject(ship, true).find((h) => h.object.name !== "rigging");
-      return hit ? ship.worldToLocal(hit.point.clone()).y : null;
-    };
-    if (this.deckWalk) {
-      const step = this.deckWalk * DECK_WALK_SPEED * dt;
-      const nx = view.x + Math.sin(view.yaw) * step;
-      const nz = view.z + Math.cos(view.yaw) * step;
-      const there = deckAt(nx, nz);
-      const here = deckAt(view.x, view.z);
-      // h_max: nothing higher than a step up, and never off the side.
-      if (there !== null && (here === null || there - here < DECK_STEP_UP)) {
+    const forward = THREE.MathUtils.clamp(Number(input.forward) - Number(input.backward) + this.deckWalk, -1, 1);
+    const right = Number(input.right) - Number(input.left);
+    if (ship.deckPath && (forward || right)) {
+      const step = DECK_WALK_SPEED * dt / Math.hypot(forward, right);
+      const sin = Math.sin(view.yaw);
+      const cos = Math.cos(view.yaw);
+      const nx = view.x + (sin * forward + cos * right) * step;
+      const nz = view.z + (cos * forward - sin * right) * step;
+      const floor = this.deckFloor(ship.deckPath, nx, nz, view.floor);
+      if (floor !== null) {
         view.x = nx;
         view.z = nz;
+        view.floor = floor;
       }
     }
-    const floor = deckAt(view.x, view.z) ?? 2;
-    const eye = ship.localToWorld(new THREE.Vector3(view.x, floor + DECK_EYE_HEIGHT, view.z));
+    if (input.jumpPressed && view.jump === 0) view.velocity = config.jumpVelocity;
+    if (view.velocity || view.jump) {
+      view.jump = Math.max(0, view.jump + view.velocity * dt - config.gravity * dt * dt / 2);
+      view.velocity = view.jump > 0 ? view.velocity - config.gravity * dt : 0;
+    }
+    const localEye = new THREE.Vector3(view.x, view.floor + view.eyeHeight + view.jump, view.z);
+    const eye = ship.group.localToWorld(localEye.clone());
     const look = new THREE.Vector3(Math.sin(view.yaw) * Math.cos(view.pitch), Math.sin(view.pitch), Math.cos(view.yaw) * Math.cos(view.pitch));
-    const ahead = ship.localToWorld(new THREE.Vector3(view.x, floor + DECK_EYE_HEIGHT, view.z).add(look));
+    const ahead = ship.group.localToWorld(localEye.add(look));
     this.camera.position.copy(eye);
     this.camera.lookAt(ahead);
   }
@@ -5262,7 +5784,9 @@ export class Game {
       }
       if (person.dead) {
         // Lies where it fell; the clip holds its last frame.
-      } else if (person.side) {
+      } else if (person.side && !(person.side === CREW && order && order.kind !== "stand" && order.kind !== "attack")) {
+        // (An officer a quest has given an errand, LAi_SetActorType and then a walk or a talk, is on that errand, not
+        // keeping to the player's side.)
         this.updateBoarder(person, dt);
       } else if (person === this.speaker && !person.hostile) {
         if (walker) {
@@ -5273,6 +5797,12 @@ export class Game {
         if (!person.acting) character.animator.play(person.idle);
       } else if (order && order.kind !== "attack") {
         this.updateOrder(person, order, distance, dt);
+        // For the side-by-side test: what someone on a scripted order is doing, every two seconds.
+        person.traceAt = (person.traceAt ?? 0) - dt;
+        if (person.traceAt <= 0 && person.sheet) {
+          person.traceAt = 2;
+          sbsTrace(`anim: ${person.sheet.get("id")} ${order.kind}${"sit" in order && order.sit ? " SITTING" : ""} clip "${character.animator.actionName}" idle ${person.idle} walker ${!!walker} hostile ${person.hostile}`);
+        }
       } else if (person.hostile) {
         if (person.armed) this.fightPlayer(person, distance, dt);
         else this.cower(person, distance, dt);
@@ -5311,7 +5841,13 @@ export class Game {
 
     let eye: THREE.Vector3;
     let target: THREE.Vector3;
-    if (player.firstPerson) {
+    if (this.cameraSpot) {
+      // The scene's own camera (a locator of the place): held there, and turned to the player.
+      target = new THREE.Vector3(x, y + CHARACTER_HEIGHT * LOOK_HEIGHT, z);
+      const goal = new THREE.Vector3(this.cameraSpot.x, this.cameraSpot.y, this.cameraSpot.z);
+      this.cameraEye = this.cameraEye ? this.cameraEye.lerp(goal, 1 - Math.exp(-4 * dt)) : this.camera ? new THREE.Vector3(this.camera.position.x, this.camera.position.y, -this.camera.position.z).lerp(goal, 1 - Math.exp(-4 * dt)) : goal;
+      eye = this.cameraEye;
+    } else if (player.firstPerson) {
       eye = new THREE.Vector3(x, y + EYE_HEIGHT, z);
       target = eye.clone().add(look);
     } else {
@@ -5351,6 +5887,28 @@ export class Game {
     } else this.shadows?.hide();
     renderer.setRenderTarget(target);
     renderer.render(scene, camera);
+    let shoreDepth: THREE.DepthTexture | null = null;
+    if (sea && this.location?.hasSea && this.hasShoreMeshes && !this.shoreMap) {
+      this.shoreTarget ??= new THREE.WebGLRenderTarget(1024, 1024, {
+        depthTexture: new THREE.DepthTexture(1024, 1024, THREE.UnsignedIntType),
+      });
+      const shoreCamera = this.shoreCamera;
+      shoreCamera.position.set(Math.round(camera.position.x), 32, Math.round(camera.position.z));
+      shoreCamera.rotation.x = -Math.PI / 2;
+      shoreCamera.layers.set(1);
+      const material = scene.overrideMaterial;
+      const clipping = renderer.localClippingEnabled;
+      renderer.setRenderTarget(this.shoreTarget);
+      renderer.localClippingEnabled = true;
+      scene.overrideMaterial = this.shoreDepthMaterial;
+      try {
+        renderer.render(scene, shoreCamera);
+      } finally {
+        renderer.localClippingEnabled = clipping;
+        scene.overrideMaterial = material;
+      }
+      shoreDepth = this.shoreTarget.depthTexture;
+    }
     renderer.setRenderTarget(null);
     renderer.render(this.postScene, this.postCamera);
     if (this.mapShip && !this.loading) {
@@ -5358,13 +5916,13 @@ export class Game {
       this.mapCounter?.render(renderer);
     }
     if (sea && this.location?.hasSea) {
-      sea.update(this.time.value, camera, target);
+      sea.update(this.time.value, camera, target, shoreDepth, this.shoreCamera.position, this.shoreMap);
       renderer.autoClear = false;
       renderer.render(sea.scene, camera);
       this.splashes?.useDepth(target);
       this.afterSeaDepth.value = target.depthTexture;
       this.afterSeaViewport.value.set(target.width, target.height);
-      if (this.afterSeaWorld.children.length || this.rain?.parent === this.afterSea) renderer.render(this.afterSea, camera);
+      if (this.afterSeaWorld.children.length || this.rain?.group.parent === this.afterSea) renderer.render(this.afterSea, camera);
       renderer.autoClear = true;
     }
   }
@@ -5387,7 +5945,7 @@ export class Game {
         ui.close();
       }
     }
-    if (!this.status.dialog && !ui?.open && !this.shopOpening) {
+    if (!this.status.dialog && !ui?.open && !this.shopOpening && this.talkStarting === 0) {
       this.speaker = null;
       if (this.afterTalk) this.questDone(this.afterTalk);
       this.afterTalk = "";
@@ -5399,7 +5957,7 @@ export class Game {
     if (!this.loading) {
       this.updateGulls(dt);
       this.updateButterflies(dt);
-      this.updateRain(dt);
+      this.rain?.update(dt, this.camera.position);
       this.updateLightning(dt);
       const waves = this.sea?.waves;
       if (this.waterRings && waves) this.waterRings.update(dt, (x, z) => waves.sample(x, z).y);

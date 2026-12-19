@@ -1,9 +1,10 @@
 import * as THREE from "three";
 import { addRiggingLabel, emptyRigging, ropeGeometry, vantGeometry } from "./rigging";
-import { getTexture, loadStaticModel, type Lighting } from "./assets";
+import { collisionGeometry, getTexture, loadStaticModel, type Lighting } from "./assets";
 import { sailFragment, sailVertex } from "./shaders";
-import { SailDamage } from "./sailholes";
-import type { GmLabel } from "../formats/gm";
+import { MAX_HOLES, TRIANGLE_HOLES, SailDamage } from "./sailholes";
+import { parseGm, type GmLabel } from "../formats/gm";
+import { gameFile } from "./vfs";
 
 /**
  * A ship from RESOURCE/MODELS/Ships. The hull names its masts in "geometry" labels and the masts their
@@ -12,6 +13,7 @@ import type { GmLabel } from "../formats/gm";
  */
 
 const GRID = 8;
+const deckPathMaterial = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
 
 interface Sail {
   mesh: THREE.Mesh;
@@ -33,12 +35,16 @@ function makeSail(corners: THREE.Vector3[], toShip: THREE.Matrix4, material: THR
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(count * 3), 3));
   const uv = new Float32Array(count * 2);
+  const damageUv = new Float32Array(count * 2);
   const index: number[] = [];
   for (let j = 0; j <= GRID; j++) {
     for (let i = 0; i <= GRID; i++) {
       const o = (j * (GRID + 1) + i) * 2;
       uv[o] = i / GRID;
       uv[o + 1] = j / GRID;
+      // Triangular hardpoints map to (0, 1), (1, 0), (1, 1) in SAILONE's texture grid.
+      damageUv[o] = quad ? uv[o] : uv[o] * (1 - uv[o + 1]) + uv[o + 1];
+      damageUv[o + 1] = quad ? uv[o + 1] : 1 - uv[o] * (1 - uv[o + 1]);
       if (i < GRID && j < GRID) {
         const a = j * (GRID + 1) + i;
         const b = a + 1;
@@ -49,6 +55,8 @@ function makeSail(corners: THREE.Vector3[], toShip: THREE.Matrix4, material: THR
     }
   }
   geometry.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+  geometry.setAttribute("damageUv", new THREE.BufferAttribute(damageUv, 2));
+  geometry.setAttribute("triangular", new THREE.BufferAttribute(new Float32Array(count).fill(quad ? 0 : 1), 1));
   geometry.setAttribute("holes", new THREE.BufferAttribute(new Float32Array(count), 1));
   geometry.setIndex(index);
   const a = corners[1].clone().sub(corners[0]);
@@ -64,6 +72,9 @@ function makeSail(corners: THREE.Vector3[], toShip: THREE.Matrix4, material: THR
 }
 
 export class ShipModel {
+  /** DECK_CAMERA traces only the path node, in ship-local coordinates. */
+  deckPath: THREE.Mesh | null = null;
+  deckStart: THREE.Vector3 | null = null;
   readonly group = new THREE.Group();
   private readonly sails: Sail[] = [];
   /** Fire places in ship space. */
@@ -86,13 +97,18 @@ export class ShipModel {
 
   static async load(name: string, sailTexture: string, lighting: Lighting): Promise<ShipModel | null> {
     const ship = new ShipModel();
-    const map = await getTexture(sailTexture, "Ships");
+    const [map, holeMap] = await Promise.all([
+      getTexture(sailTexture, "Ships"),
+      getTexture("parus_hole.tga", "Ships"),
+    ]);
     const material = new THREE.ShaderMaterial({
       vertexShader: sailVertex,
       fragmentShader: sailFragment,
       side: THREE.DoubleSide,
       uniforms: {
         base: { value: map },
+        holeMap: { value: holeMap },
+        hasHoleMap: { value: !!holeMap },
         alphaCut: { value: 0.3 },
         ambient: { value: lighting.ambient },
         sunColor: { value: lighting.sunColor },
@@ -110,7 +126,11 @@ export class ShipModel {
     const total = ship.sails.reduce((n, s) => n + area(s), 0);
     const square = ship.sails.filter((s) => s.corners.length >= 4).reduce((n, s) => n + area(s), 0);
     if (total > 0) ship.squareShare = square / total;
-    ship.sailDamage = new SailDamage(ship.sails.map((s) => (total > 0 ? area(s) / total : 1 / ship.sails.length)));
+    ship.sailDamage = new SailDamage(
+      ship.sails.map((s) => (total > 0 ? area(s) / total : 1 / ship.sails.length)),
+      Math.random,
+      ship.sails.map((s) => s.corners.length >= 4 ? MAX_HOLES : TRIANGLE_HOLES),
+    );
     return ship;
   }
 
@@ -144,6 +164,8 @@ export class ShipModel {
     parent.add(model.group);
     const sailGroups = new Map<string, THREE.Vector3[]>();
     const flagGroups = new Map<string, Record<string, THREE.Vector3>>();
+    const camera = model.gm.labels.find((label) => /^camera/i.test(label.name));
+    if (!this.deckStart && camera) this.deckStart = position(camera).applyMatrix4(toShip);
     for (const label of model.gm.labels) {
       const group = label.groupName.toLowerCase();
       if (group.startsWith("sail") && /^sail\d/i.test(label.name)) {
@@ -159,7 +181,19 @@ export class ShipModel {
         if (!flag) flagGroups.set(key, (flag = {}));
         flag[label.name.toLowerCase()] = position(label).applyMatrix4(toShip);
       }
-      if (group !== "geometry" || /^path$/i.test(label.name)) continue;
+      if (group !== "geometry") continue;
+      if (/^path$/i.test(label.name)) {
+        const buffer = await gameFile(`${dir}/${stem}_path.gm`);
+        const geometry = buffer && collisionGeometry(parseGm(buffer));
+        if (geometry) {
+          const mesh = new THREE.Mesh(geometry, deckPathMaterial);
+          mesh.matrixAutoUpdate = false;
+          mesh.matrix.copy(toShip).multiply(new THREE.Matrix4().fromArray(label.matrix));
+          mesh.updateMatrixWorld(true);
+          this.deckPath = mesh;
+        }
+        continue;
+      }
       const child = new THREE.Group();
       child.matrixAutoUpdate = false;
       child.matrix.fromArray(label.matrix);

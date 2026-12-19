@@ -423,16 +423,13 @@ function shipsForce(e: MapEncounter, player: MapShip, others: MapShip[]): { x: n
     if (ship === me || (ship === player && e.kind !== "merchant")) continue;
     const fx = me.x - ship.x;
     const fz = me.z - ship.z;
-    const k = 1 / Math.pow(Math.max(0.1, fx * fx + fz * fz - 625), 0.6);
+    const distance = fx * fx + fz * fz - 25 * 25;
+    if (distance > 25 * 25) continue;
+    const k = 0.2 / Math.sqrt(Math.max(0.1, distance));
     const ax = fx * k;
     const az = fz * k;
-    sx += ax + Math.sin(ship.yaw) * 0.2;
-    sz += az + Math.cos(ship.yaw) * 0.2;
-    const length = Math.hypot(ax, az);
-    if (length > 0) {
-      sx -= (az / length) * 0.1;
-      sz += (ax / length) * 0.1;
-    }
+    sx += ax - az * Math.cos(ship.yaw) * 0.01;
+    sz += az + ax * Math.sin(ship.yaw) * 0.01;
   }
   return limitLength({ x: sx, z: sz });
 }
@@ -479,7 +476,7 @@ export function fadeEncounter(e: MapEncounter, dt: number, distance: number, arr
 
 /**
  * WorldMap::CreateWarringShips: two ships either side of a point, a little more than a hull's length apart,
- * each facing along or against the line between them, at full speed as WdmEnemyShip is. Their nations are
+ * each facing across the line between them. Their nations are
  * the scripts' to choose.
  */
 export function warringPair(x: number, z: number, life: number, random: () => number = Math.random): MapEncounter {

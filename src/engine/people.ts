@@ -96,7 +96,8 @@ function toPerson(f: Fields): PersonDef | null {
   const location = f.get("location");
   const model = f.get("model");
   if (!model || model === "none") return null; // someone at location "none" is waiting for a quest to place them
-  const [loginFrom, loginTo] = (f.get("$login") ?? "0,24").split(",").map(Number);
+  // characters_init.c: every character starts with LAi_SetLoginTime(ch, 6.0, 21.98333), so the town's people are out by day only.
+  const [loginFrom, loginTo] = (f.get("$login") ?? "6,21.98333").split(",").map(Number);
   const [hp, maxHp] = (f.get("$hp") ?? `${DEFAULT_HP},${DEFAULT_HP}`).split(",").map(Number);
   const first = f.get("name") ?? "";
   const last = (f.get("lastname") ?? "").trim();

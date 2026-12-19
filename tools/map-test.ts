@@ -63,6 +63,12 @@ if (!left) {
   process.exit(1);
 }
 
+check("Oxbay coastal waters load the shipped island foam map", await page.evaluate(() => {
+  const g = (window as any).potc;
+  return g.location?.id === "Oxbay" && g.sea?.material.uniforms.hasShoreMap.value &&
+    g.shoreMap?.texture.image.width > 0;
+}));
+
 // A quiet map in open water: only the ships this test puts there. E at sea opens it, as it does for a player.
 await page.evaluate(() => {
   const g = (window as any).potc;

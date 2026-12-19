@@ -6,18 +6,36 @@ import { Obj, toNumber, toText, type Native, type Vm } from "../script/vm";
  * a quest must finish, whatever happens: the story waits on it.
  */
 export type Order =
-  | { kind: "dialog"; to: Obj | null; quest: string; left: number; sit?: boolean }
-  | { kind: "goto"; group: string; locator: string; quest: string; left: number; run: boolean; started?: boolean; then?: [string, string, string] }
+  /** talk: the seconds a talk with another character lasts (LAi_ActorDialog's last argument); with the player it lasts as long as they like. */
+  | { kind: "dialog"; to: Obj | null; quest: string; left: number; sit?: boolean; talk?: number }
+  | {
+      kind: "goto";
+      group: string;
+      locator: string;
+      quest: string;
+      left: number;
+      run: boolean;
+      started?: boolean;
+      then?: [string, string, string];
+      /** Times the goal was found taken (Location_CharacterBusyPos), and the wait that follows one. */
+      busy?: number;
+      wait?: number;
+      /** Seconds spent turning toward the way before the first step. */
+      turned?: number;
+    }
   | { kind: "follow"; to: Obj | null; quest: string; left: number }
   | { kind: "animation"; clip: string; quest: string; left: number; started?: boolean }
   | { kind: "attack"; quest: string; to: Obj | null }
   | { kind: "afraid"; of: Obj | null; quest: string; left: number }
-  | { kind: "stand"; sit?: boolean };
+  /** with: who a character waiting for a talk (LAi_ActorWaitDialog) will talk to, and no one else. */
+  | { kind: "stand"; sit?: boolean; by?: string; with?: Obj | null };
 
 export interface Stage {
   order(who: Obj, order: Order | null): void;
   /** They became an actor: they stop, but keep any order they already have. */
   hold(who: Obj): void;
+  /** LAi_ActorSetStayMode: up from a chair; an errand under way goes on. */
+  stayMode(who: Obj): void;
   /** Their address changed, by ChangeCharacterAddressGroup. */
   moved(who: Obj): void;
   /** LAi_Fade: to black and back, while its two quests run. */
@@ -38,6 +56,14 @@ export interface Stage {
   video(name: string): void;
   /** Sea_MapLoad: to the world map, from these sea coordinates if given. */
   toMap(at: { x: number; z: number; yaw: number } | null): void;
+  /** LAi_SetOfficerType: up from the chair, on their feet and ready to fight beside the player. */
+  officer(who: Obj): void;
+  /** locCameraToPos and locCameraFollow: the camera held at a spot, looking at the player, and back behind them. */
+  cameraToPos(at: { x: number; y: number; z: number } | null): void;
+  /** GetCharacterPos: where a character stands in the loaded place, or null when they are not in it. */
+  where(who: Obj): { x: number; y: number; z: number } | null;
+  /** CheckLocationPosition: whether this point lies on the walk mesh, as a character can stand on it. */
+  walkable(x: number, y: number, z: number): boolean;
   /** QuestToSeaLogin_Launch: to sea at a spot of a quest's choosing, with the groups it names. */
   toSea(login: Obj): void;
 }
@@ -81,7 +107,7 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
       then: [toText(where), toText(inGroup), toText(inLocator)],
     });
 
-  vm.native("LAi_ActorDialog", (_, [who, to, quest, timeout]) => give(who, { kind: "dialog", to: obj(to), quest: toText(quest), left: seconds(timeout) }));
+  vm.native("LAi_ActorDialog", (_, [who, to, quest, timeout, dlgTime]) => give(who, { kind: "dialog", to: obj(to), quest: toText(quest), left: seconds(timeout), talk: Math.max(0, toNumber(dlgTime)) }));
   vm.native("LAi_ActorDialogNow", (_, [who, to, quest]) => give(who, { kind: "dialog", to: obj(to), quest: toText(quest), left: 0 }));
   vm.native("LAi_ActorSelfDialog", (_, [who, quest]) => give(who, { kind: "dialog", to: obj(who), quest: toText(quest), left: 0 }));
   vm.native("LAi_ActorGoToLocator", walking(false));
@@ -93,9 +119,13 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
   vm.native("LAi_ActorAnimation", (_, [who, clip, quest, timeout]) => give(who, { kind: "animation", clip: toText(clip), quest: toText(quest), left: seconds(timeout) }));
   vm.native("LAi_ActorAttack", (_, [who, to, quest]) => give(who, { kind: "attack", quest: toText(quest), to: obj(to) }));
   vm.native("LAi_ActorAfraid", (_, [who, of, quest]) => give(who, { kind: "afraid", of: obj(of), quest: toText(quest), left: NO_TIMEOUT }));
-  vm.native("LAi_ActorWaitDialog", (_, [who]) => give(who, { kind: "stand" }));
-  vm.native("LAi_ActorStay", (_, [who]) => give(who, { kind: "stand" }));
-  vm.native("LAi_ActorSetStayMode", (_, [who]) => give(who, { kind: "stand" }));
+  vm.native("LAi_ActorWaitDialog", (_, [who, by]) => give(who, { kind: "stand", by: "LAi_ActorWaitDialog", with: obj(by) }));
+  vm.native("LAi_ActorStay", (_, [who]) => give(who, { kind: "stand", by: "LAi_ActorStay" }));
+  // Only the actor's mode and standing animation (LAi_actor.c): a goto in hand goes on. LAi_type_actor_Init calls it
+  // on every login, so a stand order here would end the errand a login is meant to carry over.
+  vm.native("LAi_ActorSetStayMode", (_, [who]) => {
+    if (who instanceof Obj) stage()?.stayMode(who);
+  });
   vm.native("LAi_ActorSetSitMode", (_, [who]) => give(who, { kind: "stand", sit: true }));
   const turning = (who: unknown, to: Obj | { group: string; locator: string }) => {
     if (who instanceof Obj) stage()?.turn(who, to);
@@ -112,7 +142,28 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
   also(vm, "LAi_Fade", () => stage()?.fade());
   // A fantom's body is the game's to make, once the scripts have finished with it.
   vm.native("CreateCharacter", () => 1);
-  vm.native("CheckLocationPosition", () => 1);
+  also(vm, "LAi_SetOfficerType", (_, [who]) => {
+    if (who instanceof Obj) stage()?.officer(who);
+  });
+  vm.native("locCameraToPos", (_, [x, y, z]) => {
+    stage()?.cameraToPos({ x: toNumber(x), y: toNumber(y), z: toNumber(z) });
+    return 1;
+  });
+  vm.native("locCameraFollow", () => {
+    stage()?.cameraToPos(null);
+    return 1;
+  });
+  // GetCharacterPos(chr, &x, &y, &z): PlaceCharacter and the officers' login choose the goto locator nearest here.
+  vm.native("GetCharacterPos", (v, [who]) => {
+    const at = who instanceof Obj ? stage()?.where(who) : null;
+    if (!at) return 0;
+    v.writeRef(1, at.x);
+    v.writeRef(2, at.y);
+    v.writeRef(3, at.z);
+    return 1;
+  });
+  // A locator under a table or in a wall is no place to put anyone: LAi_FindNearestFreeLocator skips it.
+  vm.native("CheckLocationPosition", (_, [, x, y, z]) => (stage()?.walkable(toNumber(x), toNumber(y), toNumber(z)) ?? true ? 1 : 0));
   vm.native("StartVideo", (_, [name]) => stage()?.video(toText(name)));
   vm.native("GameOver", (_, [kind]) => stage()?.gameOver(toText(kind)));
   vm.native("Sea_MapLoad", () => {
@@ -143,5 +194,5 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
     });
   }
   for (const seated of ["LAi_SetSitType", "LAi_SetSitTypeNoGroup"]) also(vm, seated, (_, [who]) => give(who, { kind: "stand", sit: true }));
-  for (const stood of ["LAi_SetStayType", "LAi_SetStayTypeNoGroup"]) also(vm, stood, (_, [who]) => give(who, { kind: "stand" }));
+  for (const stood of ["LAi_SetStayType", "LAi_SetStayTypeNoGroup"]) also(vm, stood, (_, [who]) => give(who, { kind: "stand", by: stood }));
 }

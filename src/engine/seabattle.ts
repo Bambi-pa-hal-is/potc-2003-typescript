@@ -422,6 +422,26 @@ export function fightOrders(ship: Warship, target: Warship): { rudder: number; f
   return { rudder, fire: inRange && off < FIRE_ARC && ship.ready(side) ? side : null, distance };
 }
 
+/**
+ * A companion's station: AITASK_MOVE in the player's group, kept simple. She keeps abeam-astern of the flagship,
+ * each further ship one place farther back and on the other side, and eases her canvas as she closes on it.
+ */
+export function followOrders(ship: Warship, lead: Warship, slot: number): { rudder: number; sail: 0 | 0.5 | 1 } {
+  const { helm } = ship;
+  const fx = Math.sin(lead.helm.yaw);
+  const fz = Math.cos(lead.helm.yaw);
+  const back = 70 + 45 * slot;
+  const side = (slot % 2 === 0 ? 1 : -1) * (40 + 20 * Math.floor(slot / 2));
+  const x = lead.helm.x - fx * back + fz * side;
+  const z = lead.helm.z - fz * back - fx * side;
+  const distance = Math.hypot(x - helm.x, z - helm.z);
+  // far off: head for the station; on it: lie along the flagship's heading
+  const heading = distance > 35 ? Math.atan2(x - helm.x, z - helm.z) : lead.helm.yaw;
+  const turn = wrap(heading - helm.yaw);
+  const sailing = lead.helm.speed > 0.5 || distance > 60;
+  return { rudder: Math.abs(turn) < 0.05 ? 0 : Math.sign(turn), sail: !sailing ? 0 : distance > 120 ? 1 : distance < 25 ? 0.5 : lead.helm.sail >= 1 ? 1 : 0.5 };
+}
+
 /** A trade group's way of fighting: away, with a shot astern or abeam if the guns happen to bear. */
 export function fleeOrders(ship: Warship, target: Warship): { rudder: number; fire: Side | null; distance: number } {
   const { helm } = ship;

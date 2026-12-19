@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_HOLES, SailDamage, holesFromDamage } from "../src/engine/sailholes";
+import { MAX_HOLES, TRIANGLE_HOLES, SailDamage, holesFromDamage } from "../src/engine/sailholes";
 
 const bits = (m: number) => m.toString(2).split("").filter((c) => c === "1").length;
 
@@ -45,5 +45,11 @@ describe("sail holes", () => {
       last = m;
     }
     expect(bits(last)).toBe(MAX_HOLES);
+  });
+
+  it("uses ten regions on triangular sails and twelve on rectangular sails", () => {
+    const s = new SailDamage([0.5, 0.5], () => 0.3, [TRIANGLE_HOLES, MAX_HOLES]);
+    s.sync(0, 100);
+    expect(s.masks().map(bits)).toEqual([10, 12]);
   });
 });

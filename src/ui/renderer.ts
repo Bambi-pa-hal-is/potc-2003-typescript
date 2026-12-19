@@ -2,7 +2,7 @@ import type { Obj } from "../script/vm";
 import { cellAt, countOf, GRID_CELL, GRID_PAD, rowText, type GridSpec } from "./grid";
 import { decodeDxt } from "../formats/dxt";
 import { parseTx } from "../formats/tx";
-import { IniFile, type UiNode, type XInterface } from "./xinterface";
+import { IniFile, type TextList, type UiNode, type XInterface } from "./xinterface";
 import { separateLabels, type LabelBox } from "../engine/worldmap";
 import type { MenuIcon } from "../engine/seacommands";
 
@@ -149,6 +149,8 @@ export interface DialogView {
 
 export interface HudView {
   portrait: string;
+  /** The player's officers, beside the player's own portrait: a face and how much health is left. */
+  officers?: { portrait: string; health: number }[];
   /** MessageIcons.tga: 0 level up, 1 logbook (the feather), 2 item. */
   icons?: number[];
   /** 0..1 */
@@ -163,6 +165,8 @@ export interface HudView {
   navigator?: NavigatorView;
   /** The player's ship at the lower left, in place of the land portrait. */
   shipIcon?: { texture: string; rect: Rect; hull: number; sail: number };
+  /** The companions' ships, each with its own icon and bars, in a row beside the flagship's. */
+  fleet?: { texture: string; rect: Rect; hull: number; sail: number }[];
   prompt: string;
   message: string;
   /** ILogAndActions' strings, when the log is kept: each with its place under the first and how strong it shows. */
@@ -870,7 +874,9 @@ export class UiRenderer<T = unknown> {
     }
   }
 
-  private formatted(n: UiNode): void {
+  private formatted(n: UiNode, ui: XInterface): void {
+    const list = ui.textList(n.name);
+    if (list) return this.textList(n, ui, list);
     const fontName = n.value("font") ?? "interface_normal";
     const font = this.font(fontName);
     if (!font || !n.text) return;
@@ -882,6 +888,56 @@ export class UiRenderer<T = unknown> {
     wrapText(font, n.text, r - l, scale).forEach((line, i) => {
       this.text(fontName, line, centred ? (l + r) / 2 : l, t + i * space, color, centred ? 2 : 0, scale);
     });
+  }
+
+  /** CXI_FORMATEDTEXT with groups: rows lineSpace high, the chosen one lit by the `bigbutton` sequence. */
+  private textList(n: UiNode, ui: XInterface, list: TextList): void {
+    const fontName = n.value("font") ?? "interface_normal";
+    const [l, t, r] = this.place(n);
+    const space = Number(n.value("linespace") ?? 32);
+    const color = argb(n.value("color"), [255, 255, 255, 255]);
+    const scale = Number(n.value("fontscale") ?? 1);
+    const centred = (n.value("alignment") ?? "").toLowerCase() === "center";
+    const x = l + Number(n.value("leftoffset") ?? 0);
+    // My guess: the first row starts 16 above the box, level with the icons perks.ini places there.
+    const top = t - Number(n.value("rowrise") ?? 16);
+    for (let i = 0; i < ui.listRows(n) && list.first + i < list.groups.length; i++) {
+      const group = list.first + i;
+      const y = top + i * space;
+      if (group === list.sel && ui.current === n.name) this.bigButton([l, y, r, y + space]);
+      this.text(fontName, list.groups[group], centred ? (l + r) / 2 : x, y + Number(n.value("upoffset") ?? 0), color, centred ? 2 : 0, scale);
+    }
+  }
+
+  /** TextureSequence.ini's BIGBUTTON: 64 frames of back.tga, 100 ms each. */
+  private bigButton(rect: Rect): void {
+    const frame = Math.floor(this.time / 0.1) % 64;
+    const [u, v] = [(frame % 8) / 8, Math.floor(frame / 8) / 8];
+    this.sprite("TextureSequence\\Back.tga", { rect, uv: [u, v, u + 1 / 8, v + 1 / 8], color: [255, 128, 128, 128] });
+  }
+
+  /** CXI_SCROLLER: a track with end caps and a roller where the list stands. */
+  private scroller(n: UiNode, ui: XInterface): void {
+    const [l, t, r, b] = this.place(n);
+    const tex = n.value("basetexture") ?? "interfaces\\icons.tga";
+    const [u0, v0, u1, v1] = numbers(n.value("scrolltexpos"));
+    const capV = Number(n.value("begendtexsize") ?? 0.0835);
+    const cap = Number(n.value("begendbasesize") ?? 21);
+    const color = [255, 128, 128, 128];
+    this.sprite(tex, { rect: [l, t, r, t + cap], uv: [u0, v0, u1, v0 + capV], color });
+    this.sprite(tex, { rect: [l, t + cap, r, b - cap], uv: [u0, v0 + capV, u1, v1 - capV], color });
+    this.sprite(tex, { rect: [l, b - cap, r, b], uv: [u0, v1 - capV, u1, v1], color });
+    const [ru0, rv0, ru1, rv1] = numbers(n.value("rolltexpos"));
+    const height = Number(n.value("rollerheight") ?? 21);
+    const y = t + (ui.scrollers.get(n.name.toLowerCase()) ?? 0) * (b - t - height);
+    this.sprite(n.value("rollertexture") ?? tex, { rect: [l, y, r, y + height], uv: [ru0, rv0, ru1, rv1], color });
+  }
+
+  /** The row of a text list under a canvas point, or -1. */
+  textRowAt(n: UiNode, y: number, canvasX: number): number {
+    const [, ay] = this.toArea(canvasX, y);
+    const top = this.place(n)[1] - AREA_Y;
+    return Math.floor((ay - top) / Number(n.value("linespace") ?? 32));
   }
 
   /** CXI_CONTEXTHELP: a framed line saying what the current node does. */
@@ -988,7 +1044,10 @@ export class UiRenderer<T = unknown> {
         this.changer(n, ui);
         break;
       case "FORMATEDTEXT":
-        this.formatted(n);
+        this.formatted(n, ui);
+        break;
+      case "SCROLLER":
+        this.scroller(n, ui);
         break;
     }
   }
@@ -1057,14 +1116,20 @@ export class UiRenderer<T = unknown> {
     if (!main || !sub) return;
     const sx = w / 640;
     const sy = h / 480;
-    const fontScale = h / 600; // text is laid out in pixels from here on
-    const lineH = main.lineHeight * fontScale;
     const limit = 570 * sx;
-    const lines = wrapText(main, d.text, limit, fontScale);
-    const links = d.links.map((text) => wrapText(sub, text, limit, fontScale));
-    const linkLines = links.reduce((n, l) => n + l.length, 0);
-    const linksH = linkLines * lineH;
-    const rows = Math.floor((lines.length * lineH + linksH) / sy / DIALOG_LINE) + (linksH ? 1 : 0);
+    // The window grows upward with the text. A long speech would run behind the portrait, so the type shrinks until
+    // the top edge stays under it (the portrait ends at 216 in this 640x480 space).
+    const layout = (fontScale: number) => {
+      const lineH = main.lineHeight * fontScale;
+      const lines = wrapText(main, d.text, limit, fontScale);
+      const links = d.links.map((text) => wrapText(sub, text, limit, fontScale));
+      const linksH = links.reduce((n, l) => n + l.length, 0) * lineH;
+      const rows = Math.floor((lines.length * lineH + linksH) / sy / DIALOG_LINE) + (linksH ? 1 : 0);
+      return { fontScale, lineH, lines, links, linksH, rows };
+    };
+    let fit = layout(h / 600); // text is laid out in pixels from here on
+    for (let i = 0; i < 8 && 425 - DIALOG_LINE * fit.rows < 222; i++) fit = layout(fit.fontScale * 0.9);
+    const { fontScale, lineH, lines, links, linksH, rows } = fit;
 
     this.dialogSprite([-39, -39, 169, 216], [0, 0, 208, 255], sx, sy);
     this.dialogSprite([169, -39, 678, 79], [208, 0, 757, 118], sx, sy);
@@ -1138,11 +1203,25 @@ export class UiRenderer<T = unknown> {
    * BattleInterface.CommandShowParam: 64 by 64 icons 4 apart from the left at 80 above the bottom, five at most in
    * view, the chosen one lit, its note above it and any count over it, and arrows where more lie to either side.
    */
+  private commandRowStart(menu: { icons: MenuIcon[]; index: number }): number {
+    return Math.max(0, Math.min(menu.index - 4, menu.icons.length - 5));
+  }
+
+  /** Hit-test the same 640 by 480 HUD coordinates used to draw the command row. */
+  commandAt(menu: { icons: MenuIcon[]; index: number }, x: number, y: number): number | "left" | "right" | null {
+    if (y < 400 || y >= 464) return null;
+    const from = this.commandRowStart(menu);
+    if (from > 0 && x >= 4 && x < 12) return "left";
+    if (from + 5 < menu.icons.length && x >= 356 && x < 364) return "right";
+    const offset = x - 16;
+    const slot = Math.floor(offset / 68);
+    return slot >= 0 && slot < 5 && offset % 68 < 64 && from + slot < menu.icons.length ? from + slot : null;
+  }
+
   private drawCommands(menu: { icons: MenuIcon[]; index: number }, sx: number, sy: number, fontScale: number): void {
     const neutral = [255, 128, 128, 128];
     const shown = 5;
-    const first = Math.max(0, Math.min(menu.index - shown + 1, menu.icons.length - shown, menu.index));
-    const from = Math.max(0, Math.min(first, menu.index));
+    const from = this.commandRowStart(menu);
     const top = (480 - 80) * sy;
     const left = 16 * sx;
     const step = (64 + 4) * sx;
@@ -1208,17 +1287,20 @@ export class UiRenderer<T = unknown> {
     const size = 64;
     if (hud.commands) return this.drawCommands(hud.commands, sx, sy, fontScale);
     if (hud.shipIcon) {
-      const { texture, rect, hull, sail } = hud.shipIcon;
-      this.sprite(texture, { rect: [left, top, left + size * sx, top + size * sy], uv: rect, color: neutral });
       // indicators.tga: three bright rows over three dark ones.
-      const bar = (row: number, share: number, y: number) => {
-        const v = row / 6;
-        const b = y + 8 * sy;
-        this.sprite("battle_interface\\indicators.tga", { rect: [left, y, left + size * sx, b], uv: [0, (row + 3) / 6, 1, (row + 4) / 6], color: neutral });
-        this.sprite("battle_interface\\indicators.tga", { rect: [left, y, left + size * sx * share, b], uv: [0, v, share, v + 1 / 6], color: neutral });
+      const draw = ({ texture, rect, hull, sail }: { texture: string; rect: Rect; hull: number; sail: number }, x: number) => {
+        this.sprite(texture, { rect: [x, top, x + size * sx, top + size * sy], uv: rect, color: neutral });
+        const bar = (row: number, share: number, y: number) => {
+          const v = row / 6;
+          const b = y + 8 * sy;
+          this.sprite("battle_interface\\indicators.tga", { rect: [x, y, x + size * sx, b], uv: [0, (row + 3) / 6, 1, (row + 4) / 6], color: neutral });
+          this.sprite("battle_interface\\indicators.tga", { rect: [x, y, x + size * sx * share, b], uv: [0, v, share, v + 1 / 6], color: neutral });
+        };
+        bar(2, hull, top + size * sy);
+        bar(0, sail, top + (size + 8) * sy);
       };
-      bar(2, hull, top + size * sy);
-      bar(0, sail, top + (size + 8) * sy);
+      draw(hud.shipIcon, left);
+      hud.fleet?.forEach((icon, i) => draw(icon, left + (i + 1) * (size + 8) * sx));
       return;
     }
     // AlarmColorLight and AlarmColorDark, blinking while the player is wanted.
@@ -1228,7 +1310,7 @@ export class UiRenderer<T = unknown> {
     // BLI's MessageIcons: stacked over the portrait, blinking between argbLowBlind and argbHighBlind.
     const blink = 98 + 30 * Math.sin((this.time * Math.PI * 2) / 1.5);
     hud.icons?.forEach((pic, i) => {
-      const bottom = top - (4 + i * (MESSAGE_ICON_H + 2)) * sy;
+      const bottom = top - (28 + i * (MESSAGE_ICON_H + 2)) * sy; // above the bars and the bullet icon
       const u = (pic % 2) / 2;
       const v = Math.floor(pic / 2) / 2;
       this.sprite("battle_interface\\MessageIcons.tga", {
@@ -1237,13 +1319,30 @@ export class UiRenderer<T = unknown> {
         color: [255, blink, blink, blink],
       });
     });
-    const barTop = top + (size + 4) * sy;
-    const barBottom = barTop + 8 * sy;
+    // officerstate.tga holds four bands: the blue fill, the red fill, then the dark ground of each. Both bars sit above the
+    // portrait, blue (the pistol's charge) over red (health), as in the original; the bullet icon is above them.
     const width = size * sx;
-    this.sprite("battle_interface\\officerstate.tga", { rect: [left, barTop, left + width, barBottom], uv: [0, 0.5, 1, 1], color: neutral });
-    this.sprite("battle_interface\\officerstate.tga", { rect: [left, barTop, left + width * hud.health, barBottom], uv: [0, 0, hud.health, 0.5], color: neutral });
+    const bar = (y: number, share: number, fillBand: number) => {
+      const bottom = y + 4 * sy;
+      const fillV = fillBand * 0.25;
+      this.sprite("battle_interface\\officerstate.tga", { rect: [left, y, left + width, bottom], uv: [0, 0.5 + fillV, 1, 0.75 + fillV], color: neutral });
+      this.sprite("battle_interface\\officerstate.tga", { rect: [left, y, left + width * share, bottom], uv: [0, fillV, share, fillV + 0.25], color: neutral });
+    };
+    bar(top - 11 * sy, hud.gun >= 0 ? Math.min(1, hud.gun) : 1, 0);
+    bar(top - 6 * sy, hud.health, 1);
+    // each officer's portrait follows the player's, a small gap apart, with the same two bars over it
+    hud.officers?.forEach((officer, i) => {
+      const x = left + (i + 1) * (size + 8) * sx;
+      this.sprite(officer.portrait, { rect: [x, top, x + width, top + size * sy], uv: [0, 0, 1, 1], color: neutral });
+      for (const [y, share, band] of [[top - 11 * sy, 1, 0], [top - 6 * sy, officer.health, 1]] as const) {
+        const bottom = y + 4 * sy;
+        const fillV = band * 0.25;
+        this.sprite("battle_interface\\officerstate.tga", { rect: [x, y, x + width, bottom], uv: [0, 0.5 + fillV, 1, 0.75 + fillV], color: neutral });
+        this.sprite("battle_interface\\officerstate.tga", { rect: [x, y, x + width * share, bottom], uv: [0, fillV, share, fillV + 0.25], color: neutral });
+      }
+    });
     if (hud.gun >= 0) {
-      const gunTop = top - 14 * sy;
+      const gunTop = top - 24 * sy;
       const shown = Math.min(1, hud.gun);
       this.sprite("battle_interface\\guncharge.tga", { rect: [left, gunTop, left + 16 * sx, gunTop + 12 * sy], uv: [0, 0, 1, 1], color: shown >= 1 ? neutral : [120, 128, 128, 128] });
     }

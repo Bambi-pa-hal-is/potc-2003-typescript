@@ -195,6 +195,17 @@ describe("the map's traffic", () => {
     expect(Math.hypot(ship2.x, ship2.z)).toBeLessThan(before);
   });
 
+  it("only gives way to nearby ships in a world-map battle", () => {
+    const player = new MapShip(0, -50, 0);
+    const turn = (distance: number) => {
+      const ship = new MapShip(0, 0, 0, () => 0);
+      steerEncounter(encounter(ship, "warring"), player, 1 / 30, [new MapShip(distance, 0, 0)]);
+      return ship.turn;
+    };
+    expect(turn(20)).toBeLessThan(0);
+    expect(turn(36)).toBe(0);
+  });
+
   // The map's bug: a three.js clone of a turned model reads as x and z of pi with y mirrored.
   it("draws a ship along its heading whatever model it was copied from", () => {
     const source = new THREE.Group();

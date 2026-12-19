@@ -4,13 +4,11 @@
  * GetNeedHoleFromDmg's holes: makeint(dmg / dmgMax * maxHoleCount). Mending (OneSailDmgRepair) takes holes away
  * again. The port keeps one SP for the ship, so the sails' damage follows it: what the ship has lost and the sails
  * do not yet show goes to the sail a ball last passed through, or else to one at random as RandomSailsDmg picks;
- * what has been mended comes off every sail alike. The holes sit on a 4 by 3 grid over the canvas, as the
- * port's own choice; each sail tears its cells in an order of its own.
+ * what has been mended comes off every sail alike. Each sail tears its regions in an order of its own.
  */
 
-export const HOLE_COLUMNS = 4;
-export const HOLE_ROWS = 3;
-export const MAX_HOLES = HOLE_COLUMNS * HOLE_ROWS;
+export const MAX_HOLES = 12;
+export const TRIANGLE_HOLES = 10;
 
 /** GetNeedHoleFromDmg. */
 export function holesFromDamage(damage: number, damageMax: number, maxHoles = MAX_HOLES): number {
@@ -28,10 +26,11 @@ export class SailDamage {
     /** Each sail's share of the ship's SP, summing to 1: its area over the whole canvas. */
     readonly shares: number[],
     private readonly random: () => number = Math.random,
+    private readonly holeLimits: readonly number[] = shares.map(() => MAX_HOLES),
   ) {
     this.damage = shares.map(() => 0);
-    this.order = shares.map(() => {
-      const cells = Array.from({ length: MAX_HOLES }, (_, i) => i);
+    this.order = shares.map((_, sail) => {
+      const cells = Array.from({ length: holeLimits[sail] }, (_, i) => i);
       for (let i = cells.length - 1; i > 0; i--) {
         const j = Math.floor(random() * (i + 1));
         [cells[i], cells[j]] = [cells[j], cells[i]];
@@ -79,10 +78,10 @@ export class SailDamage {
     return after.some((m, i) => m !== before[i]);
   }
 
-  /** Each sail's holes as bits, cell i at bit i, the cell row by row from the top left. */
+  /** Each sail's holes as bits, in the order SAILONE::FillIndex traverses its regions. */
   masks(): number[] {
     return this.damage.map((d, i) => {
-      const n = holesFromDamage(d, this.maxSp * this.shares[i]);
+      const n = holesFromDamage(d, this.maxSp * this.shares[i], this.holeLimits[i]);
       let mask = 0;
       for (let k = 0; k < n; k++) mask |= 1 << this.order[i][k];
       return mask;

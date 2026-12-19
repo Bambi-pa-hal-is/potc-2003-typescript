@@ -34,6 +34,7 @@ await page.goto("http://127.0.0.1:5180/");
 await page.waitForFunction(() => document.querySelector("#overlay.ready, #overlay.error"), undefined, { timeout: 120000 });
 await page.waitForFunction(() => (window as any).potc?.shops?.ui.open, undefined, { timeout: 30000 });
 await page.evaluate(() => (window as any).potc.shops.ui.close()); // the main menu
+await page.evaluate(() => ((window as any).potc.onVideo = null)); // movies would hold the map; they are checked elsewhere
 await page.evaluate(() => document.querySelector("#overlay")?.setAttribute("hidden", ""));
 
 const talking = (p: Page, timeout = 20000) =>
@@ -553,6 +554,49 @@ const jungle = await page.evaluate(async () => {
     node: massoni.get("Dialog.CurrentNode"), order: g.orders.get(massoni)?.kind };
 });
 check("Massoni leads the player out of Oxbay and reaches his final conversation", jungle.leftTown && jungle.completed, jungle);
+
+const fleur = await page.evaluate(async () => {
+  const g = (window as any).potc;
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  await g.enter("Falaise_de_fleur_port_01", "reload", "sea_back");
+  for (let i = 0; i < 80; i++) {
+    if (g.status.dialog && g.speaker?.def.id === "Faust Gasquet") g.chooseAnswer(0);
+    g.updatePeople(0.05);
+    g.updateEvents(0.05);
+    if (g.session.player.get("quest.main_line") === "GetAGramotaFromBerangere" &&
+        !g.status.dialog && !g.orders.get(g.session.player)) break;
+    await wait(50);
+  }
+  await g.enter("Falaise_de_fleur_tavern", "reload", "reload1");
+  const keeper = g.people.find((person: any) => person.def.id === "Antoine Lebretton");
+  if (!keeper) return { room: false, upstairs: false, speaker: "" };
+  await g.talk(keeper);
+  const answer = (node: string) => g.status.dialog?.links.findIndex((link: any) => link.go === node) ?? -1;
+  for (const node of ["node_1", "node_2", "vine", "rumours"]) {
+    const index = answer(node);
+    if (index >= 0 && answer("room") < 0) g.chooseAnswer(index);
+  }
+  const room = answer("room");
+  if (room < 0) return { room: false, upstairs: false, speaker: g.speaker?.def.id, links: g.status.dialog?.links };
+  g.chooseAnswer(room);
+  for (let i = 0; i < 8 && g.status.dialog; i++) {
+    g.chooseAnswer(0);
+    await wait(100);
+  }
+  const upstairs = g.session.vm.call("FindLocation", ["Falaise_de_fleur_tavern"]);
+  const door = g.session.vm.globals.get("locations")[upstairs].get("reload.l2.go");
+  if (door !== "Falaise_de_fleur_tavern_upstairs") return { room: true, upstairs: false, speaker: "" };
+  await g.enter(door, "reload", "reload1");
+  for (let i = 0; i < 80 && !g.status.dialog; i++) {
+    g.updateQuests(0.05);
+    g.updatePeople(0.05);
+    g.updateEvents(0.05);
+    await wait(50);
+  }
+  return { room: true, upstairs: true, speaker: g.speaker?.def.id, text: g.status.dialog?.text };
+});
+check("Fleur's keeper opens the upstairs room and Berangere starts his conversation",
+  fleur.room && fleur.upstairs && fleur.speaker === "Amiel Berangere" && !!fleur.text, fleur);
 
 console.log(errors.length ? `errors (${errors.length}):\n${[...new Set(errors)].slice(0, 12).join("\n")}` : "no page errors");
 await browser.close();

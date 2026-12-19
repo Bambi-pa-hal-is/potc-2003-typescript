@@ -21,6 +21,8 @@ export class Walker {
   node: number;
   yaw: number;
   walking = false;
+  /** How near the goal counts as there: wandering's own, or a quest errand's (LAi_tmpl_goto, 0.3 m). */
+  private arrive = ARRIVE_DISTANCE;
   /** Metres per second of the current walk. */
   speed = WALK_SPEED;
   readonly home: Vec3;
@@ -50,6 +52,7 @@ export class Walker {
 
   private pickGoal(): void {
     this.goal = null;
+    this.arrive = ARRIVE_DISTANCE;
     this.speed = WALK_SPEED;
     // FindCharacterOptLocator picks somewhere near, and one walk in four is anywhere at all.
     const near = [...this.points]
@@ -76,9 +79,10 @@ export class Walker {
   }
 
   /** Sets off for a point at a given speed, as fleeing and returning to a post do. */
-  goTo(p: Vec3, speed: number): boolean {
+  goTo(p: Vec3, speed: number, arrive = ARRIVE_DISTANCE): boolean {
     if (!this.setGoal(p)) return false;
     this.speed = speed;
+    this.arrive = arrive;
     this.walking = true;
     this.stuckTime = 0;
     return true;
@@ -140,7 +144,7 @@ export class Walker {
     }
     if (blocked) return;
     const goal = this.goal!;
-    if (Math.hypot(goal.pos.x - this.pos.x, goal.pos.z - this.pos.z) < ARRIVE_DISTANCE) {
+    if (Math.hypot(goal.pos.x - this.pos.x, goal.pos.z - this.pos.z) < this.arrive) {
       this.rest();
       return;
     }

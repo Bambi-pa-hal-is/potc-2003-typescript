@@ -7,7 +7,7 @@ import { gameFile } from "./vfs";
 
 const textures = new Map<string, Promise<THREE.Texture | null>>();
 
-async function loadTexture(name: string, folder: string): Promise<THREE.Texture | null> {
+async function loadTexture(name: string, folder: string, anisotropy: number): Promise<THREE.Texture | null> {
   const lower = name.toLowerCase();
   const file = lower.endsWith(".tx") ? name : `${name}.tx`;
   const buffer =
@@ -36,18 +36,19 @@ async function loadTexture(name: string, folder: string): Promise<THREE.Texture 
   texture.magFilter = THREE.LinearFilter;
   texture.minFilter = mips.length > 1 ? THREE.LinearMipmapLinearFilter : THREE.LinearFilter;
   texture.generateMipmaps = false;
-  texture.anisotropy = 16;
+  // The repeated ground grain should fade into the mip chain at grazing angles.
+  texture.anisotropy = anisotropy;
   texture.colorSpace = THREE.NoColorSpace;
   texture.needsUpdate = true;
   texture.userData.hasAlpha = tx.format !== "DXT1" && tx.sourceFormat !== "D3D23" && tx.sourceFormat !== "D3D22";
   return texture;
 }
 
-export function getTexture(name: string, folder = ""): Promise<THREE.Texture | null> {
-  const key = `${folder}/${name}`.toLowerCase();
+export function getTexture(name: string, folder = "", anisotropy = 16): Promise<THREE.Texture | null> {
+  const key = `${anisotropy}:${folder}/${name}`.toLowerCase();
   let hit = textures.get(key);
   if (!hit) {
-    hit = loadTexture(name, folder);
+    hit = loadTexture(name, folder, anisotropy);
     textures.set(key, hit);
   }
   return hit;
@@ -105,20 +106,24 @@ export async function makeMaterial(
       blendDst: THREE.OneMinusSrcAlphaFactor,
     });
   }
-  const second = m.textures[1] ? await getTexture(m.textures[1], isMap(m.textures[1]) ? shadowFolder : folder) : null;
+  const groundDetail = shading === "baked" && isMap(m.textures[0]) && m.textures[1]?.toLowerCase() === "bump_land.tga";
+  const second = m.textures[1]
+    ? await getTexture(m.textures[1], isMap(m.textures[1]) ? shadowFolder : folder, groundDetail ? 1 : 16)
+    : null;
   const detail = shading === "baked" ? second : null;
   // Only location models test alpha: the Animation technique turns it off. A shadow map's alpha is no mask.
   const alphaCut = shading === "baked" && base?.userData.hasAlpha && !isMap(m.textures[0]) ? 0.5 : 0;
   return new THREE.ShaderMaterial({
     vertexShader: shading === "baked" ? bakedVertex : litVertex,
     fragmentShader: shading === "ammo" ? ammoFragment : surfaceFragment,
-    vertexColors: shading === "baked",
+    vertexColors: shading === "baked" || (shading === "lit" && gm.vertexBuffers.some(v => v.animated)),
     side: culled ? THREE.FrontSide : THREE.DoubleSide,
     uniforms: {
       base: { value: base ?? fallback },
       detail: { value: detail ?? fallback },
       environment: { value: second ?? fallback },
       hasDetail: { value: !!detail },
+      groundDetail: { value: groundDetail ? m.diffuse : -1 },
       alphaCut: { value: alphaCut },
       blend: { value: 1 },
       materialDiffuse: { value: m.diffuse },

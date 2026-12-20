@@ -1128,10 +1128,11 @@ export class Shops {
   }
 
   /** What Warship tracks of a ship in a fight, from its sheet and ShipsTypes. */
-  fit(captain: Obj): { crew: number; minCrew: number; sp: number; maxSp: number; defence: number; repair: number } {
+  fit(captain: Obj): { crew: number; maxCrew: number; minCrew: number; sp: number; maxSp: number; defence: number; repair: number } {
     const t = (this.session.vm.globals.get("shipstypes") as Obj[])[toNumber(captain.get("Ship.Type"))];
     return {
       crew: Number(captain.get("Ship.Crew.Quantity")) || 0,
+      maxCrew: Number(t?.get("MaxCrew")) || 1,
       minCrew: Number(t?.get("MinCrew")) || 1,
       sp: Number(captain.get("Ship.SP")) || 0,
       maxSp: Number(t?.get("SP")) || 0,

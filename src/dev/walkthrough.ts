@@ -56,6 +56,8 @@ export async function startTutorial(g: G): Promise<void> {
   vm.call("SetCharacterGoods", [player, good("good_chocolate"), 100]);
   vm.call("SetCharacterGoods", [player, good("good_leather"), 25]);
   for (const item of ["blade1", "pistol1", "Spyglass1"]) vm.call("GiveItem2Character", [player, item]);
+  // The skipped deck tutorial leaves the player with the starter pistol equipped.
+  vm.call("EquipCharacterByItem", [player, "pistol1"]);
   vm.entry("CompleteQuestName", ["Tut_ReloadToOxbayPort"]);
   // The quest reloads Oxbay's port (even when the player is already in it): wait for that load to start and end.
   for (let i = 0; i < 50 && !g.loading && !g.fade; i++) await wait(100);

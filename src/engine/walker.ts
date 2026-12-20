@@ -4,17 +4,37 @@ export const WALK_SPEED = 1.6; // "Walk speed" of the walk clip in man.ani
 const ARRIVE_DISTANCE = 0.4;
 const TURN_RATE = 6;
 
-/**
- * A person moving between goto locators over the walk mesh. Timing comes from the scripts: citizens
- * (LAi_walk.c) stand 8 to 57 seconds, patrols (LAi_patrol.c) 2 to 21.
- */
+/** Non-citizen wandering and downtime after explicit errands. */
 export interface Pace {
   waitMin: number;
   waitRange: number;
 }
 
-export const CITIZEN_PACE: Pace = { waitMin: 8, waitRange: 50 };
+export const CITIZEN_PACE: Pace = { waitMin: 5, waitRange: 30 };
 export const PATROL_PACE: Pace = { waitMin: 2, waitRange: 20 };
+
+export interface CitizenContext {
+  roll(max: number): number;
+  occupied(point: Vec3): boolean;
+  canRest(): boolean;
+  lookTarget(): Vec3 | undefined;
+  initialWait?: number;
+}
+
+/** Location.dll FindForvardLocator ranks horizontal directions, independent of distance. */
+export function forwardLocator(points: Vec3[], pos: Vec3, yaw: number, occupied: CitizenContext["occupied"]) {
+  const sx = Math.sin(yaw), sz = Math.cos(yaw);
+  let best = -1, score = -Infinity;
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i], dx = p.x - pos.x, dz = p.z - pos.z;
+    const length = Math.hypot(dx, dz);
+    if (!length || occupied(p)) continue;
+    const alignment = (dx * sx + dz * sz) / length;
+    // The native comparison only protects a previous winner with index > 0.
+    if (best <= 0 || alignment > score) { best = i; score = alignment; }
+  }
+  return points[best];
+}
 
 export class Walker {
   pos: Vec3;
@@ -27,7 +47,11 @@ export class Walker {
   speed = WALK_SPEED;
   readonly home: Vec3;
   private wait: number;
-  private goal: { pos: Vec3; node: number } | null = null;
+  private walkLeft = 0;
+  private wandering = false;
+  private looking?: { at: Vec3; left: number };
+  private restYaw = 0;
+  private goal: { pos: Vec3 & { yaw?: number }; node: number } | null = null;
   private stuckTime = 0;
   private lastX = 0;
   private lastZ = 0;
@@ -39,6 +63,7 @@ export class Walker {
     private readonly points: Vec3[],
     private readonly random: () => number = Math.random,
     private readonly pace: Pace = CITIZEN_PACE,
+    private readonly citizen?: CitizenContext,
   ) {
     const found = mesh.findNode(start);
     const placed = found.node >= 0 ? found : mesh.findNearest(start);
@@ -46,15 +71,51 @@ export class Walker {
     this.node = placed.node;
     this.yaw = yaw;
     this.home = { ...this.pos };
-    // Most set off at once: rand(3) != 0 in LAi_tmpl_walk_InitTemplate.
-    this.wait = random() < 0.75 ? random() : random() * 5;
+    this.restYaw = yaw;
+    // PostLogin reinitializes the template. An empty saved locator forces "stay".
+    if (citizen) this.wait = citizen.initialWait ?? citizen.roll(5);
+    else this.wait = points.length ? (random() < 0.75 ? random() : random() * 5) : Infinity;
+  }
+
+  private citizenGoal(c: CitizenContext) {
+    const forward = c.roll(3) !== 2 && forwardLocator(this.points, this.pos, this.yaw, c.occupied);
+    const point = forward || (this.points.length ? this.points[c.roll(this.points.length - 1)] : undefined);
+    this.goal = null;
+    this.walking = this.wandering = !!point && this.setGoal(point);
+    this.speed = WALK_SPEED;
+    this.arrive = ARRIVE_DISTANCE;
+    this.stuckTime = 0;
+    this.lastX = this.pos.x;
+    this.lastZ = this.pos.z;
+    if (!this.walking) this.wait = point ? 1 : 60;
+  }
+
+  private stay(dt: number, c: CitizenContext) {
+    this.wait -= dt;
+    if (this.looking) {
+      const { at } = this.looking;
+      this.wait -= dt; // LAi_walk advances the template timer twice during "look".
+      if (this.looking.left > 0 && Math.hypot(at.x - this.pos.x, at.y - this.pos.y, at.z - this.pos.z) <= 4) {
+        this.looking.left -= dt;
+        this.faceToward(at, dt);
+      } else this.looking = undefined;
+    } else if (this.wait < 0) {
+      this.walkLeft = 8 + c.roll(50);
+      this.citizenGoal(c);
+    } else {
+      this.turnTo(this.restYaw, dt);
+      if (c.roll(5) === 3) {
+        const at = c.lookTarget();
+        if (at) this.looking = { at, left: 3 + c.roll(3) };
+      }
+    }
   }
 
   private pickGoal(): void {
     this.goal = null;
     this.arrive = ARRIVE_DISTANCE;
     this.speed = WALK_SPEED;
-    // FindCharacterOptLocator picks somewhere near, and one walk in four is anywhere at all.
+    // Patrols and other non-citizen wanderers retain their own selection policy.
     const near = [...this.points]
       .filter((p) => Math.hypot(p.x - this.pos.x, p.z - this.pos.z) >= 2)
       .sort((a, b) => Math.hypot(a.x - this.pos.x, a.z - this.pos.z) - Math.hypot(b.x - this.pos.x, b.z - this.pos.z));
@@ -74,13 +135,23 @@ export class Walker {
   }
 
   private rest(): void {
+    if (this.citizen && this.wandering) {
+      if (this.walkLeft >= 0 || !this.citizen.canRest()) {
+        this.citizenGoal(this.citizen);
+        return;
+      }
+      this.restYaw = this.goal?.pos.yaw ?? this.yaw;
+      this.wait = 5 + this.citizen.roll(30);
+    } else this.wait = this.points.length ? this.pace.waitMin + this.random() * this.pace.waitRange : Infinity;
+    this.wandering = false;
     this.walking = false;
-    this.wait = this.pace.waitMin + this.random() * this.pace.waitRange;
   }
 
   /** Sets off for a point at a given speed, as fleeing and returning to a post do. */
   goTo(p: Vec3, speed: number, arrive = ARRIVE_DISTANCE): boolean {
     if (!this.setGoal(p)) return false;
+    this.wandering = false;
+    this.looking = undefined;
     this.speed = speed;
     this.arrive = arrive;
     this.walking = true;
@@ -136,15 +207,18 @@ export class Walker {
   }
 
   /** blocked pauses the walk, used when the player stands in the way. */
-  update(dt: number, blocked: boolean): void {
+  update(dt: number, blocked: boolean, busy?: (point: Vec3) => boolean): void {
     if (!this.walking) {
+      if (this.citizen) return this.stay(dt, this.citizen);
       this.wait -= dt;
       if (this.wait <= 0) this.pickGoal();
       return;
     }
+    if (this.wandering) this.walkLeft -= dt;
     if (blocked) return;
     const goal = this.goal!;
-    if (Math.hypot(goal.pos.x - this.pos.x, goal.pos.z - this.pos.z) < this.arrive) {
+    const remaining = Math.hypot(goal.pos.x - this.pos.x, goal.pos.z - this.pos.z);
+    if (remaining < this.arrive || (this.wandering && remaining < 2 && busy?.(goal.pos))) {
       this.rest();
       return;
     }

@@ -13,6 +13,7 @@ export class PortGame {
   page!: Page;
 
   private chrome: ChildProcess | null = null;
+  get pid() { return this.chrome?.pid; }
 
   /** Keeps the port's script Trace lines ("[trace] ...") in a file, to set beside the original's compile.log. */
   traceTo(file: string): void {

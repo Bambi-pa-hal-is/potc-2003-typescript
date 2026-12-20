@@ -5,7 +5,7 @@ import { parsePtc } from "../src/formats/ptc";
 import { emptyInput, Player } from "../src/engine/player";
 import { WalkMesh } from "../src/engine/walkmesh";
 import { parseBumpZap } from "../src/formats/bumpzap";
-import { parseWeather, seaAttenuation, seaFresnel, sunDirection, interiorAmbient } from "../src/engine/weather";
+import { parseWeather, seaAttenuation, seaFresnel, shadowSunDirection, sunDirection, interiorAmbient } from "../src/engine/weather";
 import { CYCLE_TO_RADIANS, rideWaves, harmonicsOf, LOCATION_MAX_SEA_HEIGHT, parseHarmonic, SeaWaves } from "../src/engine/waves";
 
 const GAME =
@@ -163,6 +163,16 @@ describe("standing in the sea", () => {
 
 describe("sea shading data", () => {
   const blue = () => parseWeather(init("Day.c"), "Blue Sky");
+  it("projects the morning shadow across the pier without changing the sun", () => {
+    const morning = parseWeather(init("Morning.c"), "Morning");
+    const [x, y, z] = sunDirection(morning);
+    expect(z).toBeGreaterThan(0);
+    expect(shadowSunDirection(morning)).toEqual([x, y, -z]);
+    for (const w of [blue(), parseWeather(init("Evening.c"), "Red Sky")]) {
+      expect(shadowSunDirection(w)).toEqual(sunDirection(w));
+    }
+  });
+
 
   it("reads Blue Sky from the script", () => {
     const w = blue();

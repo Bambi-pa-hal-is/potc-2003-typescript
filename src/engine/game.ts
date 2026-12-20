@@ -50,7 +50,7 @@ import { bootStory, doorOpen, LOCATION_LOAD, LOCATION_UNLOAD, location as storyL
 import { Obj, toNumber, toText, type Value } from "../script/vm";
 import { gameFile, gameText } from "./vfs";
 import { CITIZEN_PACE, PATROL_PACE, WALK_SPEED, Walker } from "./walker";
-import { interiorAmbient, parseWeather, sunDirection, type Weather } from "./weather";
+import { interiorAmbient, parseWeather, shadowSunDirection, sunDirection, type Weather } from "./weather";
 import { WalkMesh, type Vec3 } from "./walkmesh";
 
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
@@ -351,6 +351,10 @@ interface Person {
 }
 
 export class Game {
+  /** Test harness may supply a seeded gameplay stream independently of rendering. */
+  aiRandom: () => number = () => Math.random();
+  citizenRoll = (max: number) => Math.floor(Math.random() * (max + 1));
+  aiSeeded = false;
   readonly player = new Player();
   readonly input: PlayerInput = emptyInput();
   mesh: WalkMesh | null = null;
@@ -1161,7 +1165,7 @@ export class Game {
     const start = placed && mesh.findNode(placed).node >= 0 ? placed : floor ?? mesh.nearestPoint(person.pos);
     sbsTrace(`${by}: stands at ${start.x.toFixed(1)},${start.z.toFixed(1)} (${placed ? "the locator the script gave" : "the nearest floor"}); the player is at ${this.player.pos.x.toFixed(1)},${this.player.pos.z.toFixed(1)}`);
     person.yaw = Math.atan2(person.pos.x - start.x, person.pos.z - start.z) + Math.PI;
-    person.walker = new Walker(this.mesh, start, person.yaw, this.gotoPoints(), Math.random, CITIZEN_PACE);
+    person.walker = new Walker(this.mesh, start, person.yaw, this.gotoPoints(), () => this.aiRandom(), CITIZEN_PACE);
     person.pos = person.walker.pos;
     person.idle = person.def.type === "Sit" ? "idle_1" : person.idle;
     person.character.animator.play(person.idle);
@@ -1198,7 +1202,7 @@ export class Game {
         officers: this.officersHud(),
         icons: [...(this.session.player.path("MessageIcons", false)?.children.values() ?? [])].map((m) => toNumber(m.get("pic"))),
         health: Math.max(0, status.hp / status.maxHp),
-        gun: this.weapon === 2 && this.player.fighting ? this.gunReady : -1,
+        gun: this.session.player.get("equip.gun") ? this.gunReady : -1,
         alarm: this.alarm.active,
         action: this.helm || this.mapShip ? -1 : this.nearbyDoor || this.boarding?.canLeave ? ACTION_RELOAD : this.nearbyPerson ? ACTION_TALK : -1,
         seaAction: this.seaAction(),
@@ -1228,16 +1232,18 @@ export class Game {
         windAngle: this.wind.angle,
         windSpeed: this.wind.speed,
         speed: helm.speed,
+        speedRate: helm.stats.speedRate,
+        cannonRange: maxRange(flagship.gun, flagship.charge),
         port: loaded(0),
         starboard: loaded(1),
         charge,
         ships: this.enemies.map(({ war }) => ({ x: war.helm.x - helm.x, z: war.helm.z - helm.z, yaw: war.helm.yaw, dead: war.sinking })),
       },
-      shipIcon: icon ? { ...icon, hull: flagship.hp / flagship.type.hp, sail: flagship.fit.maxSp ? flagship.sp / flagship.fit.maxSp : 1 } : undefined,
+      shipIcon: icon ? { ...icon, crew: flagship.crew / (flagship.fit.maxCrew || flagship.fit.crew || 1), hull: flagship.hp / flagship.type.hp, sail: flagship.fit.maxSp ? flagship.sp / flagship.fit.maxSp : 1 } : undefined,
       // BattleInterface's ship list: each companion's ship beside the flagship's, with her own hull and sails
       fleet: this.enemies.flatMap((e) => {
         const own = e.friend && !e.war.sinking ? shops.shipIcon(e.captain) : null;
-        return own ? [{ ...own, hull: Math.max(0, e.war.hp / e.war.type.hp), sail: e.war.fit.maxSp ? e.war.sp / e.war.fit.maxSp : 1 }] : [];
+        return own ? [{ ...own, crew: e.war.crew / (e.war.fit.maxCrew || e.war.fit.crew || 1), hull: Math.max(0, e.war.hp / e.war.type.hp), sail: e.war.fit.maxSp ? e.war.sp / e.war.fit.maxSp : 1 }] : [];
       }),
     };
   }
@@ -3088,7 +3094,7 @@ export class Game {
     const blade = r > 0 ? shops.bladeFor(r) : "blade1";
     await character.equip("blade", blade, "Saber_hand", this.lighting);
     const yaw = Math.atan2(m[8], m[10]);
-    const walker = new Walker(mesh, { x: m[12], y: m[13], z: m[14] }, yaw, [], Math.random, CITIZEN_PACE);
+    const walker = new Walker(mesh, { x: m[12], y: m[13], z: m[14] }, yaw, [], () => this.aiRandom(), CITIZEN_PACE);
     character.animator.play("fight stand_1");
     const fighter = makeFighter(hp, hp, adjustedFencing(this.fighter.fencing));
     fighter.blade = shops.bladeStats(blade) ?? fighter.blade;
@@ -4153,7 +4159,43 @@ export class Game {
   private gotoPoints(): Vec3[] {
     return this.locators
       .filter((l) => l.groupName.toLowerCase() === "goto")
-      .map((l) => ({ x: l.matrix[12], y: l.matrix[13], z: l.matrix[14] }));
+      .map((l) => ({ x: l.matrix[12], y: l.matrix[13], z: l.matrix[14], yaw: Math.atan2(l.matrix[8], l.matrix[10]) }));
+  }
+
+  private citizenContext(def: PersonDef) {
+    const sheet = this.sheets.get(def);
+    const wait = sheet?.get("chr_ai.tmpl.maxtime");
+    const near = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+    return {
+      initialWait: wait && sheet?.get("chr_ai.tmpl") === "walk" ? Number(wait) - Number(sheet.get("chr_ai.tmpl.time") || 0) : undefined,
+      roll: (max: number) => this.citizenRoll(max),
+      occupied: (point: Vec3) => {
+        const covers = (p: Vec3) => Math.abs(p.y - point.y) <= 1.8 * 0.8 &&
+          (p.x - point.x) ** 2 + (p.z - point.z) ** 2 <= 0.7 * 0.8;
+        return covers(this.player.pos) || this.people.some(p => !p.dead && covers(p.pos));
+      },
+      canRest: () => {
+        const me = this.people.find(p => p.def === def);
+        if (!me) return true;
+        let count = 0;
+        for (const p of this.people) {
+          if (p !== me && !p.dead && !p.walker?.walking && !p.hostile && near(me.pos, p.pos) <= 4 && ++count > 1) return false;
+        }
+        return true;
+      },
+      lookTarget: () => {
+        const me = this.people.find(p => p.def === def);
+        if (!me) return;
+        let nearest: Vec3 | undefined, range = 2;
+        const consider = (at: Vec3) => {
+          const d = near(me.pos, at);
+          if (d <= range && this.sees(me, at)) { nearest = at; range = d; }
+        };
+        consider(this.player.pos);
+        for (const p of this.people) if (!p.dead && p !== me) consider(p.pos);
+        return nearest;
+      },
+    };
   }
 
   private dumpScript(): SavedGame["script"] {
@@ -4829,8 +4871,7 @@ export class Game {
   }
 
   /** The walls between two pairs of eyes, as CharacterVisibleCheck looks. */
-  private sees(person: Person): boolean {
-    const { pos } = this.player;
+  private sees(person: Person, pos: Vec3 = this.player.pos): boolean {
     const eye = new THREE.Vector3(person.pos.x, person.pos.y + EYE_HEIGHT, person.pos.z);
     const to = new THREE.Vector3(pos.x, pos.y + EYE_HEIGHT, pos.z).sub(eye);
     const distance = to.length();
@@ -5158,7 +5199,11 @@ export class Game {
       .filter((p) => this.wounds.get(p) !== 0 || !(this.sheets.get(p) ?? p.attrs).has("location.norebirth"))
       .slice(0, MAX_PEOPLE);
     const gotos = this.gotoPoints();
-    const loaded = await Promise.all(here.map((person) => this.loadPerson(person, gotos)));
+    const loaded: (Person | null)[] = [];
+    if (this.aiSeeded) {
+      // Test seeds must be consumed in character order, independent of asset-loading completion.
+      for (const person of here) loaded.push(await this.loadPerson(person, gotos));
+    } else loaded.push(...await Promise.all(here.map((person) => this.loadPerson(person, gotos))));
     this.people = loaded.filter((p): p is Person => !!p);
     for (const person of this.people) this.bindPerson(person);
     await this.loginFantoms(def);
@@ -5178,7 +5223,7 @@ export class Game {
         if (!spot && !this.fantomDefs.includes(person)) return null;
         const start = spot
           ? { x: spot.matrix[12], y: spot.matrix[13], z: spot.matrix[14] }
-          : gotos[Math.floor(Math.random() * gotos.length)];
+          : gotos[Math.floor(this.aiRandom() * gotos.length)];
         if (!start) return null;
         // Quests change these: the commander at Oxbay turns French.
         const known = this.sheets.get(person);
@@ -5198,7 +5243,8 @@ export class Game {
         const pace = person.type === "Patrol" ? PATROL_PACE : CITIZEN_PACE;
         const walker = seated
           ? null
-          : new Walker(mesh, start, yaw, WANDERERS.has(person.type) ? gotos : [], Math.random, pace);
+          : new Walker(mesh, start, yaw, WANDERERS.has(person.type) ? gotos : [], () => this.aiRandom(), pace,
+              person.type === "Citizen" ? this.citizenContext(person) : undefined);
         const idle =
           (IDLE_CLIPS[idleType] ?? ["idle_2", "idle_1"]).find((c) => character.animator.has(c)) ?? "idle_1";
         if (person.type === "Sit" || seated) sbsTrace(`loaded ${person.id}: chr_ai.type "${liveType ?? ""}", seated ${seated}, idle ${idle}, walker ${!!walker}`);
@@ -5812,10 +5858,10 @@ export class Game {
         const ahead =
           Math.sin(walker.yaw) * (pos.x - person.pos.x) + Math.cos(walker.yaw) * (pos.z - person.pos.z) > 0;
         const blocked = ahead && distance < BODY_RADIUS * 2.4;
-        walker.update(dt, blocked);
+        walker.update(dt, blocked, goal => this.goalTaken(person, goal));
         const moving = walker.walking && !blocked;
         // Standing people look at someone who comes close (the "look" state in LAi_walk.c).
-        if (!walker.walking && distance < 2) walker.faceToward(pos, dt);
+        if (person.def.type !== "Citizen" && !walker.walking && distance < 2) walker.faceToward(pos, dt);
         person.yaw = walker.yaw;
         character.animator.play(!moving ? person.idle : walker.speed > 2 ? "run" : "walk");
       }
@@ -5881,7 +5927,7 @@ export class Game {
     if (this.mesh && !this.helm && !this.mapShip && !this.loading && this.character) {
       this.shadows ??= new ShadowSystem(scene, SHADOW_DENSITY_HEAD, SHADOW_DENSITY_FOOT);
       const casters: ShadowCaster[] = [this.character, ...this.people.map((p) => p.character)];
-      const [sx, sy, sz] = sunDirection(this.weather);
+      const [sx, sy, sz] = shadowSunDirection(this.weather);
       const eye: V3 = [camera.position.x, camera.position.y, -camera.position.z];
       this.shadows.update(renderer, casters, [sx, sy, sz], eye, this.lighting.fogDensity.value, this.frameTime, this.colliders);
     } else this.shadows?.hide();

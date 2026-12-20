@@ -41,13 +41,21 @@ export const litVertex = /* glsl */ `
     vUv1 = uv;
     vec3 n = normalize(mat3(modelMatrix) * normal);
     vec4 world = modelMatrix * vec4(position, 1.0);
-    vec3 light = ambient + sunColor * materialDiffuse * max(dot(n, sunDirection), 0.0);
+    // Animation uses the mesh colour before the texture stage doubles the result.
+    #ifdef USE_COLOR
+      vec3 diffuse = color.rgb;
+      vec3 light = ambient * diffuse;
+    #else
+      vec3 diffuse = vec3(materialDiffuse);
+      vec3 light = ambient;
+    #endif
+    light += sunColor * diffuse * max(dot(n, sunDirection), 0.0);
     for (int i = 0; i < 8; i++) {
       vec3 toLight = lightPosition[i] - world.xyz;
       float d = length(toLight);
       if (d >= lightFalloff[i].w) continue;
       float falloff = 1.0 / (lightFalloff[i].x + lightFalloff[i].y * d + lightFalloff[i].z * d * d);
-      light += lightColor[i] * materialDiffuse * falloff * max(dot(n, toLight / max(d, 0.0001)), 0.0);
+      light += lightColor[i] * diffuse * falloff * max(dot(n, toLight / max(d, 0.0001)), 0.0);
     }
     vLight = min(light, vec3(1.0)); // the fixed function pipeline clamps vertex colour
     vReflect = reflect(normalize(world.xyz - cameraPosition), n);
@@ -200,6 +208,7 @@ export const surfaceFragment = /* glsl */ `
   uniform bool hasDetail;
   uniform float alphaCut;
   uniform float blend;
+  uniform float groundDetail;
   uniform vec3 fogColor;
   uniform float fogDensity;
   ${sharedVaryings}
@@ -207,7 +216,13 @@ export const surfaceFragment = /* glsl */ `
     vec4 t = texture2D(base, vUv);
     if (t.a < alphaCut) discard;
     vec3 c = t.rgb;
-    if (hasDetail) c = clamp(c * texture2D(detail, vUv1).rgb * 2.0, 0.0, 1.0);
+    if (hasDetail) {
+      vec3 grain = texture2D(detail, vUv1).rgb;
+      // The ground already contains baked shadows. Add signed grain at the
+      // material's diffuse strength so it remains visible under the trees.
+      c = groundDetail >= 0.0 ? c + (grain - 0.5) * groundDetail : c * grain * 2.0;
+      c = clamp(c, 0.0, 1.0);
+    }
     c = clamp(c * vLight * 2.0, 0.0, 1.0);
     float fog = exp(-fogDensity * vDepth);
     gl_FragColor = vec4(mix(fogColor, c, fog), blend);

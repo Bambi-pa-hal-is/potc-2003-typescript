@@ -65,6 +65,7 @@ function toCheckable(source: string, stage: "vertex" | "fragment", varyings: Map
 const programs: [string, string, string][] = [
   ["baked surface", shaders.bakedVertex, shaders.surfaceFragment],
   ["location effects", shaders.locationEffectVertex, shaders.locationEffectFragment],
+  ["animated surface", "#define USE_COLOR 1\n" + shaders.litVertex, shaders.surfaceFragment],
   ["lit surface", shaders.litVertex, shaders.surfaceFragment],
   ["sail", shaders.sailVertex, shaders.surfaceFragment],
   ["ammo surface", shaders.litVertex, shaders.ammoFragment],

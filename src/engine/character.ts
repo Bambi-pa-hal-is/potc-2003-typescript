@@ -93,7 +93,13 @@ export class Character {
       const view = new DataView(vb.data.buffer, vb.data.byteOffset, vb.data.byteLength);
       const n = vb.vertexCount;
       const uv = new Float32Array(n * 2);
+      const color = new Uint8Array(n * 3);
       for (let i = 0; i < n; i++) {
+        // Animated GM vertices store diffuse colour in BGRA order.
+        const c = i * vb.stride + layout.color;
+        color[i * 3] = view.getUint8(c + 2);
+        color[i * 3 + 1] = view.getUint8(c + 1);
+        color[i * 3 + 2] = view.getUint8(c);
         uv[i * 2] = view.getFloat32(i * vb.stride + layout.uv0, true);
         uv[i * 2 + 1] = view.getFloat32(i * vb.stride + layout.uv0 + 4, true);
       }
@@ -104,6 +110,7 @@ export class Character {
       const geometry = new THREE.BufferGeometry();
       geometry.setAttribute("position", positions);
       geometry.setAttribute("normal", normals);
+      geometry.setAttribute("color", new THREE.BufferAttribute(color, 3, true));
       geometry.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
 
       const objects = gm.objects.filter((o) => o.vertexBuffer === v && o.flags & OBJ_VISIBLE);

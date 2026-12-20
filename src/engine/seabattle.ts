@@ -208,7 +208,7 @@ export class Warship {
     readonly gun: Gun,
     readonly accuracy: number,
     readonly cannons: number,
-    readonly fit: { crew: number; minCrew: number; sp: number; maxSp: number; defence: number; repair?: number } = { crew: 100, minCrew: 100, sp: 100, maxSp: 100, defence: 0 },
+    readonly fit: { crew: number; maxCrew?: number; minCrew: number; sp: number; maxSp: number; defence: number; repair?: number } = { crew: 100, minCrew: 100, sp: 100, maxSp: 100, defence: 0 },
   ) {
     this.hp = hp;
     this.crew = fit.crew;

@@ -9,6 +9,8 @@
 import type { ReloadLink } from "../engine/locations";
 import { doorOpen, location as scriptLocation } from "../engine/story";
 import { startTutorial } from "./walkthrough";
+import { GameplayRandom } from "./ai-random";
+import { toNumber, type Value } from "../script/vm";
 
 // Reaches into the game as the other dev tools do: through its own fields, not a public API.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -134,8 +136,28 @@ export function installSbs(g: G): void {
 
   // While the test is paused the port stops simulating, so nobody walks on in one game while the other stands still.
   let frozen = false;
+  let watch = "";
+  let heading = 0;
+  const watchLabel = document.createElement("div");
+  watchLabel.style.cssText = "position:fixed;top:10px;right:10px;z-index:10000;background:#101820dc;color:white;padding:8px 12px;font:15px system-ui;pointer-events:none;border-radius:4px";
   const frame = g.frame.bind(g);
   g.frame = (dt: number) => {
+    if (watch && !frozen && !g.loading && g.mesh) {
+      const target = personById(watch);
+      if (target && !target.dead) {
+        const { x, y, z } = target.pos;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const back = 3.2 - 0.6 * Math.floor(attempt / 2);
+          const side = attempt % 2 ? -1.15 : 1.15;
+          const at = { x: x - back * Math.sin(heading) + side * Math.cos(heading), y,
+            z: z - back * Math.cos(heading) - side * Math.sin(heading) };
+          const floor = g.mesh.findNode(at);
+          if (floor.node < 0 || Math.abs(floor.y - y) > 1.8) continue;
+          g.player.place(g.mesh, at, heading);
+          break;
+        }
+      }
+    }
     if (!frozen) frame(dt);
   };
   // Load holds (the original's harness has the same): the moment a location has loaded the port stops, until the test
@@ -150,6 +172,27 @@ export function installSbs(g: G): void {
 
   const api = {
     state,
+    watchnpc(id: string, yaw: number, label: string) {
+      watch = id;
+      heading = yaw;
+      watchLabel.textContent = label;
+      if (id) document.body.appendChild(watchLabel);
+      else watchLabel.remove();
+      return "ok";
+    },
+    seed(seed: number) {
+      if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) throw new Error("seed must be uint32");
+      const scripts = new GameplayRandom(seed), movement = new GameplayRandom(seed);
+      g.aiRandom = movement.unit;
+      g.citizenRoll = scripts.integer;
+      g.aiSeeded = true;
+      // Keep these streams separate, as ENGINE.exe and Location.dll do.
+      session().vm.native("rand", (_: unknown, [n]: Value[]) => scripts.integer(toNumber(n)));
+      session().vm.native("frnd", () => Math.fround(scripts.next15() / 32767));
+      api.randomState = () => ({ seed, scripts: { state: scripts.state, draws: scripts.draws }, movement: { state: movement.state, draws: movement.draws } });
+      return "ok";
+    },
+    randomState: (): unknown => null,
     quest(name: string) {
       session().vm.entry("CompleteQuestName", [name]);
       return "ok";

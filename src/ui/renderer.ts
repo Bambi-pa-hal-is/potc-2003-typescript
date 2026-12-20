@@ -155,7 +155,7 @@ export interface HudView {
   icons?: number[];
   /** 0..1 */
   health: number;
-  /** 0..1 reload, or -1 with no pistol out. */
+  /** 0..1 reload, or -1 with no pistol equipped. */
   gun: number;
   alarm: boolean;
   /** An icon of land_fast_commands.tga, or -1. */
@@ -164,9 +164,9 @@ export interface HudView {
   seaAction?: number;
   navigator?: NavigatorView;
   /** The player's ship at the lower left, in place of the land portrait. */
-  shipIcon?: { texture: string; rect: Rect; hull: number; sail: number };
+  shipIcon?: { texture: string; rect: Rect; hull: number; sail: number; crew: number };
   /** The companions' ships, each with its own icon and bars, in a row beside the flagship's. */
-  fleet?: { texture: string; rect: Rect; hull: number; sail: number }[];
+  fleet?: { texture: string; rect: Rect; hull: number; sail: number; crew: number }[];
   prompt: string;
   message: string;
   /** ILogAndActions' strings, when the log is kept: each with its place under the first and how strong it shows. */
@@ -202,6 +202,8 @@ export interface NavigatorView {
   windSpeed: number;
   /** Knots. */
   speed: number;
+  speedRate: number;
+  cannonRange: number;
   /** ChargeRatio of each broadside: 1 is loaded. */
   port: number;
   starboard: number;
@@ -220,7 +222,7 @@ export interface OverlayView {
   scope?: string | null;
 }
 
-/** BattleInterface.navigation in SetParameterData, in 640x480 units. */
+/** BattleInterface.navigation in SetParameterData, in pixels. */
 const NAV_SIZE = 192;
 const NAV_MAP_RADIUS = 54;
 const NAV_WORLD_RADIUS = 400;
@@ -1255,16 +1257,18 @@ export class UiRenderer<T = unknown> {
     });
   }
 
-  /** BLI_SetShowParameters and CreateLandActionsEnvironment. HUD sizes scale with the window. */
+  /** BLI_SetShowParameters and CreateLandActionsEnvironment. The icons use pixel offsets. */
   private drawHud(hud: HudView, w: number, h: number): void {
-    const sx = w / 640;
-    const sy = h / 480;
+    // LandInterface uses pixel offsets even at 1024x768.
+    const map = !!hud.labels?.length;
+    const sx = map ? w / 640 : 1;
+    const sy = map ? h / 480 : 1;
     const neutral = [255, 128, 128, 128];
     if (hud.action >= 0) {
       const u = hud.action / 8;
       this.sprite("battle_interface\\land_fast_commands.tga", { rect: [16 * sx, 16 * sy, 80 * sx, 80 * sy], uv: [u, 0, u + 1 / 8, 1], color: neutral });
     }
-    if (hud.navigator) this.drawNavigator(hud.navigator, sx, sy, h);
+    if (hud.navigator) this.drawNavigator(hud.navigator, w);
     if (hud.seaAction !== undefined && hud.seaAction >= 0) {
       const u = (hud.seaAction % 8) / 8; // horzQ 8, vertQ 4
       const v = Math.floor(hud.seaAction / 8) / 4;
@@ -1283,21 +1287,23 @@ export class UiRenderer<T = unknown> {
     this.drawMapLabels(hud.labels, w, h, fontScale);
 
     const left = 16 * sx;
-    const top = (480 - 80) * sy;
+    const top = h - 80 * sy;
     const size = 64;
-    if (hud.commands) return this.drawCommands(hud.commands, sx, sy, fontScale);
+    if (hud.commands) return this.drawCommands(hud.commands, w / 640, h / 480, fontScale);
     if (hud.shipIcon) {
       // indicators.tga: three bright rows over three dark ones.
-      const draw = ({ texture, rect, hull, sail }: { texture: string; rect: Rect; hull: number; sail: number }, x: number) => {
+      const draw = ({ texture, rect, hull, sail, crew }: { texture: string; rect: Rect; hull: number; sail: number; crew: number }, x: number) => {
         this.sprite(texture, { rect: [x, top, x + size * sx, top + size * sy], uv: rect, color: neutral });
         const bar = (row: number, share: number, y: number) => {
           const v = row / 6;
-          const b = y + 8 * sy;
+          const b = y + 16 * sy / 3;
+          share = Math.max(0, Math.min(1, share));
           this.sprite("battle_interface\\indicators.tga", { rect: [x, y, x + size * sx, b], uv: [0, (row + 3) / 6, 1, (row + 4) / 6], color: neutral });
           this.sprite("battle_interface\\indicators.tga", { rect: [x, y, x + size * sx * share, b], uv: [0, v, share, v + 1 / 6], color: neutral });
         };
-        bar(2, hull, top + size * sy);
-        bar(0, sail, top + (size + 8) * sy);
+        bar(0, sail, top - 16 * sy);
+        bar(1, crew, top - (32 / 3) * sy);
+        bar(2, hull, top - (16 / 3) * sy);
       };
       draw(hud.shipIcon, left);
       hud.fleet?.forEach((icon, i) => draw(icon, left + (i + 1) * (size + 8) * sx));
@@ -1306,11 +1312,29 @@ export class UiRenderer<T = unknown> {
     // AlarmColorLight and AlarmColorDark, blinking while the player is wanted.
     const beat = 0.5 + 0.5 * Math.sin(this.time * Math.PI);
     const tint = hud.alarm ? [255, 128 + 20 * beat, 128 - 90 * beat, 128 - 90 * beat] : neutral;
-    this.sprite(hud.portrait, { rect: [left, top, left + size * sx, top + size * sy], uv: [0, 0, 1, 1], color: tint });
+    // LandInterface.c places a 16px state strip above each portrait, with a 4px gap.
+    const width = size * sx;
+    const portrait = (x: number, face: string, health: number, charge: number, color: number[]) => {
+      this.device.mask?.(true);
+      this.sprite("battle_interface\\portraits_shadow.tga", {
+        rect: [x - 20 * sx, top - (20 + 18) * sy, x + width + 20 * sx, top + (size + 28) * sy],
+        uv: [0, 0, 1, 1], color: neutral,
+      });
+      this.device.mask?.(false);
+      this.sprite(face, { rect: [x, top, x + width, top + size * sy], uv: [0, 0, 1, 1], color });
+      for (const [offset, share, v] of [[20, charge, 0], [12, health, 0.25]]) {
+        const y = top - offset * sy;
+        const bottom = y + 8 * sy;
+        this.sprite("battle_interface\\officerstate.tga", { rect: [x, y, x + width, bottom], uv: [0, 0.5 + v, 1, 0.75 + v], color: neutral });
+        this.sprite("battle_interface\\officerstate.tga", { rect: [x, y, x + width * share, bottom], uv: [0, v, share, v + 0.25], color: neutral });
+      }
+    };
+    portrait(left, hud.portrait, hud.health, hud.gun >= 0 ? Math.min(1, hud.gun) : 1, tint);
+    hud.officers?.forEach((officer, i) => portrait(left + (i + 1) * (size + 8) * sx, officer.portrait, officer.health, 1, neutral));
     // BLI's MessageIcons: stacked over the portrait, blinking between argbLowBlind and argbHighBlind.
     const blink = 98 + 30 * Math.sin((this.time * Math.PI * 2) / 1.5);
     hud.icons?.forEach((pic, i) => {
-      const bottom = top - (28 + i * (MESSAGE_ICON_H + 2)) * sy; // above the bars and the bullet icon
+      const bottom = top - (40 + i * (MESSAGE_ICON_H + 2)) * sy; // above the bars and the bullet icon
       const u = (pic % 2) / 2;
       const v = Math.floor(pic / 2) / 2;
       this.sprite("battle_interface\\MessageIcons.tga", {
@@ -1319,32 +1343,11 @@ export class UiRenderer<T = unknown> {
         color: [255, blink, blink, blink],
       });
     });
-    // officerstate.tga holds four bands: the blue fill, the red fill, then the dark ground of each. Both bars sit above the
-    // portrait, blue (the pistol's charge) over red (health), as in the original; the bullet icon is above them.
-    const width = size * sx;
-    const bar = (y: number, share: number, fillBand: number) => {
-      const bottom = y + 4 * sy;
-      const fillV = fillBand * 0.25;
-      this.sprite("battle_interface\\officerstate.tga", { rect: [left, y, left + width, bottom], uv: [0, 0.5 + fillV, 1, 0.75 + fillV], color: neutral });
-      this.sprite("battle_interface\\officerstate.tga", { rect: [left, y, left + width * share, bottom], uv: [0, fillV, share, fillV + 0.25], color: neutral });
-    };
-    bar(top - 11 * sy, hud.gun >= 0 ? Math.min(1, hud.gun) : 1, 0);
-    bar(top - 6 * sy, hud.health, 1);
-    // each officer's portrait follows the player's, a small gap apart, with the same two bars over it
-    hud.officers?.forEach((officer, i) => {
-      const x = left + (i + 1) * (size + 8) * sx;
-      this.sprite(officer.portrait, { rect: [x, top, x + width, top + size * sy], uv: [0, 0, 1, 1], color: neutral });
-      for (const [y, share, band] of [[top - 11 * sy, 1, 0], [top - 6 * sy, officer.health, 1]] as const) {
-        const bottom = y + 4 * sy;
-        const fillV = band * 0.25;
-        this.sprite("battle_interface\\officerstate.tga", { rect: [x, y, x + width, bottom], uv: [0, 0.5 + fillV, 1, 0.75 + fillV], color: neutral });
-        this.sprite("battle_interface\\officerstate.tga", { rect: [x, y, x + width * share, bottom], uv: [0, fillV, share, fillV + 0.25], color: neutral });
-      }
-    });
     if (hud.gun >= 0) {
-      const gunTop = top - 24 * sy;
-      const shown = Math.min(1, hud.gun);
-      this.sprite("battle_interface\\guncharge.tga", { rect: [left, gunTop, left + 16 * sx, gunTop + 12 * sy], uv: [0, 0, 1, 1], color: shown >= 1 ? neutral : [120, 128, 128, 128] });
+      const gunTop = top - 38 * sy;
+      // GunCharge is a two-frame strip: loaded on the left, empty on the right.
+      const u = hud.gun >= 1 ? 0 : 0.5;
+      this.sprite("battle_interface\\guncharge.tga", { rect: [left, gunTop, left + 16 * sx, gunTop + 16 * sy], uv: [u, 0, u + 0.5, 1], color: neutral });
     }
   }
 
@@ -1380,8 +1383,9 @@ export class UiRenderer<T = unknown> {
   }
 
   /** BATTLE_NAVIGATOR::Draw: the compass at the top right. */
-  private drawNavigator(n: NavigatorView, sx: number, sy: number, h: number): void {
-    const cx = (640 - NAV_SIZE / 2) * sx;
+  private drawNavigator(n: NavigatorView, w: number): void {
+    const sx = 1, sy = 1;
+    const cx = w - NAV_SIZE / 2;
     const cy = (NAV_SIZE / 2) * sy;
     const { white } = this.device;
     const sea = [255, 10, 30, 80]; // argbSeaColor
@@ -1390,6 +1394,18 @@ export class UiRenderer<T = unknown> {
       const [ax, ay] = p(a);
       const [bx, by] = p(a + NAV_ARC_STEP * 2);
       this.device.quad(white, [cx, ax, bx, bx], [cy, ay, by, by], [0, 0, 0, 0, 0, 0, 0, 0], [sea, sea, sea, sea], 1);
+    }
+    // Ships_init.c gives the bow and stern 30-degree sectors and each broadside 80.
+    const radius = NAV_MAP_RADIUS * Math.min(1, n.cannonRange / NAV_WORLD_RADIUS);
+    const zone = [60, 250, 250, 250];
+    for (const heading of [0, 90, 180, 270]) {
+      const half = heading % 180 === 0 ? 15 : 40;
+      for (let a = heading - half; a < heading + half; a += 5) {
+        const x = (d: number) => cx + Math.sin(d * DEG) * radius;
+        const y = (d: number) => cy - Math.cos(d * DEG) * radius;
+        this.device.quad(white, [cx, x(a), x(a + 5), x(a + 5)], [cy, y(a), y(a + 5), y(a + 5)],
+          [0, 0, 0, 0, 0, 0, 0, 0], [zone, zone, zone, zone], 1);
+      }
     }
     for (const ship of n.ships) {
       // SetAnotherShip: the ship's offset on the map, turned with the player's heading.
@@ -1406,6 +1422,12 @@ export class UiRenderer<T = unknown> {
     }
     this.turned("battle_interface\\indicators_dark_and_center_ship.tga", cx, cy, NAV_SIZE, NAV_SIZE, 0, sx, sy);
     this.turned("battle_interface\\compass.tga", cx, cy, NAV_SIZE, NAV_SIZE, -n.yaw, sx, sy);
+    const speed = this.texture("battle_interface\\indicators_wind_and_ship.tga");
+    if (speed) {
+      const neutral = [255, 128, 128, 128];
+      this.wedge(speed, cx, cy, NAV_SIZE / 2, 180, 180 + 230 * Math.min(1, n.windSpeed / 20), neutral, 2, sx, sy);
+      this.wedge(speed, cx, cy, NAV_SIZE / 2, 175, 175 - 120 * Math.min(1, Math.abs(n.speed) / Math.max(1, n.speedRate)), neutral, 2, sx, sy);
+    }
     const reload = this.texture("battle_interface\\indicators_cannons_reload.tga");
     if (reload) {
       const arc = (beg: number, end: number, ratio: number) => {
@@ -1416,13 +1438,13 @@ export class UiRenderer<T = unknown> {
       arc(145, 35, n.starboard);
     }
     this.turned("battle_interface\\wind_pointer.tga", cx, cy, NAV_WIND_WIDTH, NAV_WIND_HEIGHT, n.windAngle - n.yaw, sx, sy);
-    const scale = (h / 600) * 0.75; // fontScale
+    const scale = 0.75; // fontScale
     const white255 = [255, 255, 255, 255];
-    this.text("bold_numbers", n.windSpeed.toFixed(1), cx - NAV_SPEED_X * sx, cy + NAV_SPEED_Y * sy, white255, 2, scale);
-    this.text("bold_numbers", n.speed.toFixed(1), cx + NAV_SPEED_X * sx, cy + NAV_SPEED_Y * sy, white255, 2, scale);
+    this.text("bold_numbers", n.windSpeed.toFixed(1), cx - NAV_SPEED_X * sx, cy + NAV_SPEED_Y * sy, white255, 0, scale);
+    this.text("bold_numbers", n.speed.toFixed(1), cx + NAV_SPEED_X * sx, cy + NAV_SPEED_Y * sy, white255, 1, scale);
     // chargePos counts from the navigator's corner: from its middle, as storm-engine has it, it would be off the screen.
     const size = 32;
-    const px = (640 - NAV_SIZE + 160) * sx;
+    const px = w - NAV_SIZE + 160;
     const py = 174 * sy;
     const v = n.charge / 4;
     this.sprite("battle_interface\\small_cannons.tga", { rect: [px - (size / 2) * sx, py - (size / 2) * sy, px + (size / 2) * sx, py + (size / 2) * sy], uv: [0, v, 1, v + 1 / 4], color: [255, 128, 128, 128] });

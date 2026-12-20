@@ -177,6 +177,16 @@ puts you somewhere and says what to look at or judge, and Page Down moves on. Th
 
 ### Side by side with the original
 
+Run `npm run sbs:visual` for a 1024×768 comparison. It checks the Oxbay town gate, then reloads the pier at 07:00 (Morning),
+18:00 (Red Sky) and noon (Blue Sky), then visits the sailing view, the store and Alan Milds' dialogue.
+Travel can advance the clock slightly. The test skips the story route and never writes checkpoints.
+The command prints the path to
+`sbs-sessions/<timestamp>/visual.html`. Open it beside the saved PNGs and JSON state files. The report uses
+Pillow to measure mean luma in fixed regions. Check alignment and overlays before interpreting differences.
+Mismatched locations, times, dialogue states or image dimensions fail the run. Run `npm run sbs:visual -- --town`
+for just the walk through the port gate. The two road samples must match within 6 mean luma units and
+4 percentage points of pixels below 40 luma. Other brightness differences are for review.
+
 `npm run sbs` starts the retail game from `..\test-install` (windowed, 1024x768) and this port in a Chrome window next to it,
 with a control panel underneath, and plays the main quest (the 30 steps of `src/dev/walkthrough-data.ts`) in both by itself.
 The test copy of the game comes from `python tools/make_overlay.py ..\test-install`; the harness script (`src/scripts/harness.c`,

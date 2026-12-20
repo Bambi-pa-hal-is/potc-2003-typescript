@@ -1183,6 +1183,78 @@ function keepOriginalInFront(): void {
   }, 2000);
 }
 
+/** Fixed scenes for lighting and HUD checks. Never load or write story checkpoints. */
+async function visualTest(): Promise<void> {
+  const capture = async (name: string, location: string, dialog = false) => {
+    await sleep(2200);
+    const [p, o] = await Promise.all([port.state(), orig.look()]);
+    if ([p, o].some(s => (location === "sea" ? !s.sea : lc(s.loc) !== lc(location) || Math.abs(s.hour - o.hour) > 0.02) || s.dlg !== dialog)
+        || p.busy || (dialog && lc(p.speaker) !== lc(o.speaker))) {
+      throw new Error(`Unmatched ${name} capture: ${JSON.stringify([p, o])}`);
+    }
+    writeFileSync(path.join(session, name + ".json"), JSON.stringify({ port: p, original: o }, null, 2));
+    const shot = spawnSync("python", [path.join(ROOT, "tools", "gamectl.py"), "shot", path.join(session, name + "-original.png")]);
+    if (shot.status !== 0) throw new Error(String(shot.stderr));
+    await port.page.screenshot({ path: path.join(session, name + "-port.png") });
+    log("Captured " + name);
+  };
+  const town = async () => {
+    await syncClock();
+    const gate = { kind: "door", locator: "reload1", to: "Oxbay_town" } as const;
+    await Promise.all([doHopPort(gate), doHopOrig(gate, "Oxbay_port")]);
+    await sleep(3000);
+    await bothSettled();
+    await capture("town", "Oxbay_town");
+  };
+  await town();
+  if (flag("town")) return visualReport();
+  for (const [name, hour, weather] of [["morning", 7, "Morning"], ["evening", 18, "Red Sky"], ["pier", TEST_HOUR, TEST_WEATHER]] as const) {
+    // SetNextWeather takes effect on load. Return to noon for the indoor shots.
+    await Promise.all([port.call("settime", hour), orig.send("settime", String(hour))]);
+    await Promise.all([port.call("weather", weather), orig.send("weather", weather)]);
+    await Promise.all([port.call("sail", "Oxbay_port", "reload2"), orig.send("sail", "Oxbay_port", "reload2")]);
+    await sleep(3000);
+    await bothSettled();
+    await capture(name, "Oxbay_port");
+  }
+  await Promise.all([port.call("door", "reload2"), doHopOrig({ kind: "door", locator: "reload2", to: "sea|oxbay" }, "Oxbay_port")]);
+  for (let i = 0; i < 80; i++) {
+    await sleep(500);
+    const state = await port.state();
+    if (state.busy) continue;
+    const original = await orig.look();
+    if (state.sea && original.sea) break;
+    if (state.map && original.map) {
+      // The first departure from Oxbay takes the tutorial straight to the chart.
+      await syncClock();
+      await Promise.all([port.call("mapto", "Oxbay"), orig.send("mapenter", "oxbay")]);
+      await sleep(3500);
+    }
+  }
+  // Time advances independently on the chart.
+  await syncClock();
+  await capture("sea", "sea");
+  await syncClock();
+  await Promise.all([port.call("sail", "Oxbay_store", "locator2"), orig.send("sail", "Oxbay_store", "locator2")]);
+  await sleep(3000);
+  await bothSettled();
+  await capture("store", "Oxbay_store");
+  const npc = "Alan Milds";
+  const [p, o] = await Promise.all([port.state(), orig.look()]);
+  const [x, z] = standOffset(o.people, npc);
+  await orig.send("tpnpc", npc, x.toFixed(2), z.toFixed(2));
+  await sleep(500);
+  await Promise.all([port.call("talk", npc, ...standOffset(p.people, npc)), orig.send("talk", npc)]);
+  await capture("dialog", "Oxbay_store", true);
+  visualReport();
+}
+
+function visualReport(): void {
+  const report = spawnSync("python", [path.join(ROOT, "web/tools/sbs/visual.py"), session, ...(flag("town") ? ["--town"] : [])], { encoding: "utf8" });
+  if (report.status !== 0) throw new Error(report.stderr);
+  log(report.stdout.trim());
+}
+
 async function main(): Promise<void> {
   log(`session folder: ${session}`);
   process.on("SIGINT", () => {
@@ -1192,14 +1264,17 @@ async function main(): Promise<void> {
   const gw = 1024;
   const gh = 768;
   const [sw, sh] = py("screen").stdout.trim().split(" ").map(Number);
-  panelServer();
-  startHotkey();
+  if (!flag("visual")) {
+    panelServer();
+    startHotkey();
+  }
   if (USE_PORT) await ensureDevServer();
 
   if (USE_ORIG) {
     log("starting the original game");
     await orig.start();
     py("place", String(orig.pid), "0", "0", String(gw), String(gh));
+    if (flag("visual")) py("focus", "Storm Engine");
     log("original: new game");
     await orig.send("newgame");
     await orig.settled(120000);
@@ -1210,6 +1285,7 @@ async function main(): Promise<void> {
   if (USE_PORT) {
     log("starting the browser port");
     await port.start(PORT_URL, gw + 24, 0, gw + 16, gh + 40);
+    if (flag("visual")) await port.page.setViewportSize({ width: gw, height: gh });
     port.traceTo(path.join(session, "port-trace.log"));
     await port.call("newgame");
     await port.call("god", true);
@@ -1225,6 +1301,12 @@ async function main(): Promise<void> {
   await Promise.all([USE_PORT ? port.call("sail", "Oxbay_port", "reload2") : null, USE_ORIG ? orig.send("sail", "Oxbay_port", "reload2") : null]);
   await wait(3000);
   await bothSettled();
+  if (flag("visual")) {
+    await visualTest();
+    await port.stop();
+    shutdown();
+    process.exit(0);
+  }
   startLoadHolds();
   startPanel(0, gh + 50, Math.min(sw, 2 * gw + 40), Math.max(300, sh - gh - 90));
   log("The § key (or Pause/Break) pauses and resumes. Type a comment in the panel; Ctrl+Enter or § again saves it.");

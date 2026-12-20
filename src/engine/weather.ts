@@ -117,6 +117,16 @@ export function sunDirection(w: Weather): [number, number, number] {
   return [Math.cos(w.sunAzimuth) * c, Math.sin(w.sunHeight), -Math.sin(w.sunAzimuth) * c];
 }
 
+/**
+ * The pier captures put the 350° morning shadow on the same side of the
+ * east-west axis as the daytime shadow. Fold only the projected shadow
+ * direction, leaving the signed sun vector for water and character lighting.
+ */
+export function shadowSunDirection(w: Weather): [number, number, number] {
+  const [x, y, z] = sunDirection(w);
+  return [x, y, -Math.abs(z)];
+}
+
 /** Fresnel table entry at sea.dll 0x10006be0, for the cosine between view and normal. */
 export function seaFresnel(cosine: number, coefficient: number): number {
   const index = Math.max(0, Math.min(511, Math.round(cosine * 255 + 256)));

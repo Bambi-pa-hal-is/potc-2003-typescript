@@ -27,6 +27,7 @@ export interface OrigState {
   text?: string;
   links?: string[];
   people: string[];
+  walkInfo?: string[];
   reloads: string[];
   /** The player's facing (GetCharacterAy), in radians. */
   ay: number | null;
@@ -64,7 +65,7 @@ export class OriginalGame {
     if (this.closed) throw new Error(`the original game closed by itself (${this.closed}); see test-install/system.log and compile.log`);
   }
 
-  async start(): Promise<void> {
+  async start(prepareHarness?: (source: string) => string): Promise<void> {
     const running = spawnSync("tasklist", ["/FI", "IMAGENAME eq ENGINE.exe", "/FO", "CSV", "/NH"], { encoding: "utf8" }).stdout;
     if (running.includes("ENGINE.exe")) throw new Error("ENGINE.exe is already running: close the game first.");
     const py = spawnSync("python", [path.join(ROOT, "tools", "sbs_install.py"), TEST_INSTALL], { encoding: "utf8" });
@@ -78,19 +79,26 @@ export class OriginalGame {
     writeFileSync(TEXTS, "seq {0}\r\ncmd {}\r\n");
     writeFileSync(LOG, "");
     this.offset = 0;
-    this.proc = spawn(path.join(TEST_INSTALL, "ENGINE.exe"), [], { cwd: TEST_INSTALL, detached: false, stdio: "ignore" });
-    this.pid = this.proc.pid ?? 0;
-    this.closed = null;
-    this.proc.on("exit", (code, signal) => {
-      // exit codes are unsigned on Windows: 0xC0000005 is an access violation (a crash)
-      this.closed = signal ? `signal ${signal}` : `exit code ${code} = 0x${((code ?? 0) >>> 0).toString(16)}`;
-    });
-    for (let i = 0; i < 240; i++) {
-      this.poll();
-      if (this.last) return;
-      await wait(500);
+    const harness = path.join(TEST_INSTALL, "PROGRAM", "harness.c");
+    const source = readFileSync(harness, "latin1");
+    if (prepareHarness) writeFileSync(harness, prepareHarness(source), "latin1");
+    try {
+      this.proc = spawn(path.join(TEST_INSTALL, "ENGINE.exe"), [], { cwd: TEST_INSTALL, detached: false, stdio: "ignore" });
+      this.pid = this.proc.pid ?? 0;
+      this.closed = null;
+      this.proc.on("exit", (code, signal) => {
+        // exit codes are unsigned on Windows: 0xC0000005 is an access violation (a crash)
+        this.closed = signal ? `signal ${signal}` : `exit code ${code} = 0x${((code ?? 0) >>> 0).toString(16)}`;
+      });
+      for (let i = 0; i < 240; i++) {
+        this.poll();
+        if (this.last) return;
+        await wait(500);
+      }
+      throw new Error("the original game never reported in (see test-install/error.log)");
+    } finally {
+      if (prepareHarness) writeFileSync(harness, source, "latin1");
     }
-    throw new Error("the original game never reported in (see test-install/error.log)");
   }
 
   stop(): void {
@@ -151,6 +159,7 @@ export class OriginalGame {
       links: kv.get("dlg") === "1" ? links : undefined,
       // A character without a position is assigned to the location but not in the scene (a patrol that has not logged in).
       people: (kv.get("people") ?? "").split(";").filter((p) => p.includes("@")),
+      walkInfo: kv.get("walkInfo")?.split(";").filter(Boolean),
       reloads: (kv.get("reloads") ?? "").split(";").filter(Boolean),
       ay: kv.has("ay") ? Number(kv.get("ay")) : null,
       hold: kv.get("hold") === "1",

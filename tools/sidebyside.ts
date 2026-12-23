@@ -24,10 +24,16 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { OriginalGame, ROOT } from "./sbs/original";
 import { PortGame } from "./sbs/port";
+import { seedGames } from "./sbs/seed";
 import { STEPS, landingKey, parseLandings, pickAnswer, route, type Graph, type Landings, type Step } from "./sbs/plan";
 
 const args = process.argv.slice(2);
 const flag = (n: string) => args.includes(`--${n}`);
+const seed = flag("seed") ? Number(args[args.indexOf("--seed") + 1]) : 12345;
+if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff || (flag("seed") && flag("unseeded"))) {
+  throw new Error("Use --seed 0 through 4294967295 or --unseeded");
+}
+const seeded = !flag("unseeded") && (!flag("visual") || flag("seed"));
 /** --resume N: load both games from the checkpoint saved at the start of step N (by an earlier run) and go on from there. */
 const RESUME = args.includes("--resume") ? Number(args[args.indexOf("--resume") + 1]) || 0 : 0;
 const START = RESUME || Number(args[args.indexOf("--start") + 1]) || 1;
@@ -52,6 +58,13 @@ const py = (...a: string[]) => spawnSync("python", [path.join(ROOT, "tools", "sb
 
 const orig = new OriginalGame();
 const port = new PortGame();
+async function syncSeed(label: string, side: "original" | "port" | "both" = "both") {
+  if (!seeded) return;
+  const native = USE_ORIG && side !== "port" ? orig : undefined;
+  const browser = USE_PORT && side !== "original" ? port : undefined;
+  await seedGames(seed, native, browser);
+  log(`gameplay seed ${seed} applied to ${native && browser ? "both games" : native ? "original" : "port"} before ${label}`);
+}
 const children: ChildProcess[] = [];
 
 // ---------------------------------------------------------------- session record
@@ -396,6 +409,7 @@ async function goTo(target: string): Promise<boolean> {
     await gate(); // a pause that came while the route was worked out holds the move back
     await syncClock();
     log(`hop: port ${pHop ? describe(pHop) : "-"} | original ${oHop ? describe(oHop) : "-"}`);
+    if (pHop && oHop && lc(describe(pHop)) === lc(describe(oHop))) await syncSeed(describe(pHop));
     // A teleport to a door skips the walk to it, and what that walk sets off (the French guards at the Oxbay gate step up
     // when the player passes them: a locator trigger, Story_FraSoldiers_attack_in_jungles_2). So both first stand at
     // the door; if a scene takes the player over in either game it is played through, and the way planned again.
@@ -415,7 +429,7 @@ async function goTo(target: string): Promise<boolean> {
       }
     }
     const results = await Promise.all([
-      pHop ? doHopPort(pHop) : "-",
+      pHop ? doHopPort(pHop, at.p) : "-",
       oHop && !origGone ? doHopOrig(oHop, at.o) : "-",
     ]);
     if (results.includes("retry")) {
@@ -461,12 +475,14 @@ let scenesThisWalk = 0;
  * scripts' own LAi_KillCharacter, so whatever waits for their death goes on. True when there was a fight.
  */
 async function winFight(): Promise<boolean> {
-  if (!USE_ORIG) return false;
+  if (!USE_ORIG || currentStep?.noFight) return false;
   const o = await orig.look();
   if (!o.fight.length) return false;
   log(`  ${o.fight.join(", ")} fight the player: the fight is won (they fall in both games)`);
   const killed = await orig.send("killfighters");
-  const ids = killed === "none" || killed === "noloc" ? [] : killed.split(";").filter(Boolean);
+  const all = killed === "none" || killed === "noloc" ? [] : killed.split(";").filter(Boolean);
+  // The location's random extras (fantoms) are rolled by each game on its own: the port has none to kill that match.
+  const ids = all.filter((id) => !/^location fantom character <\d+>$/i.test(id));
   if (USE_PORT && ids.length) {
     const r = await port.call<string>("kill", ids);
     if (r.split(";").length !== ids.length) await differ("fight", `the port could not kill all of ${ids.join(", ")}: ${r}`);
@@ -505,8 +521,16 @@ async function sceneAtDoor(): Promise<boolean> {
 const describe = (h: { kind: string; locator?: string; to?: string; port?: string; island?: string }) =>
   h.kind === "door" ? `door ${h.locator} -> ${h.to}` : h.kind === "seamap" ? "open the map" : h.kind === "mapto" ? `sail on the map to ${h.island}` : `land at ${h.port}`;
 
-async function doHopPort(h: NonNullable<ReturnType<typeof route>>[number]): Promise<string> {
-  if (h.kind === "door") return port.call("door", h.locator);
+async function doHopPort(h: NonNullable<ReturnType<typeof route>>[number], from = ""): Promise<string> {
+  if (h.kind === "door") {
+    // An auto-reload door: standing on it was enough, and the port is already on its way (or in the next place).
+    if (from) {
+      await wait(400);
+      const s = await port.state();
+      if (lc(nodeOf(s)) !== lc(from) || s.busy) return "ok";
+    }
+    return port.call("door", h.locator);
+  }
   if (h.kind === "seamap") return port.call("seamap");
   if (h.kind === "mapto") return port.call("mapto", h.island);
   return port.call("sail", h.port, h.emerge);
@@ -693,6 +717,9 @@ async function playOut(step: Step): Promise<void> {
   let lastCrowd = "";
   let lastPositions = 0;
   const synced = new Set<string>();
+  // Who has stood in both games at once: only they can have fallen in one and not the other. Someone who walked into one place a
+  // moment before the other (Silehard coming to the jail) is not a casualty.
+  const bothSeen = new Set<string>();
   for (const end = Date.now() + 300000; Date.now() < end; ) {
     await gate();
     if (skipStep) return;
@@ -707,7 +734,18 @@ async function playOut(step: Step): Promise<void> {
       quietSince = Date.now();
       continue;
     }
-    if (!step.natural && (await winFight())) {
+    if (step.killAtOnce) {
+      const ids = (o?.people ?? p?.people ?? []).map((x) => x.split("@")[0]).filter((id) => step.killAtOnce!.test(id));
+      if (ids.length) {
+        log(`  ${ids.join(", ")}: killed at once in both games`);
+        if (USE_ORIG) for (const id of ids) await orig.send("sink", id);
+        if (USE_PORT) await port.call<string>("kill", ids);
+        quietSince = Date.now();
+        await wait(500);
+        continue;
+      }
+    }
+    if (!step.natural && !step.noFight && (await winFight())) {
       quietSince = Date.now();
       continue;
     }
@@ -718,6 +756,10 @@ async function playOut(step: Step): Promise<void> {
         (people ?? []).filter((x) => /^(counterspy|fra_|eng_land|wilfred|green_)/i.test(x.split("@")[0])).map((x) => x.replace("@", " ")).join("; ");
       const where = (pos: number[] | null | undefined) => (pos ? pos.map((v) => Math.round(v)).join(",") : "-");
       log(`  at: player port ${where(p?.pos)} original ${where(o?.pos)} | port [${fighters(p?.people)}]  original [${fighters(o?.people)}]`);
+    }
+    if (p && o) {
+      const inOrig = idsOf(o.people);
+      for (const id of idsOf(p.people)) if (inOrig.has(id)) bothSeen.add(id);
     }
     // soldiers fighting each other (the English landing party and the French patrol) change who is there as they fall
     const crowd = `${p ? [...idsOf(p.people)].sort().join(",") : ""}|${o ? [...idsOf(o.people)].sort().join(",") : ""}`;
@@ -734,7 +776,7 @@ async function playOut(step: Step): Promise<void> {
     if (p && o && Date.now() - quietSince >= 4000 && !synced.has(crowd)) {
       synced.add(crowd);
       const there = idsOf(o.people);
-      const extra = p.people.map((x) => x.split("@")[0]).filter((id) => !there.has(lc(id)) && !/^enc_char\d+$/i.test(id));
+      const extra = p.people.map((x) => x.split("@")[0]).filter((id) => !there.has(lc(id)) && bothSeen.has(lc(id)) && !/^enc_char\d+$/i.test(id));
       if (extra.length) {
         log(`  the fight ended differently: ${extra.join(", ")} still stand in the port but have fallen in the original: they fall in the port too`);
         await port.call<string>("kill", extra);
@@ -955,6 +997,7 @@ async function runStep(step: Step, index: number, arrivedStart = false): Promise
   stepIndex = index;
   skipStep = false;
   log(`=== Step ${index + 1}/${STEPS.length}: ${step.title}${arrivedStart ? " (from the checkpoint taken on arrival)" : ""}`);
+  await syncSeed(`step ${index + 1}`);
   // --start N skips the story before step N: its state is no checkpoint and must not replace a real one.
   const played = RESUME > 0 || START === 1;
   if (!arrivedStart) {
@@ -1058,6 +1101,7 @@ async function resumeFrom(n: number, arrived = false): Promise<void> {
   // would not say it is held. Both are let go below, and the holds come back on for the step's own loads.
   holdsOff = true;
   await Promise.all([USE_PORT ? port.call("holdloads", false) : null, USE_ORIG ? orig.send("holdloads", "0") : null]);
+  await syncSeed(`loading checkpoint ${n}`);
   await Promise.all([
     USE_ORIG
       ? (async () => {
@@ -1276,6 +1320,7 @@ async function main(): Promise<void> {
     py("place", String(orig.pid), "0", "0", String(gw), String(gh));
     if (flag("visual")) py("focus", "Storm Engine");
     log("original: new game");
+    await syncSeed("new game", "original");
     await orig.send("newgame");
     await orig.settled(120000);
     py("place", String(orig.pid), "0", "0", String(gw), String(gh));
@@ -1287,6 +1332,7 @@ async function main(): Promise<void> {
     await port.start(PORT_URL, gw + 24, 0, gw + 16, gh + 40);
     if (flag("visual")) await port.page.setViewportSize({ width: gw, height: gh });
     port.traceTo(path.join(session, "port-trace.log"));
+    await syncSeed("new game", "port");
     await port.call("newgame");
     await port.call("god", true);
     graph = await port.call<Graph>("graph");
@@ -1298,6 +1344,7 @@ async function main(): Promise<void> {
   }
   // Both started in the pier at their own time and weather: set the common ones and load the pier again.
   await syncClock();
+  await syncSeed("Oxbay pier");
   await Promise.all([USE_PORT ? port.call("sail", "Oxbay_port", "reload2") : null, USE_ORIG ? orig.send("sail", "Oxbay_port", "reload2") : null]);
   await wait(3000);
   await bothSettled();

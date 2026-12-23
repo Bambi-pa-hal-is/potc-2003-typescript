@@ -265,7 +265,11 @@ export function installSbs(g: G): void {
     kill(ids: string[]) {
       const done: string[] = [];
       for (const id of ids) {
-        const i = session().indexOf(id);
+        // Who stands here first: two characters can share an id (Oxbay_Street_merchant_1 is in the data twice), and the
+        // one to kill is the one in this place, not the first the table lists.
+        const sheet = personById(id)?.sheet;
+        let i = sheet ? session().characters.indexOf(sheet) : -1;
+        if (i < 0) i = session().indexOf(id);
         if (i < 0) continue;
         session().vm.entry("LAi_KillCharacter", [session().characterAt(i)]);
         done.push(id);
@@ -310,7 +314,9 @@ export function installSbs(g: G): void {
     async door(locator: string) {
       if (g.loading || !g.mesh) return "noloc";
       if (!place("reload", locator)) return "nolocator";
-      for (let i = 0; i < 20 && g.nearbyDoor?.name !== locator; i++) await wait(100);
+      // An autoreload door is taken the moment the player stands on it, as in the original: that is the door used.
+      for (let i = 0; i < 20 && g.nearbyDoor?.name !== locator && !g.loading; i++) await wait(100);
+      if (g.loading) return "ok";
       if (g.nearbyDoor?.name !== locator) return `notnear:${g.nearbyDoor?.name ?? "none"}`;
       void g.interact();
       return "ok";

@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { OriginalGame, ROOT } from "./sbs/original";
 import { PortGame } from "./sbs/port";
+import { seedGames } from "./sbs/seed";
 import { followHarness, tileGames } from "./sbs/watch";
 import { comparePeople } from "./sbs/ai-compare";
 import { movementReport, repeatability, repeatabilityReport } from "./sbs/ai-report";
@@ -43,13 +44,6 @@ function save() {
 async function both(command: string, ...values: (string | number | boolean)[]) {
   const result = await Promise.all([original.send(command, ...values.map(v => typeof v === "boolean" ? v ? "1" : "0" : String(v))), port.call(command, ...values)]);
   if (result.some(r => r !== "ok")) throw new Error(`${command}: ${JSON.stringify(result)}`);
-}
-async function seedBoth() {
-  const result = spawnSync("python", [path.join(ROOT, "web/tools/sbs/seed-original.py"), String(original.pid), String(seed)], { encoding: "utf8", windowsHide: true });
-  if (result.status !== 0) throw new Error(`Original RNG seed failed: ${result.stderr}`);
-  const metadata = JSON.parse(result.stdout);
-  if (await port.call("seed", seed) !== "ok") throw new Error("Port RNG seed failed");
-  return metadata;
 }
 async function main() {
   if (!await fetch("http://127.0.0.1:5180/").then(r => r.ok).catch(() => false)) {
@@ -105,12 +99,12 @@ async function main() {
       await port.call("holdloads", false);
       if (seeded) await port.call("seed", seed);
       await port.call("newgame");
-      if (seeded) await seedBoth();
+      if (seeded) await seedGames(seed, original, port);
       if (await original.send("newgame") !== "ok") throw new Error("Original new game failed");
       await Promise.all([original.settled(), port.settled()]);
       await both("settime", hour);
       await both("holdloads", true);
-      run.rng = seeded ? await seedBoth() : null;
+      run.rng = seeded ? await seedGames(seed, original, port) : null;
       await both("sail", location.id, entry);
       const deadline = Date.now() + 60000;
       while (true) {

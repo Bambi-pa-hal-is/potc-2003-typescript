@@ -155,6 +155,8 @@ export class XInterface {
   onClose: () => void = () => {};
   /** Messages for the owner of the screens: saved games. An answer ends SendMessage there. */
   onMessage: (code: number, args: Value[]) => Value | undefined = () => undefined;
+  /** MSG_CHARACTER_ENTRY_TO_LOCATION: a character made after the place loaded (LAi_CreateFantomCharacter) steps into it. */
+  onCharacterEntry: (who: Obj, group: string, locator: string) => boolean = () => false;
   /** Events the game handles itself. True keeps them from the posted queue. */
   onPost: (event: string, data: Value[]) => boolean = () => false;
   private readonly handlers = new Map<string, Handler[]>();
@@ -256,6 +258,9 @@ export class XInterface {
     vm.globals.set("gameinterface", this.root);
     vm.native("SendMessage", (_, args) => {
       const code = toNumber(args[2]);
+      if (code === this.vm.defines.get("msg_character_entry_to_location") && args[0] instanceof Obj) {
+        return this.onCharacterEntry(args[0], text(args[3]), text(args[4])) ? 1 : 0;
+      }
       const answer = this.onMessage(code, args);
       if (answer !== undefined) return answer;
       if (code === MSG_INTERFACE_INIT) this.load(text(args[3]));

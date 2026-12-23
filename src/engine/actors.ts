@@ -64,6 +64,8 @@ export interface Stage {
   where(who: Obj): { x: number; y: number; z: number } | null;
   /** CheckLocationPosition: whether this point lies on the walk mesh, as a character can stand on it. */
   walkable(x: number, y: number, z: number): boolean;
+  /** LAi_SetCitizenType: they take up a citizen's wandering between the place's goto points, wherever they stand. */
+  citizen(who: Obj): void;
   /** QuestToSeaLogin_Launch: to sea at a spot of a quest's choosing, with the groups it names. */
   toSea(login: Obj): void;
 }
@@ -187,6 +189,11 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
   });
   for (const free of ["LAi_SetPlayerType", "LAi_SetWarriorTypeNoGroup", "LAi_SetWarriorType", "LAi_SetCitizenType", "LAi_SetCitizenTypeNoGroup"]) {
     also(vm, free, (_, [who]) => give(who, null));
+  }
+  for (const wanders of ["LAi_SetCitizenType", "LAi_SetCitizenTypeNoGroup"]) {
+    also(vm, wanders, (_, [who]) => {
+      if (who instanceof Obj) stage()?.citizen(who);
+    });
   }
   for (const held of ["LAi_SetActorType", "LAi_SetActorTypeNoGroup", "LAi_type_actor_Reset"]) {
     also(vm, held, (_, [who]) => {

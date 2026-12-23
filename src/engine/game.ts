@@ -399,6 +399,11 @@ export class Game {
   private colliders: THREE.Mesh[] = [];
   private locators: GmLabel[] = [];
   private nearbyDoor: ReloadLink | null = null;
+  /** lockedReloadLocator: the door the player came out at is not taken until they have stepped off it. */
+  private reloadLock = "";
+  /** The reload locators the player stands in, for the moment one is stepped into (Location_CharacterEntryToLocator). */
+  private inReload = new Set<string>();
+  private reloadLogged = false;
   private nearbyPerson: Person | null = null;
   private messageTimer = 0;
   /** ILogAndActions' log: the strings stacked under the action icon, each fading in its own time. */
@@ -410,6 +415,7 @@ export class Game {
   private speaker: Person | null = null;
   private helm: Helm | null = null;
   private shipModel: ShipModel | null = null;
+  private rowboat: ShipModel | null = null;
   private moorings: { link: IslandReload; x: number; z: number }[] = [];
   private mooring: IslandReload | null = null;
   private seaYaw = 0;
@@ -722,6 +728,7 @@ export class Game {
       shops.onMusic = (name) => this.sound.setMusic(name);
       shops.store = new BrowserStore();
       this.shops = shops;
+      shops.ui.onCharacterEntry = (who, group, locator) => this.enterFantom(who, group, locator);
     } catch (e) {
       console.error("Shops did not load", e);
     }
@@ -913,9 +920,10 @@ export class Game {
     this.sound.play(female ? "woman_hit" : "man_hit", pos);
   }
 
-  private hurt(person: Person, killed: boolean): void {
-    // A fight on a deck is war: nothing in LAi_boarding.c touches the alarm or reputation.
-    if (!person.side) {
+  private hurt(person: Person, killed: boolean, byPlayer = true): void {
+    // A fight on a deck is war: nothing in LAi_boarding.c touches the alarm or reputation. Nor does one a quest sets two
+    // characters on, Nigel Blythe and Artois Voysey: the player did not strike.
+    if (!person.side && byPlayer) {
       const loss = reputationLoss(person.bladeOut, killed);
       if (loss) this.session.changeReputation(loss);
       this.alarm.raise();
@@ -963,7 +971,7 @@ export class Game {
       if (target.dead || Math.abs(person.pos.y - target.pos.y) > 1.8) return;
       if (!inAttackArc(person.pos.x, person.pos.z, person.yaw, target.pos.x, target.pos.z)) return;
       this.bladeImpact(target.fighter.blocking, target.pos, false);
-      this.hurt(target, bladeHit(person.fighter, target.fighter, target.fighter.blocking).killed);
+      this.hurt(target, bladeHit(person.fighter, target.fighter, target.fighter.blocking).killed, false);
       return;
     }
     const { pos } = this.player;
@@ -1322,29 +1330,36 @@ export class Game {
     this.camera.updateProjectionMatrix();
   }
 
-  /** LocLoadShips: the player's ship lies at the location's "ships" locator, if it has one. */
+  /** LocLoadShips places the offshore ship and the dockside boat independently. */
   private async mooredShip(): Promise<void> {
-    const here = this.location?.id.toLowerCase();
+    if (this.location?.id.toLowerCase() !== this.shipAt) return;
     const berth = this.locators.find((l) => l.groupName.toLowerCase() === "ships");
-    // The boat waits at a shore, as MAX_CHARACTERS + BOAT_CHARACTER does in LocLoadShips.
-    const boat = this.locators.find((l) => l.groupName.toLowerCase() === "reload" && l.name.toLowerCase() === "boat");
+    const boat = this.findLocator("reload", "boat");
+    if (!berth && !boat) return;
     const info = this.shops?.ship();
-    const spot = berth ?? boat;
-    if (!spot || !info || here !== this.shipAt) return;
-    const ship = await ShipModel.load(berth ? info.model : "Boat", "parus_england.tga", this.lighting);
-    if (!ship) return;
-    ship.group.position.set(spot.matrix[12], spot.matrix[13], spot.matrix[14]);
-    ship.group.rotation.y = Math.atan2(spot.matrix[8], spot.matrix[10]);
-    ship.update(0, 0, 0);
-    this.level.add(ship.group);
-    this.shipModel = ship;
+    if (!info) return;
+    const place = async (spot: typeof berth, model: string) => {
+      if (!spot) return null;
+      const vessel = await ShipModel.load(model, "parus_england.tga", this.lighting);
+      if (!vessel) return null;
+      const m = spot.matrix;
+      vessel.group.position.set(m[12], m[13], m[14]);
+      vessel.group.rotation.y = Math.atan2(m[8], m[10]);
+      vessel.update(0, 0, 0);
+      this.level.add(vessel.group);
+      return vessel;
+    };
+    [this.shipModel, this.rowboat] = await Promise.all([place(berth, info.model), place(boat, "Boat")]);
+    this.bobMooredShip();
   }
 
   private bobMooredShip(): void {
-    const { shipModel, location } = this;
-    if (!shipModel || !location?.hasSea || !this.sea) return;
-    const p = shipModel.group.position;
-    p.y = this.sea.waves.sample(p.x, p.z).y;
+    if (!this.location?.hasSea || !this.sea) return;
+    for (const vessel of [this.shipModel, this.rowboat]) {
+      if (!vessel) continue;
+      const p = vessel.group.position;
+      p.y = this.sea.waves.sample(p.x, p.z).y;
+    }
   }
 
   /** Sea_LandLoad's way back out: the island in the water, with the ship off the port it left. */
@@ -3874,6 +3889,15 @@ export class Game {
       }
       if (!this.orders.has(who) || order?.kind === "attack") this.stage.order(who, { kind: "stand", by: "hold" });
     },
+    citizen: (who) => {
+      const person = this.people.find((p) => p.sheet === who);
+      if (!person || person.dead || !this.mesh || !person.walker || WANDERERS.has(person.def.type)) return;
+      // Edgar Attwood in the Redmond prison: a cell prisoner until the quest makes him a citizen, who then walks off.
+      const gotos = this.gotoPoints();
+      if (!gotos.length) return;
+      person.walker = new Walker(this.mesh, person.walker.pos, person.yaw, gotos, () => this.aiRandom(), CITIZEN_PACE);
+      person.pos = person.walker.pos;
+    },
     stayMode: (who) => {
       const order = this.orders.get(who);
       if (!order || ("sit" in order && order.sit)) this.stage.order(who, { kind: "stand", by: "LAi_ActorSetStayMode" });
@@ -4123,6 +4147,7 @@ export class Game {
         isOnDuty(def, this.mapDate.hour) &&
         !this.people.some((p) => p.def === def),
     );
+    sbsTrace(`recast ${id}: here ${this.peopleDefs.filter(here).map((d) => `${d.id}${this.lastLocation.get(d) === id ? " (was here)" : ""}${isOnDuty(d, this.mapDate.hour) ? "" : " (off duty)"}${this.people.some((p) => p.def === d) ? " (loaded)" : ""}`).join(", ")} | arriving ${arriving.length} | hour ${this.mapDate.hour}`);
     this.noteLocations();
     const loaded = await Promise.all(arriving.map((def) => this.loadPerson(def, this.gotoPoints())));
     if (this.location !== location) return;
@@ -4376,8 +4401,9 @@ export class Game {
         character.animator.play(order.run ? "run" : "walk");
         return;
       }
-      // Out of time on the way: LAi_tmpl_goto_Teleport puts them on the locator, then it completes.
-      if (order.left <= 0 && goal && walker) {
+      // Out of time on the way: LAi_tmpl_goto_Teleport puts them on the locator, then it completes. So does no way there at
+      // all (the walk mesh has none from the prison cell to goto13): the prisoner Edgar ends up outside the bars.
+      if ((order.left <= 0 || !order.started) && goal && walker) {
         walker.teleport(goal);
         person.pos = walker.pos;
       }
@@ -4900,6 +4926,9 @@ export class Game {
     await this.fadeOut(def.attrs.str("image") ?? "loading\\battle.tga", RELOAD_FADE); // locations.c, Locations[].image
     if (this.location) this.session.events?.fire(LOCATION_UNLOAD);
     this.inLocators.clear();
+    this.inReload.clear();
+    this.reloadLogged = false;
+    this.reloadLock = group.toLowerCase() === "reload" ? name.toLowerCase() : "";
     this.session.vm.globals.set("bseaactive", 0);
     if (this.flagship && !this.flagship.sinking) this.saveShip(this.flagship, this.session.player);
     this.passLocationTime();
@@ -4968,6 +4997,15 @@ export class Game {
     await this.buildEnvironment(def);
     await this.placeLights();
     await this.mooredShip();
+    // The location's own load event can run a quest that places someone by the player (PlaceCharacter: the nearest
+    // free locator to the player): the locators are known and the player stands at the door by then, as in the original.
+    const loadPlace = storyLocation(this.session, def.id);
+    if (loadPlace) {
+      this.publishLocators(loadPlace);
+      this.session.vm.globals.set("loadedlocation", loadPlace);
+    }
+    const entry = this.findLocator(group, name) ?? this.findLocator("reload", def.reloads[0]?.name ?? "");
+    if (entry) this.player.place(this.mesh, { x: entry.matrix[12], y: entry.matrix[13], z: entry.matrix[14] }, Math.atan2(entry.matrix[8], entry.matrix[10]));
     this.session.events?.fire(LOCATION_LOAD);
     await this.shops?.openMapLocation(def.attrs.str("worldmap") ?? "");
     // CreateAnimals: a flock at each seagull locator, where the location has weather.
@@ -5134,6 +5172,7 @@ export class Game {
       if (object instanceof THREE.Mesh) object.geometry.dispose();
     });
     this.level.clear();
+    this.rowboat = null;
     for (const collider of this.colliders) collider.geometry.dispose();
     this.colliders = [];
     for (const person of this.people) {
@@ -5192,6 +5231,7 @@ export class Game {
     const mesh = this.mesh!;
     const id = def.id.toLowerCase();
     this.noteLocations();
+    this.placeOfficers(def);
     const here = this.peopleDefs
       .filter((p) => this.addressOf(p).location.toLowerCase() === id && isOnDuty(p, this.mapDate.hour))
       // The dead stay dead where LAi_NoRebirthEnable marked them: quests set that on the live sheet at any time (the
@@ -5204,10 +5244,37 @@ export class Game {
       // Test seeds must be consumed in character order, independent of asset-loading completion.
       for (const person of here) loaded.push(await this.loadPerson(person, gotos));
     } else loaded.push(...await Promise.all(here.map((person) => this.loadPerson(person, gotos))));
-    this.people = loaded.filter((p): p is Person => !!p);
-    for (const person of this.people) this.bindPerson(person);
+    // A quest the location's load fired may have moved someone here while the models were loading: recast logged them
+    // in (and bound them), and they must not be dropped by taking only those who were here when the load began.
+    const joined = this.people.filter((p) => !here.includes(p.def));
+    const mine = loaded.filter((p): p is Person => !!p);
+    this.people = [...mine, ...joined];
+    for (const person of mine) this.bindPerson(person);
     await this.loginFantoms(def);
     this.groupsDirty = true;
+  }
+
+  /**
+   * LocAi_Init: the player's officers come along, each to the "officers" locator named for where the player came in
+   * (entry locator + "_" + 1, 2, 3). A place with no officers group leaves them out.
+   */
+  private placeOfficers(def: LocationDef): void {
+    const { player } = this.session;
+    const entry = String(player.get("location.locator") ?? "");
+    const table = this.session.characters;
+    const has = this.locators.some((l) => l.groupName.toLowerCase() === "officers");
+    let n = 1;
+    for (let i = 1; i < 4; i++) {
+      const index = toNumber(player.get(`Fellows.Passengers.Officers.id${i}`) ?? -1);
+      const sheet = index >= 0 ? table[index] : undefined;
+      if (!sheet) continue;
+      const mine = this.peopleDefs.find((d) => this.sheets.get(d) === sheet);
+      if (!mine) continue;
+      if (has) {
+        sheet.set("location", def.id).set("location.group", "officers").set("location.locator", `${entry}_${n}`);
+        n++;
+      } else sheet.set("location", "none").set("location.group", "").set("location.locator", "");
+    }
   }
 
   private async loadPerson(person: PersonDef, gotos: Vec3[]): Promise<Person | null> {
@@ -5220,7 +5287,10 @@ export class Game {
         const spot = this.findLocator(address.group, address.locator);
         // LoginCharacter deletes whoever TeleportCharacterToLocator cannot place ("error teleportation"): Ed Postle's
         // merchant1 is not in Oxbay_town, nor Virginie Ruinart's goto merchant02 in Falaise_de_fleur_location_03.
-        if (!spot && !this.fantomDefs.includes(person)) return null;
+        if (!spot && !this.fantomDefs.includes(person)) {
+          sbsTrace(`not placed: ${person.id} at ${address.location} ${address.group}/${address.locator} (no such locator)`);
+          return null;
+        }
         const start = spot
           ? { x: spot.matrix[12], y: spot.matrix[13], z: spot.matrix[14] }
           : gotos[Math.floor(this.aiRandom() * gotos.length)];
@@ -5289,6 +5359,14 @@ export class Game {
     return { location, group: sheet!.get("location.group"), locator: sheet!.get("location.locator") };
   }
 
+  /** The goto points too: LAi_FindNearestFreeLocator reads them from the loaded location (PlaceCharacter, an officer joining). */
+  private publishLocators(place: Obj): void {
+    const near = this.locators.filter((l) => !/^(reload|sit|item|randitem|box|characters?|sound|rld)$/i.test(l.groupName));
+    for (const l of near) {
+      place.set(`locators.${l.groupName}.${l.name}.x`, l.matrix[12]).set(`locators.${l.groupName}.${l.name}.y`, l.matrix[13]).set(`locators.${l.groupName}.${l.name}.z`, l.matrix[14]);
+    }
+  }
+
   /**
    * LAi_CharacterPostLogin: raiders, street fights and monsters, by the scripts' own rolls. They get the locators the
    * engine would have given them, and whoever they make is brought to life as anyone else is.
@@ -5303,11 +5381,7 @@ export class Game {
     for (const d of this.fantomDefs) this.sheets.delete(d);
     this.fantomDefs = [];
     for (let i = 0; i < FANTOM_SLOTS; i++) table[base + i]?.set("id", "");
-    // The goto points too: LAi_FindNearestFreeLocator reads them from the loaded location (PlaceCharacter, an officer joining).
-    const near = this.locators.filter((l) => !/^(reload|sit|item|randitem|box|characters?|sound|rld)$/i.test(l.groupName));
-    for (const l of near) {
-      place.set(`locators.${l.groupName}.${l.name}.x`, l.matrix[12]).set(`locators.${l.groupName}.${l.name}.y`, l.matrix[13]).set(`locators.${l.groupName}.${l.name}.z`, l.matrix[14]);
-    }
+    this.publishLocators(place);
     vm.globals.set("loadedlocation", place);
     const living = this.people.filter((p) => p.sheet && !p.dead).map((p) => session.characters.indexOf(p.sheet!));
     vm.globals.set("lai_loginedcharacters", living);
@@ -5317,25 +5391,7 @@ export class Game {
     for (let i = 0; i < FANTOM_SLOTS; i++) {
       const sheet = table[base + i];
       if (!sheet?.get("id") || sheet.get("location").toLowerCase() !== def.id.toLowerCase()) continue;
-      const hp = Number(sheet.get("chr_ai.hp")) || LAI_DEFAULT_HP;
-      const person: PersonDef = {
-        id: sheet.get("id"),
-        name: "",
-        model: sheet.get("model"),
-        animation: sheet.get("model.animation") || "man",
-        location: def.id,
-        group: sheet.get("location.group"),
-        locator: sheet.get("location.locator"),
-        type: "Warrior",
-        blade: sheet.get("equip.blade") || null,
-        gun: sheet.get("equip.gun") || null,
-        loginFrom: 0,
-        loginTo: 24,
-        hp,
-        maxHp: Number(sheet.get("chr_ai.hp_max")) || hp,
-        fencing: 1,
-        attrs: new Map(),
-      };
+      const person = this.fantomDef(sheet, def.id);
       this.sheets.set(person, sheet);
       this.fantomDefs.push(person);
       const body = await this.loadPerson(person, gotos);
@@ -5343,6 +5399,52 @@ export class Game {
       this.people.push(body);
       this.bindPerson(body);
     }
+  }
+
+  private fantomDef(sheet: Obj, location: string): PersonDef {
+    const hp = Number(sheet.get("chr_ai.hp")) || LAI_DEFAULT_HP;
+    return {
+      id: sheet.get("id"),
+      name: "",
+      model: sheet.get("model"),
+      animation: sheet.get("model.animation") || "man",
+      location,
+      group: sheet.get("location.group"),
+      locator: sheet.get("location.locator"),
+      type: "Warrior",
+      blade: sheet.get("equip.blade") || null,
+      gun: sheet.get("equip.gun") || null,
+      loginFrom: 0,
+      loginTo: 24,
+      hp,
+      maxHp: Number(sheet.get("chr_ai.hp_max")) || hp,
+      fencing: 1,
+      attrs: new Map(),
+    };
+  }
+
+  /**
+   * MSG_CHARACTER_ENTRY_TO_LOCATION (the end of LAi_CreateFantomCharacter): the character steps into the place that is
+   * already loaded, as the tavern soldiers do when Danielle's talk ends. The script goes on setting their id, hit points
+   * and type after the call, so they are read, and loaded, once it has finished.
+   */
+  private enterFantom(sheet: Obj, group: string, locator: string): boolean {
+    const location = this.location;
+    if (!location || !this.mesh) return false;
+    if (sheet.get("location").toLowerCase() !== location.id.toLowerCase()) return false;
+    void Promise.resolve().then(async () => {
+      if (this.location !== location || !sheet.get("id")) return;
+      sheet.set("location.group", group).set("location.locator", locator);
+      const person = this.fantomDef(sheet, location.id);
+      this.sheets.set(person, sheet);
+      this.fantomDefs.push(person);
+      const body = await this.loadPerson(person, this.gotoPoints());
+      if (!body || this.location !== location) return;
+      this.people.push(body);
+      this.bindPerson(body);
+      this.groupsDirty = true;
+    }).catch((e) => console.warn(e));
+    return true;
   }
 
   /** Clip events to sounds and hits, and the character into the scene. */
@@ -5433,9 +5535,51 @@ export class Game {
         emerge: entry.get("emerge"),
         label: entry.get("label") || go,
         radius: known?.radius ?? (Number(live.get(`locators_radius.reload.${name}`)) || 1),
+        auto: Number(entry.get("autoreload") || 0) !== 0,
       });
     }
     def.reloads = doors;
+  }
+
+  /**
+   * chrCharacterEntryToLocator, "reload" group: a door marked autoreload is taken the moment the player steps into its
+   * locator, as the town exits and the jungle paths are. The locator the player came out at is locked until they leave it
+   * (reload.c: lockedReloadLocator), and nothing happens while a conversation or a scripted scene has them.
+   */
+  private updateAutoReload(): void {
+    const def = this.location;
+    if (!def || this.loading || this.helm || this.mapShip || !this.mesh) return;
+    const { pos } = this.player;
+    const now = new Set<string>();
+    for (const link of def.reloads) {
+      const l = this.findLocator("reload", link.name);
+      if (!l) continue;
+      const d = (l.matrix[12] - pos.x) ** 2 + (l.matrix[14] - pos.z) ** 2;
+      if (d < link.radius * link.radius && Math.abs(l.matrix[13] - pos.y) < 8) now.add(link.name.toLowerCase());
+    }
+    if (!this.reloadLogged) {
+      this.reloadLogged = true;
+      const near = def.reloads.map((r) => { const l = this.findLocator("reload", r.name); return l ? `${r.name}${r.auto ? "*" : ""} ${Math.hypot(l.matrix[12] - pos.x, l.matrix[14] - pos.z).toFixed(1)}/${r.radius}` : `${r.name} none`; });
+      sbsTrace(`reload first frame in ${def.id}: player ${pos.x.toFixed(1)},${pos.y.toFixed(1)},${pos.z.toFixed(1)} lock "${this.reloadLock}" in [${[...now].join(",")}] doors ${near.join(" ")}`);
+    }
+    const entered = [...now].filter((n) => !this.inReload.has(n));
+    if (entered.length) sbsTrace(`reload entry: ${entered.join(",")} lock "${this.reloadLock}" dialog ${!!this.status.dialog} respawn ${this.respawn} type ${String(this.session.player.get("chr_ai.type") ?? "")}`);
+    this.inReload = now;
+    if (this.reloadLock && !now.has(this.reloadLock)) this.reloadLock = "";
+    for (const name of entered) {
+      if (name === this.reloadLock) {
+        this.reloadLock = "";
+        continue;
+      }
+      const link = def.reloads.find((r) => r.name.toLowerCase() === name);
+      if (!link?.auto || !doorOpen(this.session, def.id, link.name)) continue;
+      if (this.status.dialog || this.shops?.ui.open || this.respawn > 0) continue;
+      if (String(this.session.player.get("chr_ai.type") ?? "").toLowerCase() === "actor") continue;
+      if (!this.table.has(link.go.toLowerCase()) && !this.shops?.island(link.go)) continue;
+      const going = this.shops?.island(link.go) ? this.enterSea(link.go, link.emerge) : this.enter(link.go, "reload", link.emerge);
+      void going.catch((e: Error) => this.onError?.(e));
+      return;
+    }
   }
 
   private updateNearby(): void {
@@ -5849,7 +5993,15 @@ export class Game {
           person.traceAt = 2;
           sbsTrace(`anim: ${person.sheet.get("id")} ${order.kind}${"sit" in order && order.sit ? " SITTING" : ""} clip "${character.animator.actionName}" idle ${person.idle} walker ${!!walker} hostile ${person.hostile}`);
         }
+      } else if (order?.kind === "attack" && order.to && order.to !== this.session.player && this.people.some((p) => p.sheet === order.to && !p.dead)) {
+        // LAi_ActorAttack(chr, target): at that character, not the player (Nigel Blythe and Artois Voysey fight each other).
+        const foe = this.people.find((p) => p.sheet === order.to && !p.dead)!;
+        person.foe = foe;
+        person.hostile = true;
+        person.armed = true;
+        this.fightPlayer(person, Math.hypot(foe.pos.x - person.pos.x, foe.pos.y - person.pos.y, foe.pos.z - person.pos.z), dt, foe.pos);
       } else if (person.hostile) {
+        person.foe = null; // the player is the one fought here (a quest's fight between two others is over or never was)
         if (person.armed) this.fightPlayer(person, distance, dt);
         else this.cower(person, distance, dt);
       } else if (person.acting) {
@@ -6034,6 +6186,7 @@ export class Game {
       this.input.lookY = 0;
       this.input.jumpPressed = false;
       this.updateNearby();
+      this.updateAutoReload();
       this.updateQuests(dt);
       this.updateBoarding(dt);
       this.updateFadingItems(dt);

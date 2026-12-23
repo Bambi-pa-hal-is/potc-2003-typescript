@@ -1,5 +1,9 @@
 # NPC entry and movement comparison
 
+The main quest comparison (`npm run sbs`) shares the AI test's seed controls. It defaults to 12345. Use `npm run sbs -- --seed 42` for another unsigned 32-bit seed or `npm run sbs -- --unseeded` for ordinary gameplay randomness. The visual sweep retains its existing default unless given an explicit seed.
+
+The quest runner resets the streams before each new game, the initial pier reload, checkpoint loads, quest steps and matching planned travel hops. This limits how far earlier differences in random draws carry forward. A resumed game starts a fresh sequence at the checkpoint. Each successful reset appears in the session's `run.log`. Timing and different AI decisions can still lead to different paths.
+
 Run `npm run watch:ai` for a 90-second live view of Oxbay port. The original opens on the left and the port on the right. The test selects a shared moving NPC, preferring one moving in both games. The port displays the name, elapsed time and separation. To select a character, run `npm run watch:ai -- --npc "Beatrice Applegate" --seconds 60`. Use `--locations` and `--entries` to change the destination. Watch mode defaults to one entrance per location and uses ordinary randomness unless you supply `--seed`.
 
 The test repositions each player near the NPC every frame. Obstacles can briefly block the camera, and the player's presence may affect NPC movement. Use the stationary comparison below to measure paths without following.

@@ -25,6 +25,10 @@ export interface Step {
   hour?: number;
   /** Fights here are left to the two games to play out (an officer of the player's fights beside them), not won by the test. */
   natural?: boolean;
+  /** Soldiers that turn on the player here are not fought or killed by the test: the way on is past them (the player cannot be hurt). */
+  noFight?: boolean;
+  /** Everyone here whose id starts with one of these falls in both games the moment they appear, so the step does not wait out their fight. */
+  killAtOnce?: RegExp;
   /** The person comes to the player by themselves when the story is ready: the test never teleports the player to them, it waits for their talk. */
   comesToYou?: boolean;
   /** The story goes on by itself here (talks, fights, reloads): play out whatever it does until it is quiet. */
@@ -51,6 +55,8 @@ const PICKS: Record<string, RegExp[]> = {
   // the specific answers first: "I'd like to talk to you." is offered again inside the quest menu and would go round
   "oxbay-tavern-keeper": [/french soldiers|citizens feel/i, /silehard will gladly repay/i, /talk to you, if you have a moment|let's talk/i],
   "oxbay-tavern": [/drink|rum|sit|join|first mate/i],
+  // the cursed pirates at the tavern door: hand over the chest (Story_CursedCoinsGiveOutChest) and they leave; fighting them repeats the scene
+  "redmond-tavern": [/take your chest/i, /you got what you wanted/i],
   "redmond-residence-report": [/just returned from oxbay/i],
   "redmond-residence-oiseau": [/task has been carried out/i],
   "falaise-tavern": [/free room|room/i, /wine/i],
@@ -64,10 +70,13 @@ const FROM_WALKTHROUGH: Step[] = WALK_STOPS.map((s) => ({
   location: SEA_BATTLES[s.id]?.at ?? s.location,
   npc: s.npc,
   picks: PICKS[s.id],
+  // the way into the quest tavern is a door the story opens in the town (Story_BlazeEscapedFromOxbay): the planner learns it only by standing there
+  via: s.id === "redmond-tavern" ? "Redmond_Town_01" : undefined,
   follow: FOLLOW.has(s.id),
   sink: SEA_BATTLES[s.id]?.captain,
   // the shipyard scene: the soldiers who followed the player are fought before Oweyn gives the chest
-  settle: s.id === "oxbay-shipyard" ? true : undefined,
+  // the Redmond tavern: Danielle's talk ends in the soldiers' arrest (kick, talk, fight) which goes on by itself
+  settle: s.id === "oxbay-shipyard" || s.id === "redmond-tavern" ? true : undefined,
   // the shipyard owner walks up to the player when the soldiers are gone: the player hides in the loft until then
   comesToYou: s.id === "oxbay-shipyard" ? true : undefined,
 }));
@@ -99,6 +108,8 @@ const BETWEEN: Step[] = [
     settle: true,
     // the counterspy gets up and fights the arresters (LAi_SetOfficerType): both games play the fight
     natural: true,
+    // the arresters are killed the moment they stand in the tavern: their fight is not what this step tests
+    killAtOnce: /^fra_arrester/i,
   },
 ];
 
@@ -116,6 +127,38 @@ const AFTER_SHIPYARD: Step[] = [
     location: "Oxbay_Tavern",
     npc: "Rabel Iverneau",
     settle: true,
+  },
+  {
+    // Rabel's talk leaves the counterspy waiting in the town (Talk_AfterTavern); his talk's exit arms the scene at the port
+    id: "oxbay-counterspy-after-tavern",
+    title: "Oxbay town: the counterspy after the tavern",
+    say: "The counterspy waits in the street. Talk to him; then the way to the port is open.",
+    location: "Oxbay_town",
+    npc: "Counterspy",
+    settle: true,
+  },
+  {
+    // Story_LeaveOxbayWithRabelAndCounterspy: at the port a French soldier leads the player out of Oxbay (a talk), Rabel and
+    // the counterspy join, and the way is open to Redmond (Story_BlazeEscapedFromOxbay puts the player in the residence)
+    id: "oxbay-leave-with-rabel",
+    title: "Oxbay port: out of Oxbay with Rabel and the counterspy",
+    say: "Walk to the port: a French soldier lets you through. Rabel and the counterspy join and the ship sails for Redmond.",
+    location: "Oxbay_port",
+    settle: true,
+    // "Fine. Goodbye!" is leaving_oxbay_exit_no_run: Rabel and the counterspy run to the boat by themselves and the hot pursuit
+    // turns the soldiers on the player; the way on is to the boat, not through them
+    noFight: true,
+  },
+  {
+    // Story_Follow_Rabel_And_Counterspy opens the port's boat doors; reaching Redmond's sea is Story_BlazeEscapedFromOxbay, which
+    // puts the player in the residence with Silehard (Story_BlazeWithRabelAndCounterspyReturn)
+    id: "oxbay-sail-to-redmond",
+    title: "Sail from Oxbay to Redmond with Rabel and the counterspy",
+    say: "Take the boat out. The French squadron follows; sail to Redmond and report to Silehard.",
+    // no "via": the sail on the map ends in the residence by the story (Story_BlazeEscapedFromOxbay), not at sea
+    location: "Redmond_Residence",
+    settle: true,
+    noFight: true,
   },
 ];
 

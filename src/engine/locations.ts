@@ -37,7 +37,10 @@ export interface ReloadLink {
   emerge: string;
   label: string;
   /** locators_radius.reload for this locator: a boat offshore is reached from nine metres. */
-  radius: number;}
+  radius: number;
+  /** autoreload: the door is taken the moment the player steps into its locator (chrCharacterEntryToLocator). */
+  auto?: boolean;
+}
 
 export interface LocationDef {
   id: string;

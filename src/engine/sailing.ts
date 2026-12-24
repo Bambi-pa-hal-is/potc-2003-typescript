@@ -135,6 +135,12 @@ export function stormHullDamage(hull: number, yaw: number, wind: Wind): number {
   return bring2Range(0.25, 1, 0, 1, side) * (hull / 100) * 1.1;
 }
 
+/** The same second's MakeSailDmg: a full rig loses up to 1.1% of her sails, half sail 0.55% and bare poles 0.15%. */
+export function stormSailDamage(sails: number, yaw: number, wind: Wind, order: SailOrder): number {
+  const side = 1 - Math.abs(Math.cos(wind.angle - yaw));
+  return bring2Range(0.25, 1, 0, 1, side) * (sails / 100) * (order === 1 ? 1.1 : order === 0.5 ? 0.55 : 0.15);
+}
+
 /** The storm's shove on the helm, from arCharShip.Impulse.Rotate: at most 0.07 either way. */
 export function stormShove(rotate: number, random: () => number = Math.random): number {
   return Math.max(-0.07, Math.min(0.07, rotate + (random() * 0.08 - 0.04)));

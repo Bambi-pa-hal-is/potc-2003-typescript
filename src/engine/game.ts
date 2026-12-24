@@ -11,13 +11,13 @@ import { bodyOnLine, gunReloadSeconds, BLOCK_WEAR, bladeHit, blockSeconds, fight
 import { parseFaces, parseStrings } from "./texts";
 import type { HudView, MapLabel, OverlayView } from "../ui/renderer";
 import { Shops, type IslandInfo, type IslandReload } from "../ui/shop";
-import { Helm, KNOTS_TO_METRES, stormHullDamage, stormShove, WIND_NORMAL_POWER, type Wind } from "./sailing";
+import { Helm, KNOTS_TO_METRES, stormHullDamage, stormSailDamage, stormShove, WIND_NORMAL_POWER, type Wind } from "./sailing";
 import { ShadowSystem, type ShadowCaster, type V3 } from "./shadows";
 import { BrowserStore, dumpObj, dumpTables, packOrder, QUEST_FLAGS, restoreObj, restoreTables, SAVE_VERSION, type SavedGame, unpackOrder } from "./savegame";
 import { ShipModel } from "./ship";
 import { FireEffects } from "./shipfire";
 import { Battery, cannonDamage, FORT_ABORDAGE, FORT_NORMAL } from "./fort";
-import { ramShips, SIDES, Ball, BALL_TIME_SCALE, CANNON_12, fightOrders, fleeOrders, followOrders, maxRange, sail, Warship, type Orders, type SeaPerks, type ShipClass } from "./seabattle";
+import { branderDistance, BRANDER_FUSE, detonate, ramShips, rigDamageFactor, SIDES, Ball, BALL_TIME_SCALE, CANNON_12, fightOrders, fleeOrders, followOrders, maxRange, sail, Warship, type Orders, type SeaPerks, type ShipClass } from "./seabattle";
 import { MapCompass, MapCounter } from "./mapcounter";
 import { Splashes } from "./splash";
 import { Rain } from "./rain";
@@ -247,6 +247,8 @@ interface SeaEnemy {
   friend?: boolean;
   /** A companion's place in the line (0 is the first). */
   slot?: number;
+  /** AITASK_BRANDER: whom she is to burn, and once she is near, the seconds left and the fires still to be lit. */
+  brander?: { target: SeaEnemy; fuse: number | null; sparks: { at: number; place: number }[] };
   /** AIShipMoveController's look ahead for land: when to look again, and which way she is turning off it. */
   shoreCheck?: number;
   shoreTurn?: number;
@@ -1564,6 +1566,7 @@ export class Game {
     const skill = (o: Obj, name: string) => Number(o.get(`skill.${name}`)) || SEA_SKILL;
     this.flagship = new Warship(helm, flagClass, this.hullHp, shops.gunOf(player) ?? CANNON_12, skill(player, "Accuracy"), skill(player, "Cannons"), shops.fit(player));
     this.flagship.charge = shops.chargeOf(player);
+    this.session.vm.call("ClearActiveChrPerks", [player]); // BI_CreateShip: a new meeting, and every ability is ready again
     this.applySeaPerks(this.flagship, player);
     this.flagship.rigHeight = ship.height;
     this.flagship.rigWidth = ship.width;
@@ -1602,6 +1605,7 @@ export class Game {
       this.level.add(model.group);
       const war = new Warship(h, foe.type, toNumber(captain.get("Ship.HP")) || 1, shops.gunOf(captain) ?? CANNON_12, skill(captain, "Accuracy"), skill(captain, "Cannons"), shops.fit(captain));
       war.charge = shops.chargeOf(captain);
+      this.session.vm.call("ClearActiveChrPerks", [captain]);
       this.applySeaPerks(war, captain);
       war.rigHeight = rigHeight;
       war.rigWidth = width;
@@ -1926,9 +1930,10 @@ export class Game {
    */
   private applySeaPerks(war: Warship, captain: Obj): void {
     const { vm } = this.session;
-    const on = (perk: string) => toNumber(vm.call("IsCharacterPerkOn", [captain, perk])) !== 0;
-    const perks: SeaPerks = {};
-    for (const p of ["HullDamageUp", "CannonProfessional", "CriticalShoot", "CrewDamageUp", "BasicBattleState", "AdvancedBattleState", "ShipDefenseProfessional", "FastReload", "ImmediateReload", "LongRangeShoot"] as const) {
+    // An officer's perk serves as well as the captain's own, except for sails.
+    const on = (perk: string) => toNumber(vm.call("CheckOfficersPerk", [captain, perk])) !== 0;
+    const perks: SeaPerks = { rig: rigDamageFactor((perk) => toNumber(vm.call("IsCharacterPerkOn", [captain, perk])) !== 0) };
+    for (const p of ["HullDamageUp", "CannonProfessional", "CriticalShoot", "CrewDamageUp", "BasicBattleState", "AdvancedBattleState", "ShipDefenseProfessional", "FastReload", "ImmediateReload", "LongRangeShoot", "StormProfessional"] as const) {
       if (on(p)) perks[p] = true;
     }
     war.perks = perks;
@@ -2210,9 +2215,9 @@ export class Game {
     });
   }
 
-  /** IsCharacterPerkOn for the player, from the scripts' own perk timers. */
+  /** Ship_UpdatePerks' TmpPerks for the player: theirs or an officer's, from the scripts' own perk timers. */
   private perkOn(perk: string): boolean {
-    return toNumber(this.session.vm.call("IsCharacterPerkOn", [this.session.player, perk])) !== 0;
+    return toNumber(this.session.vm.call("CheckOfficersPerk", [this.session.player, perk])) !== 0;
   }
 
   /** What the command menu's rows are built from: BI_SetPossibleCommands, BI_GetChargeQuantity and procSetUsingAbility. */
@@ -2224,9 +2229,12 @@ export class Game {
     if (flagship) this.saveShip(flagship, player);
     const hull = flagship ? (flagship.hp / flagship.type.hp) * 100 : 100;
     const sails = flagship?.fit.maxSp ? (flagship.sp / flagship.fit.maxSp) * 100 : 100;
+    // bAttack: there is an enemy afloat to go for.
+    const attack = this.enemies.some((e) => e.hostile && !e.friend && !e.war.sinking);
     const abilities = ABILITIES.map((a) => a.id).filter((id: AbilityId) => {
       if (id === "LightRepair") return usable(id) && (hull < 10 || sails < 10);
       if (id === "InstantRepair") return toNumber(vm.call("CheckInstantRepairCondition", [player])) !== 0;
+      if (id === "InstantBoarding") return usable(id) && attack;
       return usable(id);
     });
     const items = (vm.globals.get("items") as Obj[]).flatMap((item) => {
@@ -2239,10 +2247,13 @@ export class Game {
     for (const key of ["sea_Cancel", "sea_Moor", "sea_SailTo", "sea_Board", "sea_LandTroops", "sea_Map", "sea_Charge", "sea_Speed", "sea_Ability"]) {
       notes[key] = toText(vm.call("LanguageConvertString", [file, key]));
     }
-    const targets = this.enemies.flatMap((e, key) => {
-      const icon = !e.war.sinking && !e.fort ? shops?.shipIcon(e.captain) : null;
+    const shipsWhere = (wanted: (e: SeaEnemy) => boolean) => this.enemies.flatMap((e, key) => {
+      const icon = !e.war.sinking && !e.fort && wanted(e) ? shops?.shipIcon(e.captain) : null;
       return icon ? [{ key, ...icon, note: e.captain.get("Ship.Name") }] : [];
     });
+    const targets = shipsWhere(() => true);
+    const enemy = (e: SeaEnemy) => e.hostile && !e.friend;
+    const canBurn = attack && usable("Brander");
     const charges = shops?.charges ?? [];
     const shot = [0, 1, 2, 3].map((i) => (charges[i] && shops ? shops.shotAboard(player, charges[i]) : 0)) as [number, number, number, number];
     return {
@@ -2256,6 +2267,9 @@ export class Game {
       // bDisableSailTo: not while a storm has hold of her.
       targets: this.stormLock > 0 ? [] : targets,
       abilities,
+      boardTargets: shipsWhere((e) => enemy(e) && !!shops?.canBeBoarded(e.captain)),
+      branders: canBurn ? shipsWhere((e) => !!e.friend && !e.brander && toNumber(vm.call("GetRemovable", [e.captain])) !== 0) : [],
+      branderTargets: shipsWhere(enemy),
       items,
       notes,
     };
@@ -2449,6 +2463,27 @@ export class Game {
       case "item": // BI_UseItemAbilitie
         session.events?.run("CompleteQuestName", [order.quest]);
         return;
+      case "instantBoarding": {
+        const target = this.enemies[order.target];
+        if (!target || target.war.sinking) return;
+        vm.call("ActivateCharacterPerk", [player, "InstantBoarding"]);
+        vm.call("CharacterPerkOff", [player, "InstantBoarding"]);
+        if (toNumber(vm.call("CheckSuccesfullBoard", [player, target.captain]))) await this.startBoarding(target, true);
+        else {
+          this.showMessage(this.convertString("failed to board"));
+          this.sailTarget = target.war; // and she sails for her instead
+        }
+        return;
+      }
+      case "brander": {
+        const ship = this.enemies[order.ship];
+        const target = this.enemies[order.target];
+        if (!ship?.friend || ship.war.sinking || !target) return;
+        vm.call("ActivateCharacterPerk", [player, "Brander"]);
+        ship.brander = { target, fuse: null, sparks: [] };
+        this.showMessage(this.convertString("Brander"));
+        return;
+      }
       case "ability":
         vm.call("ActivateCharacterPerk", [player, order.id]);
         if (order.id === "ImmediateReload") {
@@ -2597,8 +2632,9 @@ export class Game {
     this.stormClock += dt;
     if (this.stormClock < 1) return;
     this.stormClock -= 1;
-    flagship.hp = Math.max(0, flagship.hp - stormHullDamage(flagship.type.hp, helm.yaw, this.wind));
-    if (flagship.hp <= 0) flagship.sinking = true;
+    const spared = flagship.perks.StormProfessional ? 0.6 : 1;
+    flagship.strain(spared * stormHullDamage(flagship.type.hp, helm.yaw, this.wind));
+    flagship.tearSails(spared * stormSailDamage(flagship.fit.maxSp, helm.yaw, this.wind, helm.sail));
     helm.rotate = stormShove(helm.rotate);
   }
 
@@ -2787,8 +2823,8 @@ export class Game {
    * stands 10 over her top, bobbing by 1 at 0.005 a millisecond, sized by the square root of its distance.
    */
   private updateShipPointer(dt: number): void {
-    const next = this.commands.stage === "targets" ? this.commands.icons[this.commands.index]?.next : null;
-    const key = next && typeof next === "object" && next.kind === "sailTo" ? (next.target as number) : -1;
+    const next = this.commands.icons[this.commands.index]?.next;
+    const key = next && typeof next === "object" && typeof next.target === "number" ? next.target : -1;
     const enemy = key >= 0 ? this.enemies[key] : null;
     if (!enemy || enemy.war.sinking) {
       if (this.shipPointer) this.shipPointer.visible = false;
@@ -2853,6 +2889,7 @@ export class Game {
     for (const enemy of this.enemies) {
       const { war, model } = enemy;
       const h = war.helm;
+      if (enemy.brander) this.updateBrander(enemy, dt);
       if (war.sinking) {
         if (enemy.sunk === 0) {
           this.shipSunk(enemy.captain, enemy.group);
@@ -2878,6 +2915,14 @@ export class Game {
         const follow = followOrders(war, flagship, enemy.slot ?? 0);
         war.helm.sail = follow.sail;
         orders = { rudder: follow.rudder, fire: null, turn: 0, distance: 0 };
+      }
+      if (enemy.brander) {
+        // Straight at her, under all sail; once the fuse is lit nobody is left at the wheel.
+        const { target: prey, fuse } = enemy.brander;
+        const turn = Math.atan2(prey.war.helm.x - h.x, prey.war.helm.z - h.z) - h.yaw;
+        const off = Math.atan2(Math.sin(turn), Math.cos(turn));
+        war.helm.sail = 1;
+        orders = { rudder: fuse !== null || Math.abs(off) < 0.05 ? 0 : Math.sign(off), fire: null, turn: 0, distance: 0 };
       }
       const before = { x: h.x, z: h.z };
       sail(war, this.keepOffShore(enemy, orders.rudder, dt), dt, this.wind);
@@ -2932,7 +2977,7 @@ export class Game {
         const rig = ships.find((s) => s !== ball.owner && !s.sinking && !this.sameSide(ball.owner, s) && s !== ball.holed && s.inRigging(ball.x, ball.y, ball.z));
         if (rig) {
           ball.holed = rig;
-          rig.sailHit(ball.charge);
+          rig.sailHit(ball.charge, ball.owner.perks);
           const holed = rig === flagship ? this.shipModel : this.enemies.find((e) => e.war === rig)?.model;
           holed?.sailStruck(ball.x, ball.y, ball.z);
           this.sound.play("sail_damage", { x: ball.x, y: ball.y, z: ball.z });
@@ -3044,6 +3089,35 @@ export class Game {
       }
     }
     return best;
+  }
+
+  /** Ship_CheckSituation's AITASK_BRANDER, and Ship_BranderDetonate ten seconds after she comes within reach. */
+  private updateBrander(ship: SeaEnemy, dt: number): void {
+    const { war, brander } = ship;
+    const { flagship } = this;
+    if (!brander || !flagship) return;
+    const { x, z } = war.helm;
+    if (brander.fuse === null) {
+      const prey = brander.target.war;
+      if (war.sinking || prey.sinking) return void (ship.brander = undefined); // nothing left to burn: back to the line
+      if (Math.hypot(prey.helm.x - x, prey.helm.z - z) >= branderDistance(prey.type)) return;
+      brander.fuse = BRANDER_FUSE;
+      const places = Math.floor(war.firePlaces.length / 3);
+      brander.sparks = Array.from({ length: places }, (_, place) => ({ at: Math.random() * BRANDER_FUSE, place }));
+      return;
+    }
+    brander.fuse -= dt;
+    for (const spark of brander.sparks.filter((s) => s.at >= brander.fuse!)) {
+      war.fires.push({ place: spark.place, next: Math.random(), left: 30 });
+      this.sound.play("ship_onfire", { x, y: 0, z });
+    }
+    brander.sparks = brander.sparks.filter((s) => s.at < brander.fuse!);
+    if (brander.fuse > 0) return;
+    ship.brander = undefined;
+    this.sound.play("ship_explosion", { x, y: 0, z });
+    for (const hurt of detonate(war, [flagship, ...this.enemies.map((e) => e.war)])) {
+      if (hurt.sinking) this.sound.play("ship_sink", { x: hurt.helm.x, y: 0, z: hurt.helm.z });
+    }
   }
 
   /** AITASK_ATTACK on another group: the nearest of its ships still afloat. */
@@ -4223,6 +4297,8 @@ export class Game {
     const index = session.characters.indexOf(captain);
     this.shops?.captainLost(captain);
     if (index >= 0) session.events?.run("DoShipKilledStatistics", [session.mainIndex, index]);
+    // BI_DeadShip: a companion lost with her ship leaves the player's service, and her place is free.
+    if (toNumber(session.vm.call("IsCompanion", [captain])) && captain !== session.player) session.vm.call("RemoveCharacterCompanion", [session.player, captain]);
     if (group && toNumber(session.vm.call("Group_isDead", [group]))) session.player.set(`GroupDeath.${group}`, 1);
     session.events?.post("ShpDead", 0, [index]);
   }

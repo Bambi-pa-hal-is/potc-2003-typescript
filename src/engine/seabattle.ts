@@ -167,6 +167,20 @@ export interface SeaPerks {
   ImmediateReload?: boolean;
   /** Cannon_RecalculateParameters: SpeedV0 a sixth and a bit faster, and so further. */
   LongRangeShoot?: boolean;
+  /** Ship_UpdateParameters: four tenths off what a storm does to the hull and sails. */
+  StormProfessional?: boolean;
+  /** What her balls do to sails, from rigDamageFactor. */
+  rig?: number;
+}
+
+/**
+ * GetRigDamage's perks. It asks for the captain's own, not an officer's, and it takes the defence perks from the ship
+ * that fires, not the one that is hit: a slip in BattleInterface.c that the shipped game plays with.
+ */
+export function rigDamageFactor(on: (perk: string) => boolean): number {
+  const plus = on("CannonProfessional") ? 1.3 : on("SailsDamageUp") ? 1.15 : 1;
+  const minus = on("ShipDefenseProfessional") ? 0.6 : on("AdvancedBattleState") ? 0.75 : on("BasicBattleState") ? 0.85 : 1;
+  return plus * minus;
 }
 
 export class Warship {
@@ -266,9 +280,13 @@ export class Warship {
     this.applyFit();
   }
 
-  /** ProcessSailDamage: GetRigDamage is the ball's DamageRig. Cannon size does not come into it. */
-  sailHit(charge: Charge): void {
-    this.sp = Math.max(0, this.sp - charge.rig);
+  /** ProcessSailDamage: GetRigDamage is the ball's DamageRig and the shooter's perks. Cannon size does not come into it. */
+  sailHit(charge: Charge, by: SeaPerks = {}): void {
+    this.tearSails(charge.rig * (by.rig ?? 1));
+  }
+
+  tearSails(amount: number): void {
+    this.sp = Math.max(0, this.sp - amount);
     this.applyFit();
   }
 
@@ -422,6 +440,17 @@ export class Warship {
     return Math.abs(along) < type.length && Math.abs(across) < this.rigWidth / 2;
   }
 
+  /** Ship_ApplyHullHitpoints' fMinus: what our BattleState or defence perk takes off. */
+  private get hullDefence(): number {
+    return this.perks.ShipDefenseProfessional ? 0.4 : this.perks.AdvancedBattleState ? 0.25 : this.perks.BasicBattleState ? 0.15 : 0;
+  }
+
+  /** Ship_ApplyHullHitpoints for a storm or a blast, with no gun behind it. */
+  strain(amount: number): void {
+    this.hp = Math.max(0, this.hp - amount * (1 - this.hullDefence));
+    if (this.hp <= 0) this.sinking = true;
+  }
+
   /** Ship_HullHitEvent: a serious boom does four to six times the damage and doubles the crew hurt. */
   hit(gun: Gun, charge: Charge = ROUND_SHOT, random: () => number = Math.random, by: SeaPerks = {}): { damage: number; serious: boolean } {
     // Ship_HullHitEvent: CriticalShoot adds one in twenty, CannonProfessional one in ten, and ShipDefenseProfessional
@@ -431,7 +460,7 @@ export class Warship {
     if (this.perks.ShipDefenseProfessional) serious = false;
     // Ship_ApplyHullHitpoints: the shooter's HullDamageUp or CannonProfessional, and our BattleState or defence.
     const plus = by.CannonProfessional ? 0.3 : by.HullDamageUp ? 0.15 : 0;
-    const minus = this.perks.ShipDefenseProfessional ? 0.4 : this.perks.AdvancedBattleState ? 0.25 : this.perks.BasicBattleState ? 0.15 : 0;
+    const minus = this.hullDefence;
     const damage = gun.multiply * charge.hull * (serious ? 4 + random() * 2 : 1) * (1 + plus - minus);
     this.hp = Math.max(0, this.hp - damage);
     if (this.hp <= 0) this.sinking = true;
@@ -514,6 +543,29 @@ export function fleeOrders(ship: Warship, target: Warship): Orders {
   const turn = wrap(away - helm.yaw);
   const battery = bearingBattery(ship, target);
   return { rudder: Math.abs(turn) < 0.05 ? 0 : Math.sign(turn), fire: battery?.side ?? null, turn: battery?.turn ?? 0, distance };
+}
+
+/** fBranderDistance: a fire-ship lights her fuse this near her target, by the target's class. */
+export const branderDistance = (target: ShipClass): number => 30 + (7 - (target.rating ?? 6)) * 40;
+/** SHIP_BRANDER_DETONATE is posted this long after. */
+export const BRANDER_FUSE = 10;
+
+/** Ship_BranderDetonate: every other ship in reach is hurt, friend or foe, less the farther off she is. */
+export function detonate(brander: Warship, others: Iterable<Warship>): Warship[] {
+  const reach = 2.5 * branderDistance(brander.type);
+  const most = 1000 + (7 - (brander.type.rating ?? 6)) * 1000;
+  const hurt: Warship[] = [];
+  for (const ship of others) {
+    if (ship === brander || ship.sinking) continue;
+    const distance = Math.hypot(ship.helm.x - brander.helm.x, ship.helm.z - brander.helm.z);
+    if (distance > reach) continue;
+    ship.strain(most * bring2Range(1, 0, 10, reach, distance));
+    hurt.push(ship);
+  }
+  brander.fires.length = 0;
+  brander.hp = 0;
+  brander.sinking = true;
+  return hurt;
 }
 
 /** How the two hull boxes overlap, along the axis that parts them soonest, pointing from a to b. */

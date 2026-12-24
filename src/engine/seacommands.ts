@@ -43,9 +43,10 @@ export const COMMANDS = [
 ] as const;
 export type CommandId = (typeof COMMANDS)[number]["id"];
 
-/** BattleInterface.AbilityIcons for the player's own ship, in their order. */
+/** BattleInterface.AbilityIcons for the player's own ship, in their order. Troopers is commented out of perks_init.c. */
 export const ABILITIES = [
   { id: "ImmediateReload", pic: 6 },
+  { id: "InstantBoarding", pic: 7 },
   { id: "LightRepair", pic: 5 },
   { id: "InstantRepair", pic: 1 },
   { id: "Turn180", pic: 2 },
@@ -61,8 +62,10 @@ export const SAILS = [
 ] as const;
 
 const CANCEL_PIC = 0;
+/** AbilityIcons.Brander, which is a companion's. */
+const BRANDER_PIC = 0;
 
-/** A ship a SailTo can head for: her picture comes from her own sheet. */
+/** A ship an order can be aimed at: her picture comes from her own sheet. */
 export interface SailTarget {
   key: number;
   texture: string;
@@ -90,6 +93,11 @@ export interface SeaMenuState {
   shot: [number, number, number, number];
   targets: SailTarget[];
   abilities: AbilityId[];
+  /** procCheckEnableShip: the enemies InstantBoarding can take. */
+  boardTargets: SailTarget[];
+  /** Companions who can be sent as a fire-ship, and the enemies to send them at. Their other orders are not in the port. */
+  branders: SailTarget[];
+  branderTargets: SailTarget[];
   /** FindQuestUsableItem: what the player carries that a quest lets them use at sea (the artefact), after the abilities. */
   items: QuestTool[];
   notes: Record<string, string>;
@@ -100,7 +108,9 @@ export type SeaOrder =
   | { kind: "charge"; index: number }
   | { kind: "sail"; state: number }
   | { kind: "sailTo"; target: number }
-  | { kind: "ability"; id: AbilityId }
+  | { kind: "ability"; id: Exclude<AbilityId, "InstantBoarding"> }
+  | { kind: "instantBoarding"; target: number }
+  | { kind: "brander"; ship: number; target: number }
   | { kind: "item"; quest: string };
 
 /** One icon in the row: a cell of a sheet, or a ship's own picture, with what it does. */
@@ -131,14 +141,30 @@ export function rowIcons(stage: string, s: SeaMenuState): MenuIcon[] {
   const note = (key: string) => s.notes[key] ?? key;
   const cancel = sheetIcon(SHEETS.command, CANCEL_PIC, note("sea_Cancel"), null);
   const out: MenuIcon[] = [];
-  switch (stage) {
+  // The ship sheets hold the lit picture half a texture to the right, as the command sheets do.
+  const shipIcon = (t: Pick<SailTarget, "texture" | "rect">, text: string, next: MenuIcon["next"]): MenuIcon => {
+    const [l, top, r, b] = t.rect;
+    return { texture: t.texture, normal: [l, top, r, b], lit: [l + 0.5, top, r + 0.5, b], note: text, next };
+  };
+  // A companion's rows carry her number: her commands, her abilities, then whom to burn.
+  const [row, whose] = stage.split(":");
+  switch (row) {
     case "ship":
-      if (s.ship) {
-        // The ship sheets hold the lit picture half a texture to the right, as the command sheets do.
-        const [l, t, r, b] = s.ship.rect;
-        out.push({ texture: s.ship.texture, normal: [l, t, r, b], lit: [l + 0.5, t, r + 0.5, b], note: "", next: "commands" });
-      }
+      if (s.ship) out.push(shipIcon(s.ship, "", "commands"));
+      for (const c of s.branders) out.push(shipIcon(c, c.note, `companion:${c.key}`));
       return out;
+    case "companion":
+      out.push(sheetIcon(SHEETS.command, COMMANDS.find((c) => c.id === "Ability")!.pic, note("sea_Ability"), `companionAbility:${whose}`));
+      break;
+    case "companionAbility":
+      out.push(sheetIcon(SHEETS.ability, BRANDER_PIC, note("Brander"), `brander:${whose}`));
+      break;
+    case "brander":
+      for (const t of s.branderTargets) out.push(shipIcon(t, t.note, { kind: "brander", ship: Number(whose), target: t.key }));
+      break;
+    case "boardTargets":
+      for (const t of s.boardTargets) out.push(shipIcon(t, t.note, { kind: "instantBoarding", target: t.key }));
+      break;
     case "commands": {
       const enabled: Record<CommandId, boolean> = {
         Moor: s.moor,
@@ -165,13 +191,12 @@ export function rowIcons(stage: string, s: SeaMenuState): MenuIcon[] {
       for (const sail of SAILS) out.push(sheetIcon(SHEETS.sails, sail.pic, "", { kind: "sail", state: sail.state }));
       break;
     case "targets":
-      for (const t of s.targets) {
-        const [l, top, r, b] = t.rect;
-        out.push({ texture: t.texture, normal: [l, top, r, b], lit: [l + 0.5, top, r + 0.5, b], note: t.note, next: { kind: "sailTo", target: t.key } });
-      }
+      for (const t of s.targets) out.push(shipIcon(t, t.note, { kind: "sailTo", target: t.key }));
       break;
     case "ability":
-      for (const a of ABILITIES) if (s.abilities.includes(a.id)) out.push(sheetIcon(SHEETS.ability, a.pic, note(a.id), { kind: "ability", id: a.id }));
+      for (const a of ABILITIES) if (s.abilities.includes(a.id)) {
+        out.push(sheetIcon(SHEETS.ability, a.pic, note(a.id), a.id === "InstantBoarding" ? "boardTargets" : { kind: "ability", id: a.id }));
+      }
       for (const i of s.items) out.push(sheetIcon(SHEETS.item, i.pic, note(i.id), { kind: "item", quest: i.quest }));
       break;
   }

@@ -11,6 +11,9 @@ const state = (over: Partial<SeaMenuState> = {}): SeaMenuState => ({
   shot: [100, 20, 0, 5],
   targets: [],
   abilities: [],
+  boardTargets: [],
+  branders: [],
+  branderTargets: [],
   items: [],
   notes: { sea_Map: "Map", sea_Speed: "Sails", sea_Charge: "Reload", sea_Cancel: "Cancel", sea_Ability: "UseAbility" },
   ...over,
@@ -95,5 +98,27 @@ describe("the land command menu, as LandInterface.c lists it", () => {
     expect(menu.icons.map((i) => i.note)).toEqual(["Tavern", "Cancel"]);
     expect(menu.icons[0].texture).toMatch(/LandTarget4/);
     expect(menu.confirm(rows)).toEqual({ kind: "travel", location: "Oxbay_tavern" });
+  });
+});
+
+describe("orders with a target", () => {
+  const foe = { key: 2, texture: "t", rect: [0, 0, 0.1, 0.1] as [number, number, number, number], note: "Foe" };
+  const mate = { ...foe, key: 1, note: "Mate" };
+
+  it("asks whom to board at once", () => {
+    const s = state({ abilities: ["InstantBoarding"], boardTargets: [foe] });
+    expect(rowIcons("ability", s)[0].next).toBe("boardTargets");
+    expect(rowIcons("boardTargets", s).map((i) => i.next)).toEqual([{ kind: "instantBoarding", target: 2 }, null]);
+  });
+
+  it("shows a companion only when she can be a fire-ship, and leads from her to whom to burn", () => {
+    expect(rowIcons("ship", state()).length).toBe(1);
+    const s = state({ branders: [mate], branderTargets: [foe] });
+    const menu = new CommandMenu();
+    const rows = (stage: string) => rowIcons(stage, s);
+    menu.activate("ship", rows);
+    menu.right();
+    for (let i = 0; i < 3; i++) expect(menu.confirm(rows)).toBeNull(); // her, UseAbility, Brander
+    expect(menu.confirm(rows)).toEqual({ kind: "brander", ship: 1, target: 2 });
   });
 });

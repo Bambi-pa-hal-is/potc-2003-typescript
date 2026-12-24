@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { stormHullDamage, stormShove } from "../src/engine/sailing";
+import { stormHullDamage, stormSailDamage, stormShove } from "../src/engine/sailing";
 import { harmonicsOf } from "../src/engine/waves";
 import { parseWeather } from "../src/engine/weather";
 import { EncounterGenerator, StormGenerator } from "../src/engine/worldmap";
@@ -48,5 +48,16 @@ describe("map rolls", () => {
     const g = new StormGenerator();
     expect(g.update(2, 1, 0, 0, () => 0)).toBeNull();
     expect(g.update(2, 0, 0, 0, () => 0)).not.toBeNull();
+  });
+});
+
+describe("a storm on the sails", () => {
+  it("tears a full spread most, and bare poles hardly at all", () => {
+    const wind = { angle: 0, speed: 20 };
+    const side = Math.PI / 2;
+    expect(stormSailDamage(200, side, wind, 1)).toBeCloseTo(2.2);
+    expect(stormSailDamage(200, side, wind, 0.5)).toBeCloseTo(1.1);
+    expect(stormSailDamage(200, side, wind, 0)).toBeCloseTo(0.3);
+    expect(stormSailDamage(200, 0, wind, 1)).toBeCloseTo(0.55);
   });
 });

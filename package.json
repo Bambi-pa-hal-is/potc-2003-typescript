@@ -27,6 +27,7 @@
     "test:command": "tsx tools/command-test.ts shots",
     "test:battle": "tsx tools/battle-test.ts shots",
     "test:rain": "tsx tools/rain-test.ts",
+    "test:sea-abilities": "tsx tools/sea-abilities-test.ts shots",
     "test:guns": "tsx tools/guns-test.ts shots",
     "review": "tsx tools/review.ts",
     "walk": "tsx tools/walk.ts",

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Helm, type ShipStats } from "../src/engine/sailing";
-import { aimAngle, Ball, CANNON_12, CHARGE_RULES, fightOrders, fleeOrders, maxRange, ramShips, reloadTime, ROUND_SHOT, sail, Warship, type Charge, type ShipClass } from "../src/engine/seabattle";
+import { aimAngle, Ball, branderDistance, detonate, rigDamageFactor, CANNON_12, CHARGE_RULES, fightOrders, fleeOrders, maxRange, ramShips, reloadTime, ROUND_SHOT, sail, Warship, type Charge, type ShipClass } from "../src/engine/seabattle";
 import * as THREE from "three";
 import { poseMapShip } from "../src/engine/mapscene";
 import { EncounterGenerator, fadeEncounter, MapDate, MapShip, rollNation, speedFromPercent, steerEncounter, type EncounterKind, type MapEncounter, type MapIsland } from "../src/engine/worldmap";
@@ -598,5 +598,50 @@ describe("the bow and stern guns", () => {
     expect(s.loaded.every((t) => t > 0)).toBe(true);
     s.loadAll();
     expect(s.ready("bow")).toBe(true);
+  });
+});
+
+describe("the sea abilities", () => {
+  const has = (...perks: string[]) => rigDamageFactor((p) => perks.includes(p));
+
+  it("SailsDamageUp tears a sixth more or so, and CannonProfessional takes its place", () => {
+    expect(has()).toBe(1);
+    expect(has("SailsDamageUp")).toBeCloseTo(1.15);
+    expect(has("SailsDamageUp", "CannonProfessional")).toBeCloseTo(1.3);
+    const s = ship();
+    const before = s.sp;
+    s.sailHit(ROUND_SHOT, { rig: 1.15 });
+    expect(before - s.sp).toBeCloseTo(ROUND_SHOT.rig * 1.15);
+  });
+
+  it("keeps the shipped slip: the shooter's own defence perks spare the other's sails", () => {
+    expect(has("BasicBattleState")).toBeCloseTo(0.85);
+    expect(has("SailsDamageUp", "ShipDefenseProfessional")).toBeCloseTo(1.15 * 0.6);
+  });
+
+  it("a fire-ship lights up nearer a small ship than a great one", () => {
+    expect(branderDistance({ ...TYPE, rating: 7 })).toBe(30);
+    expect(branderDistance({ ...TYPE, rating: 1 })).toBe(270);
+  });
+
+  it("a fire-ship goes down and takes with her whoever is near, less with distance", () => {
+    const big = (x: number) => {
+      const h = new Helm(STATS);
+      h.x = x;
+      return new Warship(h, { ...TYPE, rating: 6, hp: 5000 }, 5000, CANNON_12, 1, 1);
+    };
+    const [fire, close, far, away] = [big(0), big(10), big(90), big(200)]; // reach: 2.5 x 70
+    expect(detonate(fire, [fire, close, far, away])).toEqual([close, far]);
+    expect(fire.sinking).toBe(true);
+    expect(close.hp).toBeCloseTo(3000);
+    expect(far.hp).toBeCloseTo(5000 - 2000 * (1 - 80 / 165));
+    expect(away.hp).toBe(5000);
+  });
+
+  it("the defence perks help against a blast too", () => {
+    const s = ship();
+    s.perks = { ShipDefenseProfessional: true };
+    s.strain(100);
+    expect(s.hp).toBeCloseTo(440);
   });
 });

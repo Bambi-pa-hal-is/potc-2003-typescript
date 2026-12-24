@@ -119,7 +119,21 @@ export class Ball {
   }
 }
 
-export type Side = -1 | 1; // port, starboard
+/** Ship.Cannons.Borts: cannonl, cannonr, cannonf and cannonb. */
+export type Side = -1 | 1 | "bow" | "stern"; // port, starboard, and the chasers
+
+/** ShipsTypes[].Cannons.Borts of Ships_init.c: where each battery points off the bow, and half its FireZone. */
+const BATTERIES: Record<Side, { slot: 0 | 1 | 2 | 3; dir: number; half: number }> = {
+  [-1]: { slot: 0, dir: -Math.PI / 2, half: (40 * Math.PI) / 180 },
+  [1]: { slot: 1, dir: Math.PI / 2, half: (40 * Math.PI) / 180 },
+  bow: { slot: 2, dir: 0, half: (15 * Math.PI) / 180 },
+  stern: { slot: 3, dir: Math.PI, half: (15 * Math.PI) / 180 },
+};
+export const SIDES: readonly Side[] = [-1, 1, "bow", "stern"];
+
+/** A gun in ship space: x across, y up, z along. */
+export interface GunPlace { x: number; y: number; z: number }
+export type GunPlaces = Record<Side, GunPlace[]>;
 
 export interface ShipClass {
   model: string;
@@ -176,8 +190,10 @@ export class Warship {
   set sinking(v: boolean) {
     this.goingDown = v && !this.invulnerable;
   }
-  /** Seconds until each broadside can fire: port, starboard. */
-  readonly loaded: [number, number] = [0, 0];
+  /** Seconds until each battery can fire: port, starboard, bow, stern. */
+  readonly loaded: [number, number, number, number] = [0, 0, 0, 0];
+  /** The model's cannonl, cannonr, cannonf and cannonb locators, which are the guns she has. Without them, only broadsides. */
+  guns: GunPlaces | null = null;
   charge: Charge = ROUND_SHOT;
   /** Ship.Crew.Quantity. Kept as a float, as Ship_ApplyCrewHitpoints does. */
   get crew(): number {
@@ -226,12 +242,10 @@ export class Warship {
     this.helm.people = bring2Range(0.2, 1, 0, 1, this.crewRatio);
   }
 
-  /** Ship_ChangeCharge: AI_MESSAGE_CANNON_RELOAD empties the guns, and both sides load the new charge. */
+  /** Ship_ChangeCharge: AI_MESSAGE_CANNON_RELOAD empties the guns, and every battery loads the new charge. */
   changeCharge(charge: Charge): void {
     this.charge = charge;
-    const time = this.reloadSeconds();
-    this.loaded[0] = time;
-    this.loaded[1] = time;
+    this.loaded.fill(this.reloadSeconds());
   }
 
   /** Cannon_GetRechargeTime: up to four times as long with too few hands. */
@@ -258,22 +272,51 @@ export class Warship {
     this.applyFit();
   }
 
-  private slot(side: Side): 0 | 1 {
-    return side < 0 ? 0 : 1;
+  /** How many guns a battery has. */
+  gunCount(side: Side): number {
+    if (!this.type.broadside) return 0; // CannonsQuantity is none
+    if (this.guns) return this.guns[side].length;
+    return typeof side === "number" ? this.type.broadside : 0;
   }
 
   ready(side: Side): boolean {
-    return !this.sinking && this.loaded[this.slot(side)] <= 0;
+    return !this.sinking && this.gunCount(side) > 0 && this.loaded[BATTERIES[side].slot] <= 0;
+  }
+
+  /** ChargeRatio, which the battle interface shows: 1 is loaded, and a battery with no guns never is. */
+  chargeRatio(side: Side): number {
+    if (!this.gunCount(side)) return 0;
+    return 1 - Math.min(1, this.loaded[BATTERIES[side].slot] / this.reloadSeconds());
   }
 
   reloading(dt: number): void {
-    this.loaded[0] = Math.max(0, this.loaded[0] - dt);
-    this.loaded[1] = Math.max(0, this.loaded[1] - dt);
+    this.loaded.forEach((t, i) => (this.loaded[i] = Math.max(0, t - dt)));
   }
 
-  /** A whole broadside, spread along the hull, each ball with Ball_AddBall's scatter. */
-  fire(side: Side, distance: number, random: () => number = Math.random): Ball[] {
+  /** Every gun ready at once: ImmediateReload. */
+  loadAll(): void {
+    this.loaded.fill(0);
+  }
+
+  /**
+   * sea_ai.dll's test of a battery against a heading: which one's FireZone it falls in, and how far off that battery's
+   * line it is, clockwise. Null in the gaps between them.
+   */
+  bears(yaw: number): { side: Side; turn: number } | null {
+    for (const side of SIDES) {
+      const { dir, half } = BATTERIES[side];
+      const turn = wrap(yaw - this.helm.yaw - dir);
+      if (this.gunCount(side) && Math.abs(turn) <= half) return { side, turn };
+    }
+    return null;
+  }
+
+  /** A whole battery, each ball with Ball_AddBall's scatter. turn trains the guns off their line, within the FireZone. */
+  fire(side: Side, distance: number, random: () => number = Math.random, turn = 0): Ball[] {
     const { helm, type, gun } = this;
+    const battery = BATTERIES[side];
+    const trained = Math.max(-battery.half, Math.min(battery.half, turn));
+    const count = this.gunCount(side);
     const out: Ball[] = [];
     const fromSkill = 1.2 - this.accuracy / 10;
     const spread = bring2Range(0.5, 1.2, 0.2, 1.2, fromSkill);
@@ -282,16 +325,18 @@ export class Warship {
     const flight = gun.speed * shot.speedV0;
     const fx = Math.sin(helm.yaw);
     const fz = Math.cos(helm.yaw);
-    for (let i = 0; i < type.broadside; i++) {
-      const along = ((i + 0.5) / type.broadside - 0.5) * type.length * 1.3;
-      const x = helm.x + fx * along + fz * side * type.beam;
-      const z = helm.z + fz * along - fx * side * type.beam;
-      const yaw = helm.yaw + (side * Math.PI) / 2 + spread * DISPERSION_DIR * (random() - 0.5);
+    for (let i = 0; i < count; i++) {
+      const place = this.guns?.[side][i] ?? { x: Number(side) * type.beam, y: GUN_HEIGHT, z: ((i + 0.5) / count - 0.5) * type.length * 1.3 };
+      const x = helm.x + fx * place.z + fz * place.x;
+      const z = helm.z + fz * place.z - fx * place.x;
+      const yaw = helm.yaw + battery.dir + trained + spread * DISPERSION_DIR * (random() - 0.5);
       const speed = flight + fromSkill * (10 * DISPERSION_DIR) * (random() - 0.5);
-      const angle = aim + fromSkill * DISPERSION_ANG * (random() - 0.5);
-      out.push(new Ball(x, 2, z, yaw, angle, speed, this, this.charge));
+      // A gun on a high deck points down by its extra height, so its ball still comes to the hull aimed at.
+      const drop = Math.atan2(place.y - GUN_HEIGHT, Math.max(distance, 1));
+      const angle = aim - drop + fromSkill * DISPERSION_ANG * (random() - 0.5);
+      out.push(new Ball(x, place.y, z, yaw, angle, speed, this, this.charge));
     }
-    this.loaded[this.slot(side)] = this.reloadSeconds();
+    this.loaded[battery.slot] = this.reloadSeconds();
     return out;
   }
 
@@ -397,29 +442,48 @@ export class Warship {
   }
 
   /** Which broadside faces a point, and how far off its line it is. */
-  bearing(x: number, z: number): { side: Side; off: number; distance: number } {
+  bearing(x: number, z: number): { side: -1 | 1; off: number; distance: number } {
     const { helm } = this;
     const to = Math.atan2(x - helm.x, z - helm.z);
     const relative = wrap(to - helm.yaw);
-    const side: Side = relative < 0 ? -1 : 1;
+    const side = relative < 0 ? -1 : 1;
     return { side, off: Math.abs(wrap(relative - (side * Math.PI) / 2)), distance: Math.hypot(x - helm.x, z - helm.z) };
   }
 }
 
 const BROADSIDE_RANGE = 180;
 const FIRE_ARC = 0.25;
+/** Metres above the water: where balls are aimed at a hull, and a gun's height when the model does not say. */
+const GUN_HEIGHT = 2;
+
+/** The battery to fire at a ship: the broadside once it bears, or the bow or stern guns when she lies ahead or astern. */
+function bearingBattery(ship: Warship, target: Warship): { side: Side; turn: number } | null {
+  const { side, off, distance } = ship.bearing(target.helm.x, target.helm.z);
+  if (distance >= maxRange(ship.gun, ship.shot) * 0.9) return null;
+  if (off < FIRE_ARC) return ship.ready(side) ? { side, turn: 0 } : null;
+  const chaser = ship.bears(Math.atan2(target.helm.x - ship.helm.x, target.helm.z - ship.helm.z));
+  return chaser && typeof chaser.side === "string" && ship.ready(chaser.side) ? chaser : null;
+}
+
+export interface Orders {
+  rudder: number;
+  fire: Side | null;
+  /** How far the battery trains off its line. */
+  turn: number;
+  distance: number;
+}
 
 /** AIShip's attack task, kept simple: close in, turn side on, and fire when the guns bear. */
-export function fightOrders(ship: Warship, target: Warship): { rudder: number; fire: Side | null; distance: number } {
+export function fightOrders(ship: Warship, target: Warship): Orders {
   const { helm } = ship;
   const { x, z } = target.helm;
-  const { side, off, distance } = ship.bearing(x, z);
+  const { side, distance } = ship.bearing(x, z);
   const to = Math.atan2(x - helm.x, z - helm.z);
   const heading = distance > BROADSIDE_RANGE ? to : to - (side * Math.PI) / 2;
   const turn = wrap(heading - helm.yaw);
   const rudder = Math.abs(turn) < 0.05 ? 0 : Math.sign(turn);
-  const inRange = distance < maxRange(ship.gun, ship.shot) * 0.9;
-  return { rudder, fire: inRange && off < FIRE_ARC && ship.ready(side) ? side : null, distance };
+  const battery = bearingBattery(ship, target);
+  return { rudder, fire: battery?.side ?? null, turn: battery?.turn ?? 0, distance };
 }
 
 /**
@@ -443,13 +507,13 @@ export function followOrders(ship: Warship, lead: Warship, slot: number): { rudd
 }
 
 /** A trade group's way of fighting: away, with a shot astern or abeam if the guns happen to bear. */
-export function fleeOrders(ship: Warship, target: Warship): { rudder: number; fire: Side | null; distance: number } {
+export function fleeOrders(ship: Warship, target: Warship): Orders {
   const { helm } = ship;
-  const { side, off, distance } = ship.bearing(target.helm.x, target.helm.z);
+  const { distance } = ship.bearing(target.helm.x, target.helm.z);
   const away = Math.atan2(helm.x - target.helm.x, helm.z - target.helm.z);
   const turn = wrap(away - helm.yaw);
-  const inRange = distance < maxRange(ship.gun, ship.shot) * 0.9;
-  return { rudder: Math.abs(turn) < 0.05 ? 0 : Math.sign(turn), fire: inRange && off < FIRE_ARC && ship.ready(side) ? side : null, distance };
+  const battery = bearingBattery(ship, target);
+  return { rudder: Math.abs(turn) < 0.05 ? 0 : Math.sign(turn), fire: battery?.side ?? null, turn: battery?.turn ?? 0, distance };
 }
 
 /** How the two hull boxes overlap, along the axis that parts them soonest, pointing from a to b. */

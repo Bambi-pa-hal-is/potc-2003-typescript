@@ -50,14 +50,15 @@ They live in `src/engine/config.ts`.
 | Right mouse | Hold to block |
 | Q | Recoil |
 | F | Fire pistol |
-| Tab | Switch third and first person |
+| Mouse wheel | Zoom the camera, up to 8 m back. All the way in is first person |
 | Esc | Release the mouse and open the main menu |
 | F6 | A test for multiplayer: step the shirt through red, blue, green, purple and back to white. See Shirts below |
 | E or Esc in a screen or conversation | Back out a step, keeping the mouse |
 | Mouse wheel in a list | Move an item grid a row |
 | W and S at sea | Set more or less sail |
 | A and D at sea | Steer |
-| Space at sea | Fire the broadside facing the enemy |
+| Space at sea | Fire the guns on the side the camera looks over: port, starboard, bow or stern |
+| M on foot | The map of where you are, with the next task of the main story. Click a door to look at the place behind it. Right click anywhere to zoom out: a room, its street, the island, the world; click an island there to look at it. M or Esc closes. See Maps below |
 | M at sea | Open the world map from anywhere |
 | Enter on foot | The land command menu: fast travel in towns, potions, talk, open, take, Rush with the perk |
 | Tab at sea | Switch to the deck camera or back to the ship camera |
@@ -166,6 +167,14 @@ that `PROGRAM/seadogs.c` can boot, and each engine class it creates can be porte
 save, and press F6 to reach the colour. Running it again leaves existing files alone, so edits are safe; add
 `-- --force` to start over. Without a file the game dyes the shirt by code. They come from a game texture, so the
 folder is ignored by git and must not be published.
+
+## Maps
+
+`npm run maps` draws every location, every island and the world from above into `maps/`, once (about 15 seconds): roofs off indoors, and one
+picture for locations that look the same. `npm run maps -- Oxbay_town` redoes only that one. M shows them with the
+player, the doors, and a gold mark on the way the main story goes. The task lines are in `src/engine/objectives.ts`.
+The pictures are made from the game's models, so the folder is ignored by git and must not be published.
+`npx tsx tools/landmap-test.ts` checks the map in the real game.
 
 ## Checks
 

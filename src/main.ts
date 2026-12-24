@@ -2,6 +2,8 @@ import { DialogHead } from "./engine/dialogHead";
 import { Game } from "./engine/game";
 import { MouseLock } from "./engine/mouseLock";
 import { gameFile, gameText } from "./engine/vfs";
+import { LandMapView } from "./ui/landmap";
+import type { UiNode } from "./ui/xinterface";
 import { GlBackend, parseFonts, parsePictures, UiRenderer } from "./ui/renderer";
 
 const canvas = document.querySelector<HTMLCanvasElement>("#view")!;
@@ -81,6 +83,15 @@ async function main(): Promise<void> {
     return renderer.commandAt(game.commands, (e.clientX - rect.left) * 640 / rect.width, (e.clientY - rect.top) * 480 / rect.height);
   };
 
+  const map = new LandMapView(
+    { state: () => game.landMap(), name: (id) => game.placeName(id), doors: (id) => game.mapDoors(id), route: (id) => game.mapRoute(id), parent: (id) => game.mapParent(id), here: (id) => game.mapHere(id) },
+    () => closeMap(),
+  );
+  const closeMap = () => {
+    map.close();
+    if (!busy()) lock();
+  };
+
   const openMenu = () => {
     if (!game.shops || inMenu || screen?.open) return;
     inMenu = true;
@@ -136,6 +147,18 @@ async function main(): Promise<void> {
       escDown = true;
       ignoreUnlockUntil = performance.now() + 500;
     }
+    if (map.open) {
+      held(e.code, true); // walking goes on with the map up
+      if (e.code !== "Escape" && e.code !== "KeyM") return;
+      e.preventDefault();
+      e.stopImmediatePropagation(); // or the same M would open it again
+      if (e.code === "Escape") {
+        escDown = true;
+        ignoreUnlockUntil = performance.now() + 500;
+      }
+      if (!e.repeat) closeMap();
+      return;
+    }
     if (mouseCommands && !line && !screen?.open) {
       const key = e.code === "Escape" || e.code === "KeyQ" ? "cancel"
         : e.code === "ArrowLeft" ? "left"
@@ -177,7 +200,18 @@ async function main(): Promise<void> {
   });
 
   uiCanvas.addEventListener("pointerdown", () => game.sound.unlock());
+  // A scroller's roller follows the mouse while the button is held on it.
+  let rolling: UiNode | null = null;
+  const roll = (node: UiNode, e: MouseEvent) => screen && game.shopAction(() => screen.clickScroller(node.name, renderer.scrollerAt(node, e.clientX, e.clientY)));
+  uiCanvas.addEventListener("mousedown", (e) => {
+    const node = screen?.open && e.button === 0 ? renderer.hit(screen, e.clientX, e.clientY) : null;
+    rolling = node?.kind === "SCROLLER" ? node : null;
+    if (rolling) roll(rolling, e);
+  });
   uiCanvas.addEventListener("mousemove", (e) => {
+    if (rolling && e.buttons & 1 && screen?.open) return roll(rolling, e);
+    const over = screen?.open ? renderer.hit(screen, e.clientX, e.clientY) : null;
+    if (screen && over && screen.textList(over.name)) return game.shopAction(() => screen.hoverTextList(over.name, renderer.textRowAt(over, e.clientY, e.clientX)));
     if (game.status.dialog) {
       const row = renderer.dialogAnswerAt(e.clientY);
       if (row >= 0) picked = row;
@@ -193,6 +227,7 @@ async function main(): Promise<void> {
       screen.gridHover = index >= 0 ? screen.gridItemName(node!.name.toLowerCase().startsWith("one"), index) : "";
     }
   });
+  let wheeled = 0;
   // The wheel turns a list, changes a quantity or moves between answers.
   uiCanvas.addEventListener(
     "wheel",
@@ -206,11 +241,33 @@ async function main(): Promise<void> {
         return;
       }
       if (!screen?.open) return;
+      const list = screen.nodes.find((n) => n.use && screen.textList(n.name) && screen.reachable(n));
+      if (list) {
+        // A trackpad sends many small steps: a row for every 100 pixels.
+        wheeled = Math.sign(wheeled) === Math.sign(e.deltaY) ? wheeled + e.deltaY : e.deltaY;
+        if (e.deltaMode !== WheelEvent.DOM_DELTA_PIXEL) wheeled = 100 * Math.sign(e.deltaY);
+        const rows = Math.trunc(wheeled / 100);
+        wheeled -= rows * 100;
+        if (rows) game.shopAction(() => screen.wheelTextList(list.name, rows));
+        return;
+      }
+      const over = renderer.hit(screen, e.clientX, e.clientY);
+      if (over && (over.kind === "QUESTTITLE" || over.kind === "QUESTTEXT")) return game.shopCommand(over.name, e.deltaY > 0 ? "downstep" : "upstep");
       const current = screen.node(screen.current);
       const target =
         current?.kind === "SCROLLBAR" || current?.kind === "LRCHANGER" ? current : screen.nodes.find((n) => n.kind === "SCROLLIMAGE" && n.use);
       if (target && screen.grid(target.name)) return game.shopAction(() => screen.gridWheel(target.name, e.deltaY > 0 ? 1 : -1));
       if (target) game.shopCommand(target.name, e.deltaY > 0 ? "rightstep" : "leftstep");
+    },
+    { passive: false },
+  );
+  // Walking about, it moves the camera, and all the way in is first person.
+  addEventListener(
+    "wheel",
+    (e) => {
+      if (!locked() || busy()) return;
+      e.preventDefault();
+      game.zoomCamera(e.deltaY * (e.deltaMode === WheelEvent.DOM_DELTA_LINE ? 33 : e.deltaMode === WheelEvent.DOM_DELTA_PAGE ? 100 : 1));
     },
     { passive: false },
   );
@@ -245,15 +302,14 @@ async function main(): Promise<void> {
       return;
     }
     if (!screen?.open) return;
+    if (rolling) return void (rolling = null); // let go of the roller, wherever the mouse is by now
     const node = renderer.hit(screen, e.clientX, e.clientY);
     if (!node) return;
     if (node.kind === "FOURIMAGES") return game.shopAction(() => screen.clickFour(node.name, renderer.fourSlotAt(node, e.clientX, e.clientY)));
     if (node.kind === "FORMATEDTEXT" && screen.textList(node.name)) return game.shopAction(() => screen.clickTextList(node.name, renderer.textRowAt(node, e.clientY, e.clientX)));
-    if (node.kind === "SCROLLER") {
-      const [, top, , bottom] = (node.value("position") ?? "").split(",").map(Number);
-      const [, y] = renderer.toArea(e.clientX, e.clientY);
-      return game.shopAction(() => screen.clickScroller((y - top) / (bottom - top)));
-    }
+    if (node.kind === "SCROLLER") return; // mousedown moved it
+    // Text to read, with nothing to do for a click: it must not take the selection from the button beside it.
+    if (node.kind === "FORMATEDTEXT" && !node.values("command").some((c) => /^\s*(click|activate)\b/i.test(c))) return;
     if (node.kind === "QUESTTITLE") return game.shopAction(() => screen.clickQuest(node.name, renderer.questRowAt(node, e.clientY, e.clientX)));
     if (node.kind === "CHANGER") return game.shopAction(() => screen.clickChanger(node.name, renderer.changerPlaceAt(node, e.clientX, e.clientY)));
     if (node.kind === "SCROLLIMAGE" && screen.grid(node.name)) {
@@ -333,7 +389,12 @@ async function main(): Promise<void> {
         game.toggleCamera();
         break;
       case "KeyM":
-        void game.openWorldMap().catch(showError);
+        if (!game.onFoot) void game.openWorldMap().catch(showError);
+        else if (!game.loading) {
+          void game.readyLandMap().catch(showError);
+          map.show();
+          release();
+        }
         break;
       case "KeyZ":
         game.toggleSpyglass();
@@ -408,7 +469,7 @@ async function main(): Promise<void> {
   });
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
-  const busy = () => !!game.status.dialog || !!screen?.open || game.shopLaunching || !!endMovie || mouseCommands;
+  const busy = () => !!game.status.dialog || !!screen?.open || game.shopLaunching || !!endMovie || mouseCommands || map.open;
   document.addEventListener("pointerlockchange", () => {
     if (locked()) {
       overlay.hidden = true;
@@ -493,8 +554,14 @@ async function main(): Promise<void> {
     const open = !!screen?.open;
     if (open !== screenShown) screenChanged(open);
     finishMouseCommands();
+    if (map.open) {
+      // Anything that needs the screen comes first, and at sea M is the world map.
+      if (open || game.status.dialog || endMovie) map.close();
+      else if (!game.loading && !game.onFoot) closeMap();
+      else map.update(now);
+    }
     uiCanvas.classList.toggle("active", open || !!game.status.dialog || mouseCommands);
-    crosshair.hidden = open || !!game.status.dialog || mouseCommands;
+    crosshair.hidden = open || !!game.status.dialog || mouseCommands || map.open;
     const w = uiCanvas.clientWidth;
     const h = uiCanvas.clientHeight;
     if (open && screen) renderer.draw(screen, dt, w, h);

@@ -101,9 +101,19 @@ check("Space jumps", wasAir && peak > ground + 0.3, { rise: +(peak - ground).toF
 
 await page.keyboard.press("Tab");
 await page.waitForTimeout(150);
-check("Tab switches to first person", (await read()).fp, null);
-await page.keyboard.press("Tab");
-await page.waitForTimeout(150);
+check("Tab leaves the camera alone", !(await read()).fp, null);
+const scroll = async (notches: number) => {
+  for (let i = 0; i < Math.abs(notches); i++) await page.mouse.wheel(0, 100 * Math.sign(notches));
+  await page.waitForTimeout(1200);
+  return page.evaluate(() => (window as any).potc.cameraGap as number);
+};
+const far = await scroll(30);
+check("the wheel takes the camera out, no further than 8 m", far > 3 && far <= 8, far);
+await scroll(-30);
+check("all the way in is first person", (await read()).fp, null);
+const near = await scroll(1);
+check("and a notch out leaves it", !(await read()).fp && near < 1.5, near);
+await scroll(5);
 
 await page.keyboard.press("KeyR");
 await page.waitForTimeout(200);

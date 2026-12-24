@@ -26,6 +26,21 @@ export function followRadius(current: number, wanted: number, dt: number): numbe
   return current + (wanted - current) * k;
 }
 
+/** The nearest the wheel brings the follow camera before it goes into first person, and the furthest it takes it out. */
+export const ZOOM_MIN = 1.2;
+export const ZOOM_MAX = 8;
+/** One notch of the wheel (100 pixels of scrolling) changes the distance by this much. */
+const ZOOM_NOTCH = 1.2;
+
+/** The camera distance after scrolling, down being out. Past the nearest is 0, first person; out of that starts at the nearest. */
+export function zoomBy(zoom: number, pixels: number): number {
+  if (!pixels) return zoom;
+  if (zoom === 0) return pixels > 0 ? ZOOM_MIN : 0;
+  const next = zoom * ZOOM_NOTCH ** (Math.max(-300, Math.min(300, pixels)) / 100);
+  if (next < ZOOM_MIN) return zoom > ZOOM_MIN * 1.001 ? ZOOM_MIN : 0; // it stops at the nearest once on the way in
+  return Math.min(ZOOM_MAX, next);
+}
+
 /**
  * How far behind the character the camera can go with a wall at `hit`: short of it by the clearance. Backed right up to a
  * wall it comes in closer still, never through it (the door of Silehard's bedroom, 0.2 m behind the player).

@@ -259,7 +259,7 @@ await overlay("hud-board", {
     prompt: "",
     labels: [],
     shipIcon: { ...shops.shipIcon(session.player)!, hull: 0.8, sail: 0.6, crew: 0.5 },
-    navigator: { yaw: 0.5, windAngle: 2, windSpeed: 11.5, speed: 7.4, speedRate: 12, cannonRange: 220, port: 1, starboard: 0.4, charge: 1, ships: [{ x: 150, z: 120, yaw: 2, dead: false }, { x: -100, z: 200, yaw: 0, dead: true }] },
+    navigator: { yaw: 0.5, windAngle: 2, windSpeed: 11.5, speed: 7.4, speedRate: 12, cannonRange: 220, port: 1, starboard: 0.4, bow: 1, stern: 0.6, charge: 1, ships: [{ x: 150, z: 120, yaw: 2, dead: false }, { x: -100, z: 200, yaw: 0, dead: true }] },
   },
 });
 await overlay("dialog", {

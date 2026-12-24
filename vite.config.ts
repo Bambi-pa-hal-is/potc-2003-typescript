@@ -72,25 +72,36 @@ function gameFiles(): Plugin {
         res.setHeader("Cache-Control", "no-store");
         ffmpeg.stdout.pipe(res);
       });
-      // The shirt images from tools/export-shirts.ts. They are made from a game texture, so like the game's own
-      // files they stay out of the repository and the build. Never cached, so a saved edit shows on the next F6.
-      server.middlewares.use("/shirts/", (req, res) => {
-        const name = path.basename(decodeURIComponent((req.url ?? "").split("?")[0]));
-        const file = path.join(import.meta.dirname, "shirts", name);
-        if (!name.endsWith(".png") || !existsSync(file)) {
-          res.statusCode = 404;
-          res.end();
-          return;
-        }
-        res.setHeader("Content-Type", "image/png");
-        res.setHeader("Cache-Control", "no-store");
-        createReadStream(file).pipe(res);
-      });
+      // Images made from the game's own files: the shirts (tools/export-shirts.ts) and the maps on M
+      // (tools/render-maps.ts). Like those files they stay out of the repository and the build. Never cached, so a saved
+      // edit shows on the next F6.
+      for (const folder of ["shirts", "maps"]) {
+        server.middlewares.use(`/${folder}/`, (req, res) => {
+          const name = path.basename(decodeURIComponent((req.url ?? "").split("?")[0]));
+          const file = path.join(import.meta.dirname, folder, name);
+          const type = { ".png": "image/png", ".webp": "image/webp", ".json": "application/json" }[path.extname(name)];
+          if (!type || !existsSync(file)) {
+            res.statusCode = 404;
+            res.end();
+            return;
+          }
+          res.setHeader("Content-Type", type);
+          res.setHeader("Cache-Control", "no-store");
+          createReadStream(file).pipe(res);
+        });
+      }
     },
   };
 }
 
 export default defineConfig({
   plugins: [gameFiles()],
-  server: { host: "127.0.0.1", port: 5180, strictPort: true },
+  // Without these Vite reads every page of every side-by-side session at start, and answers nothing until it is done.
+  optimizeDeps: { entries: ["index.html"] },
+  server: {
+    host: "127.0.0.1",
+    port: 5180,
+    strictPort: true,
+    watch: { ignored: ["sbs-sessions", "sbs-checkpoints", "shots", "maps", "dist"].map((d) => `${import.meta.dirname.replace(/\\/g, "/")}/${d}/**`) },
+  },
 });

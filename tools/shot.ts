@@ -77,10 +77,10 @@ await page.evaluate(() => {
 await page.waitForTimeout(600);
 await page.screenshot({ path: path.join(out, "03-turned.png") });
 
-await page.evaluate(() => (window as any).potc.toggleCamera());
+await page.evaluate(() => [1, 2, 3].forEach(() => (window as any).potc.zoomCamera(-300)));
 await page.waitForTimeout(500);
 await page.screenshot({ path: path.join(out, "04-first-person.png") });
-await page.evaluate(() => (window as any).potc.toggleCamera());
+await page.evaluate(() => (window as any).potc.zoomCamera(300));
 
 // Walk to the town gate and use it through the same path the E key takes.
 const door = await page.evaluate(async () => {

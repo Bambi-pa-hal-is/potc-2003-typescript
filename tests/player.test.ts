@@ -4,7 +4,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { parseGm } from "../src/formats/gm";
 import { parsePtc } from "../src/formats/ptc";
 import { config } from "../src/engine/config";
-import { cameraReach, followRadius, emptyInput, Player, type PlayerInput } from "../src/engine/player";
+import { cameraReach, followRadius, emptyInput, Player, zoomBy, ZOOM_MAX, ZOOM_MIN, type PlayerInput } from "../src/engine/player";
 import { WalkMesh } from "../src/engine/walkmesh";
 
 const GAME =
@@ -169,6 +169,17 @@ describe("the follow camera", () => {
   it("never goes through the wall behind the character", () => {
     expect(cameraReach(2, 0.25)).toBeCloseTo(1.75);
     for (const hit of [0.05, 0.2, 0.4, 0.6, 1]) expect(cameraReach(hit, 0.25)).toBeLessThan(hit);
+  });
+
+  it("zooms with the wheel, in to first person and out to a limit", () => {
+    expect(zoomBy(3, 100)).toBeCloseTo(3.6);
+    expect(zoomBy(3, -100)).toBeCloseTo(2.5);
+    let zoom = 3;
+    for (let i = 0; i < 50; i++) zoom = zoomBy(zoom, 100);
+    expect(zoom).toBe(ZOOM_MAX);
+    for (let i = 0; i < 50; i++) zoom = zoomBy(zoom, -100);
+    expect(zoom).toBe(0);
+    expect(zoomBy(zoom, 100)).toBe(ZOOM_MIN);
   });
 
   it("never quite snaps, however long the frame", () => {

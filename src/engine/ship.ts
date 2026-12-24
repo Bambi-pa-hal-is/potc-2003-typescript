@@ -1,3 +1,4 @@
+import type { GunPlaces, Side } from "./seabattle";
 import * as THREE from "three";
 import { addRiggingLabel, emptyRigging, ropeGeometry, vantGeometry } from "./rigging";
 import { collisionGeometry, getTexture, loadStaticModel, type Lighting } from "./assets";
@@ -71,6 +72,9 @@ function makeSail(corners: THREE.Vector3[], toShip: THREE.Matrix4, material: THR
   return { mesh, corners, belly, phase: Math.random() * 6, centre };
 }
 
+/** Ship.Cannons.Borts, by the name of its locators. */
+const BATTERY_GROUPS: Record<string, Side | undefined> = { cannonl: -1, cannonr: 1, cannonf: "bow", cannonb: "stern" };
+
 export class ShipModel {
   /** DECK_CAMERA traces only the path node, in ship-local coordinates. */
   deckPath: THREE.Mesh | null = null;
@@ -79,6 +83,8 @@ export class ShipModel {
   private readonly sails: Sail[] = [];
   /** Fire places in ship space. */
   readonly firePlaces: THREE.Vector3[] = [];
+  /** The guns, by the model's cannonl, cannonr, cannonf and cannonb locators, in ship space. */
+  readonly guns: GunPlaces = { [-1]: [], 1: [], bow: [], stern: [] };
   /** Each flag group's f1 to f4 locators in ship space: a pennant has no f4. */
   readonly flags: Record<string, THREE.Vector3>[] = [];
   /** Rope ends and shroud corners, gathered from every node. */
@@ -174,6 +180,8 @@ export class ShipModel {
         sailGroups.set(group, list);
       }
       if (group === "fireplace" || group === "fireplaces") this.firePlaces.push(position(label).applyMatrix4(toShip)); // ScanShipForFirePlaces
+      const battery = BATTERY_GROUPS[group];
+      if (battery) this.guns[battery].push(position(label).applyMatrix4(toShip));
       addRiggingLabel(this.rigging, label.name, position(label).applyMatrix4(toShip));
       if (/^flag[0-9]*$/.test(group) && /^f[1-4]$/i.test(label.name)) {
         const key = `${path}|${group}`;

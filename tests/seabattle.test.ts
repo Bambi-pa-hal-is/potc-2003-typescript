@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Helm, type ShipStats } from "../src/engine/sailing";
-import { aimAngle, Ball, CANNON_12, CHARGE_RULES, fightOrders, maxRange, ramShips, reloadTime, ROUND_SHOT, sail, Warship, type Charge, type ShipClass } from "../src/engine/seabattle";
+import { aimAngle, Ball, CANNON_12, CHARGE_RULES, fightOrders, fleeOrders, maxRange, ramShips, reloadTime, ROUND_SHOT, sail, Warship, type Charge, type ShipClass } from "../src/engine/seabattle";
 import * as THREE from "three";
 import { poseMapShip } from "../src/engine/mapscene";
 import { EncounterGenerator, fadeEncounter, MapDate, MapShip, rollNation, speedFromPercent, steerEncounter, type EncounterKind, type MapEncounter, type MapIsland } from "../src/engine/worldmap";
@@ -528,5 +528,75 @@ describe("the gunnery perks, as AICannon.c has them", () => {
     expect(maxRange(s.gun, s.shot)).toBeGreaterThan(plain * 1.2);
     const [ball] = s.fire(1, 300, () => 0.5);
     expect(ball.speed).toBeCloseTo(s.gun.speed * 1.15, 0);
+  });
+});
+
+describe("the bow and stern guns", () => {
+  const gun = (x: number, z: number, y = 2) => ({ x, y, z });
+  const armed = (x = 0, z = 0, yaw = 0) => {
+    const s = ship(x, z, yaw);
+    s.guns = { [-1]: [gun(-3, 0), gun(-3, 4)], 1: [gun(3, 0), gun(3, 4)], bow: [gun(-1, 8), gun(1, 8)], stern: [gun(-1, -9, 5), gun(0, -9, 5), gun(1, -9, 5)] };
+    return s;
+  };
+
+  it("are there and loaded only when the model has them", () => {
+    expect(ship().chargeRatio("bow")).toBe(0);
+    expect(ship().ready("bow")).toBe(false);
+    expect(armed().chargeRatio("bow")).toBe(1);
+    expect(armed().ready("stern")).toBe(true);
+  });
+
+  it("fire from their own places, ahead and astern", () => {
+    const s = armed(10, 20, Math.PI / 2); // sailing along x
+    const ahead = s.fire("bow", 100, steady);
+    expect(ahead).toHaveLength(2);
+    for (const b of ahead) {
+      expect(b.x).toBeCloseTo(18);
+      expect(Math.sin(b.yaw)).toBeCloseTo(1);
+    }
+    const astern = s.fire("stern", 100, steady);
+    expect(astern).toHaveLength(3);
+    for (const b of astern) expect(Math.sin(b.yaw)).toBeCloseTo(-1);
+  });
+
+  it("reload apart from the broadsides", () => {
+    const s = armed();
+    s.fire("bow", 100, steady);
+    expect([s.ready("bow"), s.ready("stern"), s.ready(1), s.ready(-1)]).toEqual([false, true, true, true]);
+    expect(s.chargeRatio("bow")).toBe(0);
+    s.reloading(s.reloadSeconds() / 2);
+    expect(s.chargeRatio("bow")).toBeCloseTo(0.5);
+    s.reloading(s.reloadSeconds());
+    expect(s.ready("bow")).toBe(true);
+  });
+
+  it("bear 15 degrees either side, broadsides 40, with gaps between", () => {
+    const s = armed();
+    const at = (degrees: number) => s.bears((degrees * Math.PI) / 180)?.side ?? null;
+    expect([0, 14, -14, 20, 49].map(at)).toEqual(["bow", "bow", "bow", null, null]);
+    expect([51, 90, 129, 131].map(at)).toEqual([1, 1, 1, null]);
+    expect([170, 180, -170, -90].map(at)).toEqual(["stern", "stern", "stern", -1]);
+  });
+
+  it("train no farther than their sector, and a high gun still comes down on the hull", () => {
+    expect(armed().fire("bow", 100, steady, 1)[0].yaw).toBeCloseTo((15 * Math.PI) / 180);
+    const [ball] = armed().fire("stern", 150, steady);
+    while (ball.z > -159) ball.step(0.01);
+    expect(ball.y).toBeGreaterThan(0);
+    expect(ball.y).toBeLessThan(5);
+  });
+
+  it("are used by a captain chasing, and by one fleeing", () => {
+    expect(fightOrders(armed(), armed(0, 250)).fire).toBe("bow");
+    expect(fleeOrders(armed(), armed(0, -200)).fire).toBe("stern");
+    expect(fightOrders(armed(), armed(0, 2000)).fire).toBeNull();
+  });
+
+  it("empty with the rest for a new charge", () => {
+    const s = armed();
+    s.changeCharge({ ...ROUND_SHOT });
+    expect(s.loaded.every((t) => t > 0)).toBe(true);
+    s.loadAll();
+    expect(s.ready("bow")).toBe(true);
   });
 });

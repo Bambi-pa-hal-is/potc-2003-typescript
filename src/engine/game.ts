@@ -17,7 +17,7 @@ import { BrowserStore, dumpObj, dumpTables, packOrder, QUEST_FLAGS, restoreObj, 
 import { ShipModel } from "./ship";
 import { FireEffects } from "./shipfire";
 import { Battery, cannonDamage, FORT_ABORDAGE, FORT_NORMAL } from "./fort";
-import { ramShips, Ball, BALL_TIME_SCALE, CANNON_12, fightOrders, fleeOrders, followOrders, maxRange, sail, Warship, type SeaPerks, type ShipClass, type Side } from "./seabattle";
+import { ramShips, SIDES, Ball, BALL_TIME_SCALE, CANNON_12, fightOrders, fleeOrders, followOrders, maxRange, sail, Warship, type Orders, type SeaPerks, type ShipClass } from "./seabattle";
 import { MapCompass, MapCounter } from "./mapcounter";
 import { Splashes } from "./splash";
 import { Rain } from "./rain";
@@ -39,9 +39,11 @@ import { EncounterGenerator, WarSmoke, fadeEncounter, fadeLocationLabels, island
 import { config } from "./config";
 import { DialogSession, type DialogLine } from "./dialog";
 import { loadGrass } from "./grass";
+import { indoors, islandKey, landing, nearest, nextDoors, WORLD, type LandMapState, type MapDoor } from "./landmap";
 import { liveModels, loadLocationTable, type LocationDef, type ModelSetup, type ReloadLink } from "./locations";
+import { currentObjective, type Objective } from "./objectives";
 import { isOnDuty, loadPeople, type PersonDef } from "./people";
-import { cameraReach, followRadius, emptyInput, Player, START_PITCH, type PlayerInput } from "./player";
+import { cameraReach, followRadius, emptyInput, Player, START_PITCH, zoomBy, ZOOM_MIN, type PlayerInput } from "./player";
 import { schemesFor, SoundSystem } from "./sound";
 import { loadShoreMap, type ShoreMap, Sea, SUN_GLOW_DISTANCE, SUN_GLOW_SIZE, WEATHER_ID } from "./sea";
 import {  compositeFragment, quadVertex, skyFragment, skyVertex } from "./shaders";
@@ -659,6 +661,8 @@ export class Game {
   shops: Shops | null = null;
   private shopOpening = false;
   private cameraGap = CAMERA_RADIUS;
+  /** How far back the player has the camera, by the wheel: 0 is first person. */
+  private cameraZoom = CAMERA_RADIUS;
   private weapon = 1;
   private bladeDrawn = false;
   private gunOut = false;
@@ -1096,9 +1100,10 @@ export class Game {
 
   /**
    * CreateWeatherEnvironment, which picks by the hour, SetNextWeather and whether there is a storm, then what it picked:
-   * the sky, sun, sea and wind, and which of the models' lighting to load.
+   * the sky, sun, sea and wind, and which of the models' lighting to load. Rain and lightning only come where there is sky: LoadLocation creates the
+   * weather for environment.weather alone, so not indoors. sky is the place being entered; null is under a roof or on the map.
    */
-  private async chooseWeather(storm: boolean): Promise<void> {
+  private async chooseWeather(storm: boolean, sky: { sea: boolean } | null): Promise<void> {
     const { session } = this;
     const { vm } = session;
     if (session.events) {
@@ -1125,8 +1130,8 @@ export class Game {
     const [x, y, z] = sunDirection(this.weather);
     this.lighting.sunDirection.set(x, y, -z);
     this.wind = { angle: this.weather.windAngle, speed: (this.weather.windMin + this.weather.windMax) / 2 };
-    this.setRain();
-    await this.setLightning(preset);
+    this.setRain(sky);
+    await this.setLightning(sky ? preset : undefined);
   }
 
   /**
@@ -1298,7 +1303,6 @@ export class Game {
   private seaHud(): Pick<HudView, "navigator" | "shipIcon" | "fleet"> {
     const { flagship, helm, shops } = this;
     if (!flagship || !helm || !shops || this.loading) return {};
-    const loaded = (i: 0 | 1) => 1 - Math.min(1, flagship.loaded[i] / flagship.reloadSeconds());
     const charge = { balls: 2, grapes: 3, knippels: 0, bombs: 1 }[flagship.charge.name.toLowerCase()] ?? 2; // GetCurrentCharge
     const icon = shops.shipIcon(this.session.player);
     return {
@@ -1309,8 +1313,10 @@ export class Game {
         speed: helm.speed,
         speedRate: helm.stats.speedRate,
         cannonRange: maxRange(flagship.gun, flagship.charge),
-        port: loaded(0),
-        starboard: loaded(1),
+        port: flagship.chargeRatio(-1),
+        starboard: flagship.chargeRatio(1),
+        bow: flagship.chargeRatio("bow"),
+        stern: flagship.chargeRatio("stern"),
         charge,
         ships: this.enemies.map(({ war }) => ({ x: war.helm.x - helm.x, z: war.helm.z - helm.z, yaw: war.helm.yaw, dead: war.sinking })),
       },
@@ -1463,7 +1469,7 @@ export class Game {
     const quest = this.questFoes(shops, island?.id ?? null, groups).filter((q) => !foes.some((f) => f.captain === q.captain));
     if (quest.length) foes = [...foes.filter((f) => f.captain), ...quest];
     foes = [...foes, ...this.companionFoes(shops)];
-    await this.chooseWeather(storm);
+    await this.chooseWeather(storm, { sea: true });
     const lighting = this.lightingName;
     const base = island ? `RESOURCE/MODELS/${island.folder}` : "";
     const [land, seabed, locatorFile, ship, foeModels, mapIslands, shoreMap] = await Promise.all([
@@ -1562,6 +1568,7 @@ export class Game {
     this.flagship.rigHeight = ship.height;
     this.flagship.rigWidth = ship.width;
     this.flagship.firePlaces = ship.firePlaces;
+    this.flagship.guns = ship.guns;
     // Drawn after the sea, in the level's mirrored frame there, as the splashes are.
     if (!this.afterSeaWorld.parent) {
       this.afterSeaWorld.scale.z = -1;
@@ -1599,6 +1606,7 @@ export class Game {
       war.rigHeight = rigHeight;
       war.rigWidth = width;
       war.firePlaces = model.firePlaces;
+      war.guns = model.guns;
       war.sinking = !!foe.sinking; // ShipDead with KILL_BY_ABORDAGE: she goes down once the prize is left
       const fights = !foe.friend && (!foe.group || shops.isEnemy(captain, foe.group));
       h.sail = foe.friend ? 1 : foe.sinking || !fights ? 0 : 1;
@@ -2444,8 +2452,7 @@ export class Game {
       case "ability":
         vm.call("ActivateCharacterPerk", [player, order.id]);
         if (order.id === "ImmediateReload") {
-          flagship.loaded[0] = 0;
-          flagship.loaded[1] = 0;
+          flagship.loadAll();
         } else if (order.id === "Turn180") {
           vm.call("Ship_Turn180", [player]);
           this.turnLeft = Math.PI;
@@ -2481,14 +2488,15 @@ export class Game {
   }
 
   /** WhrCreateRainEnvironment fills the rain parameters from the active weather. */
-  private setRain(): void {
+  private setRain(sky: { sea: boolean } | null): void {
     this.rain?.dispose();
     this.rain = null;
+    if (!sky) return;
     const rain = this.session.vm.globals.get("rain") as Obj | undefined;
     const drops = Math.min(MAX_RAIN_DROPS, toNumber(rain?.get("NumDrops") ?? 0));
-    if (!rain || drops <= 0 || this.mapShip) return;
+    if (!rain || drops <= 0) return;
     const n = (key: string, fallback = 0) => rain.has(key) ? toNumber(rain.get(key)) : fallback;
-    const atSea = this.location?.hasSea;
+    const atSea = sky.sea;
     this.rain = new Rain({
       drops, radius: n("Radius", 30), height: Math.max(1, n("Height", 30)), speed: n("Speed", 18),
       length: n("DropLength", 2.12), color: n("Color", 0x494949) & 0xffffff,
@@ -2624,9 +2632,7 @@ export class Game {
       return;
     }
     if (this.flagship) this.saveShip(this.flagship, this.session.player);
-    await this.chooseWeather(false);
-    this.rain?.dispose();
-    this.rain = null;
+    await this.chooseWeather(false, null);
     this.storms = [];
     this.helm = null;
     this.flagship = null;
@@ -2863,15 +2869,15 @@ export class Game {
       // Who she fights: the group her task names while any of it floats, as two encounters met in battle do, else the player once hostile.
       const target = enemy.friend ? this.hostileNear(war) : this.groupFoe(enemy) ?? (enemy.hostile ? flagship : null);
       if (target && !war.helm.sail) war.helm.sail = 1;
-      let orders: { rudder: number; fire: Side | null; distance: number } = !target
-        ? { rudder: 0, fire: null, distance: 0 }
+      let orders: Orders = !target
+        ? { rudder: 0, fire: null, turn: 0, distance: 0 }
         : enemy.captain.get("Ship.Mode") === "Trade" && !enemy.friend
           ? fleeOrders(war, target)
           : fightOrders(war, target);
       if (enemy.friend && !target) {
         const follow = followOrders(war, flagship, enemy.slot ?? 0);
         war.helm.sail = follow.sail;
-        orders = { rudder: follow.rudder, fire: null, distance: 0 };
+        orders = { rudder: follow.rudder, fire: null, turn: 0, distance: 0 };
       }
       const before = { x: h.x, z: h.z };
       sail(war, this.keepOffShore(enemy, orders.rudder, dt), dt, this.wind);
@@ -2879,7 +2885,7 @@ export class Game {
         h.x = before.x;
         h.z = before.z;
       }
-      if (orders.fire !== null) this.enemyFire(enemy, orders.fire, orders.distance);
+      this.enemyFire(enemy, orders);
       const ride = sea ? rideWaves(sea.waves, h.x, h.z, h.yaw, war.type.length * 2, war.type.beam * 2) : { y: 0, pitch: 0, roll: 0 };
       model.group.position.set(h.x, ride.y, h.z);
       model.group.rotation.set(ride.pitch, h.yaw, ride.roll, "YXZ");
@@ -3466,29 +3472,38 @@ export class Game {
   private playerFire(flagship: Warship): void {
     const shops = this.shops;
     if (!shops) return;
-    const live = this.enemies.filter((e) => e.hostile && !e.war.sinking);
-    live.sort((a, b) => flagship.bearing(a.war.helm.x, a.war.helm.z).distance - flagship.bearing(b.war.helm.x, b.war.helm.z).distance);
-    const target = live[0]?.war.helm;
-    // With no target the guns bear the way the camera looks, at full range.
-    const lookX = flagship.helm.x + Math.sin(this.seaYaw) * 100;
-    const lookZ = flagship.helm.z + Math.cos(this.seaYaw) * 100;
-    const aim = flagship.bearing(target?.x ?? lookX, target?.z ?? lookZ);
-    const side: Side = aim.side;
-    if (!flagship.ready(side)) {
-      const message = "The guns on that side are still loading.";
+    const say = (message: string) => {
       if (!this.log.lines.some((line) => line.text === message)) this.showMessage(message);
-      return;
+    };
+    if (SIDES.every((s) => !flagship.gunCount(s))) return say("This ship carries no guns.");
+    // AIShipCameraController: the battery the camera looks over is the one that fires.
+    const looking = flagship.bears(this.seaYaw);
+    if (!looking) return say("No guns bear that way.");
+    const { side } = looking;
+    if (!flagship.ready(side)) return say("The guns on that side are still loading.");
+    const count = flagship.gunCount(side);
+    // The gunners lay on the nearest enemy in reach of that battery; with none, along the camera at full range.
+    const range = maxRange(flagship.gun, flagship.shot);
+    const { helm } = flagship;
+    let turn = looking.turn;
+    let distance = range;
+    for (const { war, hostile } of this.enemies) {
+      if (!hostile || war.sinking) continue;
+      const away = Math.hypot(war.helm.x - helm.x, war.helm.z - helm.z);
+      const at = flagship.bears(Math.atan2(war.helm.x - helm.x, war.helm.z - helm.z));
+      if (at?.side !== side || away >= distance) continue;
+      turn = at.turn;
+      distance = away;
     }
-    const count = flagship.type.broadside;
-    if (!count) return this.showMessage("This ship carries no guns.");
     const { player } = this.session;
     if (shops.shotAboard(player, flagship.charge) < count) return this.showMessage(`Not enough ${this.convertString(flagship.charge.name)} in the hold.`);
     shops.spendShot(player, flagship.charge, count);
-    this.launch(flagship.fire(side, target ? aim.distance : maxRange(flagship.gun, flagship.charge)));
+    this.launch(flagship.fire(side, distance, Math.random, turn));
   }
 
   /** Ship_CheckSituation before each broadside: a new charge means reloading first, and an empty hold means no fire. */
-  private enemyFire(enemy: SeaEnemy, side: Side, distance: number): void {
+  private enemyFire(enemy: SeaEnemy, { fire: side, turn, distance }: Orders): void {
+    if (side === null) return;
     const { shops } = this;
     const { war, captain } = enemy;
     if (!shops) return;
@@ -3499,8 +3514,8 @@ export class Game {
       war.changeCharge(charge);
       return;
     }
-    shops.spendShot(captain, charge, war.type.broadside);
-    this.launch(war.fire(side, distance));
+    shops.spendShot(captain, charge, war.gunCount(side));
+    this.launch(war.fire(side, distance, Math.random, turn));
   }
 
   /** The battle interface's charge icons: keys 1 to 4 at sea. */
@@ -5197,7 +5212,7 @@ export class Game {
     this.passLocationTime();
     const locked = def.attrs.str("lockWeather");
     if (locked) this.session.vm.entry("SetNextWeather", [locked]);
-    await this.chooseWeather(false);
+    await this.chooseWeather(false, def.outdoors ? { sea: def.hasSea } : null);
     this.helm = null;
     this.mapShip = null;
     this.flagship = null;
@@ -5231,7 +5246,7 @@ export class Game {
 
     this.clearLevel();
     this.shoreMap = shoreMap;
-    this.cameraGap = CAMERA_RADIUS; // BornCamera
+    this.cameraGap = this.cameraZoom || ZOOM_MIN; // BornCamera
     if (back) this.level.add(back.group); // scenery past the glass, which nobody can reach
     models.forEach((model, i) => {
       if (!model) return;
@@ -6038,6 +6053,112 @@ export class Game {
     return this.table.get(link.go.toLowerCase())?.attrs.str("id.label") ?? link.go;
   }
 
+  private worldIslands: MapIsland[] = [];
+
+  /** Before the map on M opens: the islands' names and places. */
+  async readyLandMap(): Promise<void> {
+    this.worldIslands = (await this.shops?.mapIslands()) ?? [];
+  }
+
+  /** Walking about somewhere, where M shows the place's own map. */
+  get onFoot(): boolean {
+    return !!this.location && !this.helm && !this.mapShip;
+  }
+
+  /** The place, the player and the story's next step, for the map on M. Null between two places. */
+  landMap(): LandMapState | null {
+    if (!this.location || !this.onFoot || this.loading) return null;
+    const { pos, viewYaw } = this.player;
+    const objective = this.objective();
+    const who = objective.who?.toLowerCase();
+    const person = who ? this.people.find((p) => !p.dead && p.sheet?.get("id").toLowerCase() === who) : undefined;
+    return { id: this.location.id, x: pos.x, z: pos.z, yaw: viewYaw, objective, goal: person ? { x: person.pos.x, z: person.pos.z } : null };
+  }
+
+  private objective(): Objective {
+    const { session } = this;
+    const sheet = (id: string) => {
+      const index = toNumber(session.vm.call("GetCharacterIndex", [id])); // the first of that id, as the scripts find them
+      return index >= 0 ? session.characterAt(index) : null;
+    };
+    return currentObjective({
+      player: session.player,
+      here: this.location?.id ?? "",
+      locationOf: (id) => sheet(id)?.get("location") ?? "",
+      dead: (id) => {
+        const hp = sheet(id)?.get("chr_ai.hp");
+        return !!hp && Number(hp) <= 0;
+      },
+      door: (from, to) => this.mapDoors(from).some((d) => d.open && d.go.toLowerCase() === to.toLowerCase()),
+    });
+  }
+
+  /** The map one step out from a map: a room's street, a street's island, the world. Null, there is none. */
+  mapParent(id: string): string | null {
+    if (id === WORLD) return null;
+    if (id.startsWith(islandKey(""))) return WORLD;
+    const inside = (at: string) => indoors(this.table.get(at.toLowerCase())?.modelsPath ?? "");
+    const outside = inside(id) ? nearest((at) => this.mapDoors(at), id, (at) => (inside(at) ? null : at)) : null;
+    if (outside) return outside;
+    const coast = landing((at) => this.mapDoors(at), id);
+    return coast ? islandKey(coast.island) : WORLD;
+  }
+
+  /** What to take on a map to get on with the story: the first doors on the way, or the landing place or island it goes on at. */
+  mapRoute(id: string): MapDoor[] {
+    const { to } = this.objective();
+    const far = id === WORLD || id.startsWith(islandKey(""));
+    return far ? this.mapDoors(id).filter((d) => d.name === this.mapSpot(id, to)) : nextDoors((at) => this.mapDoors(at), id, to);
+  }
+
+  /** The mark on an island's or the world's map that a place, or `sea|Island`, lies behind. */
+  private mapSpot(map: string, place: string): string | null {
+    const [sea, waters] = place.split("|");
+    const coast = sea === "sea" ? { island: waters, at: "" } : landing((at) => this.mapDoors(at), place);
+    if (!coast) return null;
+    const island = this.shops?.island(coast.island);
+    if (!island) return null;
+    if (map === WORLD) return island.id;
+    if (map.toLowerCase() !== islandKey(island.id).toLowerCase()) return null;
+    return island.reloads.find((r) => r.go.toLowerCase() === coast.at.toLowerCase())?.name ?? null;
+  }
+
+  /** The mark the player is behind, on an island's or the world's map. */
+  mapHere(id: string): string | null {
+    return this.location && (id === WORLD || id.startsWith(islandKey(""))) ? this.mapSpot(id, this.location.id) : null;
+  }
+
+  placeName(id: string): string {
+    if (id === WORLD) return "Caribbean";
+    if (id.startsWith(islandKey(""))) {
+      const island = id.slice(islandKey("").length).toLowerCase();
+      return this.worldIslands.find((i) => i.id.toLowerCase() === island)?.label || island;
+    }
+    return this.table.get(id.toLowerCase())?.attrs.str("id.label")?.replace(/\.$/, "") ?? id.replace(/_/g, " ");
+  }
+
+  /** Every way out of a place, as the story has them now. */
+  mapDoors(id: string): MapDoor[] {
+    if (id === WORLD) return this.worldIslands.map((i) => ({ name: i.id, go: islandKey(i.id), label: i.label, open: true, sea: false, radius: i.radius }));
+    if (id.startsWith(islandKey(""))) {
+      const island = this.shops?.island(id.slice(islandKey("").length));
+      return (island?.reloads ?? [])
+        .filter((r) => this.table.has(r.go.toLowerCase()))
+        .map((r) => ({ name: r.name, go: r.go, label: r.label, open: true, sea: false }));
+    }
+    const doors: MapDoor[] = [];
+    for (const entry of storyLocation(this.session, id)?.path("reload", false)?.children.values() ?? []) {
+      const name = entry.get("name");
+      const go = entry.get("go");
+      if (!name || !go) continue;
+      const sea = !!this.shops?.island(go);
+      if (!sea && !this.table.has(go.toLowerCase())) continue;
+      const label = this.doorLabel({ name, go, emerge: "", label: entry.get("label") || go, radius: 1 }).replace(/\.$/, "");
+      doors.push({ name, go, sea, open: doorOpen(this.session, id, name), label: sea ? "Sea" : label.toLowerCase() === go.toLowerCase() ? this.placeName(go) : label });
+    }
+    return doors;
+  }
+
   showMessage(text: string, eternal = false): void {
     this.status.message = text;
     this.messageTimer = 3;
@@ -6123,25 +6244,29 @@ export class Game {
     this.character?.setSkin(painted);
   }
 
-  /** Tab: on foot the first-person view, at sea SeaCameras_Switch between the ship camera and the deck camera. */
+  /** Tab at sea: SeaCameras_Switch between the ship camera and the deck camera. */
   toggleCamera(): void {
-    if (this.helm) {
-      if (this.scope) return; // bCanSwitchCameras is off while the glass is up
-      this.deckWalk = 0;
-      if (this.deckView) {
-        this.deckView = null;
-        return;
-      }
-      const ship = this.shipModel;
-      if (!ship?.deckPath) return;
-      const { x, z } = ship.deckStart ?? { x: 0, z: 0 };
-      const floor = this.deckFloor(ship.deckPath, x, z);
-      if (floor === null) return;
-      const eyeHeight = ship.deckStart ? THREE.MathUtils.clamp(ship.deckStart.y - floor, 0.5, 2) : DECK_EYE_HEIGHT;
-      this.deckView = { x, z, floor, eyeHeight, yaw: 0, pitch: 0, jump: 0, velocity: 0 };
+    if (!this.helm || this.scope) return; // bCanSwitchCameras is off while the glass is up
+    this.deckWalk = 0;
+    if (this.deckView) {
+      this.deckView = null;
       return;
     }
-    this.player.firstPerson = !this.player.firstPerson;
+    const ship = this.shipModel;
+    if (!ship?.deckPath) return;
+    const { x, z } = ship.deckStart ?? { x: 0, z: 0 };
+    const floor = this.deckFloor(ship.deckPath, x, z);
+    if (floor === null) return;
+    const eyeHeight = ship.deckStart ? THREE.MathUtils.clamp(ship.deckStart.y - floor, 0.5, 2) : DECK_EYE_HEIGHT;
+    this.deckView = { x, z, floor, eyeHeight, yaw: 0, pitch: 0, jump: 0, velocity: 0 };
+  }
+
+  /** The wheel on foot: the camera nearer or further, and all the way in first person. */
+  zoomCamera(pixels: number): void {
+    if (!this.onFoot) return;
+    this.cameraZoom = zoomBy(this.cameraZoom, pixels);
+    this.player.firstPerson = this.cameraZoom === 0;
+    if (this.player.firstPerson) this.cameraGap = ZOOM_MIN; // where it comes back out from
   }
 
   /** The mouse buttons, which walk the deck camera forward and back while they are held. */
@@ -6480,8 +6605,8 @@ export class Game {
     const origin = target.clone();
     const direction = look.clone().multiplyScalar(-1);
     this.raycaster.set(origin, direction);
-    this.raycaster.far = CAMERA_RADIUS + CAMERA_CLEARANCE;
-    let distance = CAMERA_RADIUS;
+    this.raycaster.far = this.cameraZoom + CAMERA_CLEARANCE;
+    let distance = this.cameraZoom;
     for (const collider of this.colliders) {
       const hit = this.raycaster.intersectObject(collider, false)[0];
       if (hit) distance = Math.min(distance, cameraReach(hit.distance, CAMERA_CLEARANCE));

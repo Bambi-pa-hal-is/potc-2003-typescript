@@ -204,9 +204,11 @@ export interface NavigatorView {
   speed: number;
   speedRate: number;
   cannonRange: number;
-  /** ChargeRatio of each broadside: 1 is loaded. */
+  /** ChargeRatio of each battery: 1 is loaded. */
   port: number;
   starboard: number;
+  bow: number;
+  stern: number;
   /** A picture of small_cannons.tga, from GetCurrentCharge. */
   charge: number;
   /** Other ships, already relative to the player: metres east and north, and their yaw. */
@@ -863,7 +865,7 @@ export class UiRenderer<T = unknown> {
     }
   }
 
-  private stringCollection(n: UiNode): void {
+  private stringCollection(n: UiNode, ui: XInterface): void {
     for (const line of n.values("string")) {
       const key = line.split(",")[0].trim();
       const [x, y] = numbers(field(line, "pos"));
@@ -873,6 +875,14 @@ export class UiRenderer<T = unknown> {
       const [px, py] = placeRect([x, y, x, y]);
       const flags = state.toUpperCase();
       this.text(field(line, "font") ?? "interface_normal", this.convert(key), px, py, color, flags.includes("C") ? 2 : flags.includes("R") ? 1 : 0, scale);
+    }
+    for (const s of n.added?.values() ?? []) {
+      const [px, py] = placeRect([s.x, s.y, s.x, s.y]);
+      const line = ui.root.get(`strings.${s.name}`);
+      const font = this.font(s.font);
+      const wide = font && s.width ? textWidth(font, line, s.scale) : 0; // one too long for its place is drawn smaller
+      const color = [24, 16, 8, 0].map((shift) => (s.color >>> shift) & 255);
+      this.text(s.font, line, px, py, color, s.align, wide > s.width ? (s.scale * s.width) / wide : s.scale);
     }
   }
 
@@ -901,13 +911,13 @@ export class UiRenderer<T = unknown> {
     const scale = Number(n.value("fontscale") ?? 1);
     const centred = (n.value("alignment") ?? "").toLowerCase() === "center";
     const x = l + Number(n.value("leftoffset") ?? 0);
-    // My guess: the first row starts 16 above the box, level with the icons perks.ini places there.
-    const top = t - Number(n.value("rowrise") ?? 16);
+    // xi_formttext.cpp: the text starts at the box, and the light behind a row upOffset above its text.
+    const up = Number(n.value("upoffset") ?? 0);
     for (let i = 0; i < ui.listRows(n) && list.first + i < list.groups.length; i++) {
       const group = list.first + i;
-      const y = top + i * space;
+      const y = t - up + i * space;
       if (group === list.sel && ui.current === n.name) this.bigButton([l, y, r, y + space]);
-      this.text(fontName, list.groups[group], centred ? (l + r) / 2 : x, y + Number(n.value("upoffset") ?? 0), color, centred ? 2 : 0, scale);
+      this.text(fontName, list.groups[group], centred ? (l + r) / 2 : x, y + up, color, centred ? 2 : 0, scale);
     }
   }
 
@@ -938,8 +948,16 @@ export class UiRenderer<T = unknown> {
   /** The row of a text list under a canvas point, or -1. */
   textRowAt(n: UiNode, y: number, canvasX: number): number {
     const [, ay] = this.toArea(canvasX, y);
-    const top = this.place(n)[1] - AREA_Y;
+    const top = this.place(n)[1] - AREA_Y - Number(n.value("upoffset") ?? 0);
     return Math.floor((ay - top) / Number(n.value("linespace") ?? 32));
+  }
+
+  /** Where on a scroller's track a canvas point is, 0 to 1, with the roller's middle under it. */
+  scrollerAt(n: UiNode, x: number, y: number): number {
+    const [, ay] = this.toArea(x, y);
+    const [, t, , b] = this.place(n);
+    const height = Number(n.value("rollerheight") ?? 21);
+    return Math.max(0, Math.min(1, (ay + AREA_Y - t - height / 2) / (b - t - height)));
   }
 
   /** CXI_CONTEXTHELP: a framed line saying what the current node does. */
@@ -1009,7 +1027,7 @@ export class UiRenderer<T = unknown> {
         this.collection(n);
         break;
       case "STRINGCOLLECTION":
-        this.stringCollection(n);
+        this.stringCollection(n, ui);
         break;
       case "BUTTON":
         if (n.value("videotexture")) this.skillPointer(n);
@@ -1064,7 +1082,7 @@ export class UiRenderer<T = unknown> {
     const [ax, ay] = this.toArea(x, y);
     for (let i = ui.nodes.length - 1; i >= 0; i--) {
       const n = ui.nodes[i];
-      if (!n.use || !n.selectable || !n.value("command") || ui.hiddenByGrid(n)) continue;
+      if (!n.use || !n.selectable || !n.value("command") || ui.hiddenByGrid(n) || !ui.reachable(n)) continue;
       if (n.kind === "FOURIMAGES") {
         if (this.fourSlotAt(n, x, y) >= 0) return n;
         continue;
@@ -1075,7 +1093,8 @@ export class UiRenderer<T = unknown> {
       }
       if (!n.value("position")) continue;
       const [l, t, r, b] = this.place(n).map((v, j) => v - (j % 2 ? AREA_Y : AREA_X));
-      if (ax >= l && ax <= r && ay >= t && ay <= b) return n;
+      const up = ui.textList(n.name) ? Number(n.value("upoffset") ?? 0) : 0; // its first row starts above the box
+      if (ax >= l && ax <= r && ay >= t - up && ay <= b) return n;
     }
     return null;
   }
@@ -1436,6 +1455,8 @@ export class UiRenderer<T = unknown> {
       };
       arc(215, 325, n.port); // leftChargeBegAngle, leftChargeEndAngle
       arc(145, 35, n.starboard);
+      arc(335, 385, n.bow); // forwardChargeBegAngle, forwardChargeEndAngle
+      arc(205, 155, n.stern);
     }
     this.turned("battle_interface\\wind_pointer.tga", cx, cy, NAV_WIND_WIDTH, NAV_WIND_HEIGHT, n.windAngle - n.yaw, sx, sy);
     const scale = 0.75; // fontScale

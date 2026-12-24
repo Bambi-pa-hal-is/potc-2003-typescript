@@ -36,6 +36,8 @@ const steps: Step[] = [
   { name: "Taking a fort", command: "npx tsx tools/fort-test.ts --show", browser: true },
   { name: "Land encounters", command: "npx tsx tools/fantom-test.ts --show", browser: true },
   { name: "A battle met on the map", command: "npx tsx tools/battle-test.ts --show", browser: true },
+  { name: "The bow and stern guns", command: "npx tsx tools/guns-test.ts shots --show", browser: true },
+  { name: "Rain stays outdoors", command: "npx tsx tools/rain-test.ts --show", browser: true },
   { name: "The command menus", command: "npx tsx tools/command-test.ts shots --show", browser: true },
   { name: "The abilities screen", command: "npx tsx tools/abilities-test.ts shots --show", browser: true },
   { name: "The main quest walk", command: "npx tsx tools/walkthrough-test.ts shots --show", browser: true },

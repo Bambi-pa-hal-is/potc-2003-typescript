@@ -2,6 +2,7 @@ node_modules/
 dist/
 shots/
 shirts/
+maps/
 coverage/
 playwright-report/
 test-results/

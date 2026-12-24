@@ -10,6 +10,7 @@ import { Obj, toNumber, toText, type Value, type Vm } from "../script/vm";
 const MSG_INTERFACE_INIT = 45010;
 const MSG_INTERFACE_MSG_TO_NODE = 45045;
 const MSG_INTERFACE_SET_SCROLLER = 45034;
+const MSG_INTERFACE_LOCK_NODE = 45046;
 
 export class IniFile {
   readonly sections = new Map<string, [string, string][]>();
@@ -55,6 +56,8 @@ export interface UiNode {
   label?: string;
   /** A script moved it: message 0 to the node. */
   rect?: [number, number, number, number];
+  /** STRINGCOLLECTION: the lines a script put in, by name. */
+  added?: Map<string, UiString & { width: number }>;
   /** The node's own value, or the default for its kind from defaultnode.ini. */
   value(key: string): string | undefined;
   values(key: string): string[];
@@ -175,6 +178,8 @@ export class XInterface {
   private readonly lists = new Map<string, TextList>();
   /** Where a SCROLLER's roller stands, 0 to 1, from MSG_INTERFACE_SET_SCROLLER. */
   readonly scrollers = new Map<string, number>();
+  /** MSG_INTERFACE_LOCK_NODE: while a box is up over a screen, only its nodes answer the mouse. */
+  private locked: Set<string> | null = null;
   private helpOverride = "";
   /** quests_texts.txt. */
   questTexts = new Map<string, QuestText>();
@@ -211,6 +216,7 @@ export class XInterface {
     this.gridFirst.clear();
     this.lists.clear();
     this.scrollers.clear();
+    this.locked = null;
     this.helpOverride = ""; // ShowHelpString's line belonged to the last screen
     this.nodes = [];
     this.strings.clear();
@@ -264,12 +270,36 @@ export class XInterface {
       const answer = this.onMessage(code, args);
       if (answer !== undefined) return answer;
       if (code === MSG_INTERFACE_INIT) this.load(text(args[3]));
+      if (code === MSG_INTERFACE_LOCK_NODE) {
+        const how = toNumber(args[3]);
+        if (how === 0) this.locked = null;
+        else {
+          if (how === 1 || !this.locked) this.locked = new Set();
+          this.locked.add(text(args[4]).toLowerCase());
+        }
+      }
       if (code === MSG_INTERFACE_SET_SCROLLER) this.scrollers.set(text(args[3]).toLowerCase(), toNumber(args[4]));
       if (code === this.vm.defines.get("msg_interface_init_qtext_show")) this.showQuest(args[4] as Obj, toNumber(args[5]));
       // Message 0 to the help node puts its text back after ShowHelpString.
       if (code === MSG_INTERFACE_MSG_TO_NODE && text(args[3]).toLowerCase() === "contexthelp") this.helpOverride = "";
       else if (code === MSG_INTERFACE_MSG_TO_NODE && toNumber(args[4]) === 0 && args.length === 6 && this.node(text(args[3]))?.kind === "TEXTBUTTON") {
         this.node(text(args[3]))!.label = text(args[5]);
+      }
+      // Message 0 to a string collection adds a line, or changes the one of that name.
+      else if (code === MSG_INTERFACE_MSG_TO_NODE && toNumber(args[4]) === 0 && args.length >= 15 && this.node(text(args[3]))?.kind === "STRINGCOLLECTION") {
+        const name = text(args[5]);
+        (this.node(text(args[3]))!.added ??= new Map()).set(name.toLowerCase(), {
+          name,
+          font: text(args[7]),
+          x: toNumber(args[8]),
+          y: toNumber(args[9]),
+          color: toNumber(args[10]),
+          align: toNumber(args[12]),
+          scale: toNumber(args[14]),
+          width: toNumber(args[15] ?? 0),
+          enabled: true,
+        });
+        this.root.set(`strings.${name}`, text(args[6]));
       }
       // Message 0 with a rectangle moves a node, as the skill screen moves its pointer to the chosen row.
       else if (code === MSG_INTERFACE_MSG_TO_NODE && toNumber(args[4]) === 0 && args.length >= 9 && this.node(text(args[3]))) {
@@ -516,9 +546,8 @@ export class XInterface {
     const rows = this.listRows(n);
     if (message === 0) list.groups.push(toText(arg ?? ""));
     else if (message === 2) {
-      list.first = Math.round(toNumber(arg ?? 0) * Math.max(0, list.groups.length - rows));
-      list.sel = Math.max(list.first, Math.min(list.first + rows - 1, list.sel));
-      this.textListChanged(n, list);
+      // xi_formttext.cpp: the scroller goes through the rows, and the view follows the chosen one.
+      this.chooseGroup(n, list, Math.floor(toNumber(arg ?? 0) * list.groups.length + 1e-6));
     } else if (arg instanceof Obj) {
       // The groups in view, each with the top of its row: the script counts them to place its icons.
       const space = Number(n.value("linespace") ?? 32);
@@ -528,10 +557,43 @@ export class XInterface {
   }
 
   private textListChanged(n: UiNode, list: TextList): void {
-    const span = Math.max(0, list.groups.length - this.listRows(n));
-    list.first = Math.max(0, Math.min(span, list.first));
     this.fire("evntUpdateFormtText", [n.name, list.first, 0]);
-    this.fire("SetScrollerPos", [n.name, span ? list.first / span : 0]);
+    this.fire("SetScrollerPos", [n.name, list.groups.length > 1 ? list.sel / (list.groups.length - 1) : 0]);
+  }
+
+  /** Chooses a row, and brings it into view. */
+  private chooseGroup(n: UiNode, list: TextList, row: number): void {
+    const rows = this.listRows(n);
+    list.sel = Math.max(0, Math.min(list.groups.length - 1, row));
+    if (list.sel < list.first) list.first = list.sel;
+    else if (list.sel >= list.first + rows) list.first = list.sel - rows + 1;
+    this.textListChanged(n, list);
+  }
+
+  /** Whether the mouse can reach a node, or a box over the screen keeps it off. */
+  reachable(n: UiNode): boolean {
+    return !this.locked || this.locked.has(n.name.toLowerCase());
+  }
+
+  /** The mouse over a row of a text list chooses it, as in the original. */
+  hoverTextList(node: string, row: number): void {
+    const n = this.node(node);
+    const list = this.lists.get(node.toLowerCase());
+    if (!n || !list || row < 0 || row >= this.listRows(n) || list.first + row >= list.groups.length) return;
+    this.select(node);
+    if (list.first + row !== list.sel) this.chooseGroup(n, list, list.first + row);
+  }
+
+  /** The wheel, which the original has no use for: the rows move and the one under the mouse stays chosen. */
+  wheelTextList(node: string, by: number): void {
+    const n = this.node(node);
+    const list = this.lists.get(node.toLowerCase());
+    if (!n || !list) return;
+    const first = Math.max(0, Math.min(list.groups.length - this.listRows(n), list.first + by));
+    if (first === list.first) return;
+    list.sel += first - list.first;
+    list.first = first;
+    this.textListChanged(n, list);
   }
 
   private stepTextList(n: UiNode, command: string): boolean {
@@ -544,24 +606,24 @@ export class XInterface {
     const rows = this.listRows(n);
     const by = { upstep: -1, downstep: 1, speedup: -rows, speeddown: rows }[command];
     if (!by) return false;
-    list.sel = Math.max(0, Math.min(list.groups.length - 1, list.sel + by));
-    if (list.sel < list.first) list.first = list.sel;
-    else if (list.sel >= list.first + rows) list.first = list.sel - rows + 1;
-    this.textListChanged(n, list);
+    this.chooseGroup(n, list, list.sel + by);
     return true;
   }
 
   /** A click on a row of a text list: it is chosen and activated. */
   clickTextList(node: string, row: number): void {
     const list = this.lists.get(node.toLowerCase());
-    if (!list || row < 0 || list.first + row >= list.groups.length) return;
-    list.sel = list.first + row;
+    const n = this.node(node);
+    if (!n || !list || row < 0 || row >= this.listRows(n) || list.first + row >= list.groups.length) return;
+    this.hoverTextList(node, row);
     this.command(node, "click");
   }
 
   /** A click on a scroller's track: the script is told where, and scrolls its list. */
-  clickScroller(fraction: number): void {
-    this.fire("ScrollPosChange", [Math.max(0, Math.min(1, fraction))]);
+  clickScroller(node: string, fraction: number): void {
+    const at = Math.max(0, Math.min(1, fraction));
+    this.fire("ScrollPosChange", [at]);
+    this.scrollers.set(node.toLowerCase(), at); // the roller stays under the mouse, between rows too
   }
 
   /** A click on a row of the quest list. */

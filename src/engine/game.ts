@@ -11,11 +11,13 @@ import { bodyOnLine, gunReloadSeconds, BLOCK_WEAR, bladeHit, blockSeconds, fight
 import { parseFaces, parseStrings } from "./texts";
 import type { HudView, MapLabel, OverlayView } from "../ui/renderer";
 import { Shops, type IslandInfo, type IslandReload } from "../ui/shop";
-import { Helm, KNOTS_TO_METRES, stormHullDamage, stormSailDamage, stormShove, WIND_NORMAL_POWER, type Wind } from "./sailing";
+import { bring2Range, Helm, KNOTS_TO_METRES, stormHullDamage, stormSailDamage, stormShove, WIND_NORMAL_POWER, type Wind } from "./sailing";
 import { ShadowSystem, type ShadowCaster, type V3 } from "./shadows";
 import { BrowserStore, dumpObj, dumpTables, packOrder, QUEST_FLAGS, restoreObj, restoreTables, SAVE_VERSION, type SavedGame, unpackOrder } from "./savegame";
 import { ShipModel } from "./ship";
 import { FireEffects } from "./shipfire";
+import { SeaParticles, type ParticleSystem } from "./particles";
+import { dropCargo, goodDepth, PICKUP_CHECK_SECONDS, type FloatingGood } from "./seagoods";
 import { Battery, cannonDamage, FORT_ABORDAGE, FORT_NORMAL } from "./fort";
 import { branderDistance, BRANDER_FUSE, detonate, ramShips, rigDamageFactor, SIDES, Ball, BALL_TIME_SCALE, CANNON_12, fightOrders, fleeOrders, followOrders, maxRange, sail, Warship, type Orders, type SeaPerks, type ShipClass } from "./seabattle";
 import { MapCompass, MapCounter } from "./mapcounter";
@@ -249,6 +251,9 @@ interface SeaEnemy {
   slot?: number;
   /** AITASK_BRANDER: whom she is to burn, and once she is near, the seconds left and the fires still to be lit. */
   brander?: { target: SeaEnemy; fuse: number | null; sparks: { at: number; place: number }[] };
+  /** Killed by shot or fire, and so may blow up; or blown up as a fire-ship, and so does. */
+  shotDown?: boolean;
+  blownUp?: boolean;
   /** AIShipMoveController's look ahead for land: when to look again, and which way she is turning off it. */
   shoreCheck?: number;
   shoreTurn?: number;
@@ -639,6 +644,13 @@ export class Game {
   /** bAbordageShipCanBe's ship. */
   private boardable: SeaEnemy | null = null;
   private fireEffects: FireEffects | null = null;
+  /** CreateParticleSystem at sea: gunsmoke, hits and explosions. */
+  private particles: SeaParticles | null = null;
+  /** SHIP_DETONATE_SMALL: ships that keep blowing up as they go down, and the seconds until each one's next. */
+  private exploding = new Map<Warship, number>();
+  /** AISeaGoods. */
+  private floating: { good: FloatingGood; mesh: THREE.Object3D | null }[] = [];
+  private pickupClock = 0;
   /** The fader: a loading picture over the screen, and who waits for it. */
   private fade: { image: string; alpha: number } | null = null;
   private fadeRate = 0;
@@ -652,7 +664,9 @@ export class Game {
   private prize: { fort?: boolean; captain: Obj; x: number; z: number; yaw: number; island: string | null; from: { x: number; z: number; yaw: number; originX: number; originZ: number } } | null = null;
   /** The capture screens are up, one after another. */
   private ransacking = false;
-  private shots: { ball: Ball; mesh: THREE.Mesh }[] = [];
+  private shots: { ball: Ball; mesh: THREE.Mesh; trail?: ParticleSystem }[] = [];
+  /** The smoke of bombs in the air. */
+  private readonly trails = new Set<ParticleSystem>();
   private readonly ballGeometry = new THREE.SphereGeometry(0.3, 8, 6);
   private readonly ballMaterial = new THREE.MeshBasicMaterial({ color: 0x111111, fog: false });
   private shadows: ShadowSystem | null = null;
@@ -1579,6 +1593,8 @@ export class Game {
     }
     this.fireEffects?.dispose();
     this.fireEffects = new FireEffects(this.afterSeaWorld, { sceneDepth: this.afterSeaDepth, viewport: this.afterSeaViewport });
+    this.particles?.dispose();
+    this.particles = new SeaParticles(this.afterSeaWorld, { sceneDepth: this.afterSeaDepth, viewport: this.afterSeaViewport });
     await this.loginForts(island, base, lighting);
     this.shots = [];
     this.enemies = [];
@@ -1678,6 +1694,7 @@ export class Game {
       const near = fort.battery.struck(ball);
       if (!near) continue;
       this.sound.play(ball.charge.sound, { x: ball.x, y: ball.y, z: ball.z });
+      this.particles?.create("blast", ball.x, ball.y, ball.z);
       if (this.fortMode(fort) !== FORT_NORMAL) return true;
       const before = fort.battery.destroyed;
       const hit = cannonDamage(near.cannon, near.distance, ball.owner.gun, ball.charge);
@@ -1686,6 +1703,11 @@ export class Game {
       if (!shops.isEnemy(fort.captain, null)) shops.fireAtFriend(fort.captain, true);
       if (fort.battery.destroyed > before) {
         this.sound.play("fort_cann_explode", { x: ball.x, y: ball.y, z: ball.z });
+        // Fort_CannonDamage: the gun goes up, and burns for as long as the ship stays in these waters.
+        this.particles?.create("blast_inv", ball.x, ball.y, ball.z);
+        this.particles?.create("blast", ball.x, ball.y, ball.z);
+        this.particles?.create("fort_fire", ball.x, ball.y, ball.z);
+        this.particles?.create(Math.random() < 0.5 ? "fort_smoke" : "fort_gray_smoke", ball.x, ball.y, ball.z);
         shops.addExperience(1000);
         this.levelUp();
       }
@@ -2894,6 +2916,9 @@ export class Game {
         if (enemy.sunk === 0) {
           this.shipSunk(enemy.captain, enemy.group);
           void this.sinkEffect(war);
+          this.spillCargo(enemy);
+          // ShipDead: a ship shot to pieces, of any class but the smallest, blows up nearly half the time.
+          if (enemy.blownUp || (enemy.shotDown && (war.type.rating ?? 7) <= 6 && Math.floor(Math.random() * 11) >= 6)) this.detonateShip(war);
         }
         enemy.sunk += dt;
         model.group.position.y -= dt * 1.2;
@@ -2941,9 +2966,10 @@ export class Game {
     const ships = [flagship, ...this.enemies.map((e) => e.war)];
     this.collideShips(ships, dt);
     this.shots = this.shots.filter((shot) => {
-      const { ball, mesh } = shot;
+      const { ball, mesh, trail } = shot;
       ball.step(dt * BALL_TIME_SCALE);
       mesh.position.set(ball.x, ball.y, ball.z);
+      if (trail) Object.assign(trail, { x: ball.x, y: ball.y, z: ball.z });
       const struck = ships.find((s) => s !== ball.owner && !s.sinking && !this.sameSide(ball.owner, s) && s.contains(ball.x, ball.y, ball.z));
       if (!struck && this.ballOnFort(ball)) {
         this.level.remove(mesh);
@@ -2954,7 +2980,8 @@ export class Game {
         const { serious } = struck.hit(ball.owner.gun, ball.charge, Math.random, ball.owner.perks);
         this.provoked(struck, ball.owner);
         this.sound.play(ball.charge.sound, { x: ball.x, y: ball.y, z: ball.z });
-        if (serious) this.sound.play("ship_explosion", { x: ball.x, y: ball.y, z: ball.z });
+        this.particles?.create("blast", ball.x, ball.y, ball.z);
+        if (serious) this.seriousBoom(ball.x, ball.y, ball.z);
         if (serious && struck === flagship) this.showMessage("A serious hit!");
         if (struck.inflame(ball.x, ball.y, ball.z, ball.charge)) {
           this.sound.play("ship_onfire", { x: ball.x, y: ball.y, z: ball.z });
@@ -2965,6 +2992,8 @@ export class Game {
           this.shops?.addExperience(serious ? 150 : 20);
           this.levelUp();
         }
+        const lost = struck.sinking ? this.enemies.find((e) => e.war === struck) : null;
+        if (lost) lost.shotDown = true; // KILL_BY_BALL
         if (struck.sinking && struck !== flagship) {
           this.sound.play("ship_sink", { x: ball.x, y: ball.y, z: ball.z });
           const sunk = this.enemies.find((e) => e.war === struck);
@@ -2990,12 +3019,23 @@ export class Game {
       return false;
     });
 
+    const flying = new Set(this.shots.map((s) => s.trail));
+    for (const trail of this.trails) {
+      if (flying.has(trail)) continue;
+      trail.stop();
+      this.trails.delete(trail);
+    }
+    this.updateExplosions(dt);
+    this.updateFloating(dt, seaAt);
+    this.particles?.update(dt);
+
     for (const ship of ships) {
       if (ship.sinking) continue;
       ship.burn(dt);
       if (!ship.sinking || ship === flagship) continue;
       this.sound.play("ship_sink", { x: ship.helm.x, y: 0, z: ship.helm.z });
       const sunk = this.enemies.find((e) => e.war === ship);
+      if (sunk) sunk.shotDown = true; // Ship_FireDamage is KILL_BY_BALL too
       if (sunk?.hostile) {
         this.shops?.sank(sunk.captain); // KILL_BY_BALL: the fire counts as the player's shot, if she was the player's to fight
         this.levelUp();
@@ -3114,10 +3154,96 @@ export class Game {
     brander.sparks = brander.sparks.filter((s) => s.at < brander.fuse!);
     if (brander.fuse > 0) return;
     ship.brander = undefined;
-    this.sound.play("ship_explosion", { x, y: 0, z });
+    ship.blownUp = true;
     for (const hurt of detonate(war, [flagship, ...this.enemies.map((e) => e.war)])) {
-      if (hurt.sinking) this.sound.play("ship_sink", { x: hurt.helm.x, y: 0, z: hurt.helm.z });
+      if (!hurt.sinking) continue;
+      this.sound.play("ship_sink", { x: hurt.helm.x, y: 0, z: hurt.helm.z });
+      const lost = this.enemies.find((e) => e.war === hurt);
+      if (lost) lost.shotDown = true; // KILL_BY_SPY blows up as KILL_BY_BALL does
     }
+  }
+
+  /** Ship_Serious_Boom. Its CreateBlast does nothing: no DLL of the shipped game has a "blast". */
+  private seriousBoom(x: number, y: number, z: number): void {
+    this.particles?.create("blast_inv", x, y, z);
+    this.sound.play("ship_explosion", { x, y, z });
+  }
+
+  /** Explosions somewhere along her deck, `count` of them. */
+  private deckBooms(war: Warship, count: number): void {
+    const { helm, type } = war;
+    const enemy = this.enemies.find((e) => e.war === war);
+    const height = enemy ? enemy.model.group.position.y : this.shipY;
+    for (let i = 0; i < count; i++) {
+      const across = (Math.random() - 0.5) * type.beam * 2;
+      const along = (Math.random() - 0.5) * type.length * 2;
+      const x = helm.x + across * Math.cos(helm.yaw) + along * Math.sin(helm.yaw);
+      const z = helm.z - across * Math.sin(helm.yaw) + along * Math.cos(helm.yaw);
+      const y = 1 + height + Math.random() * 3;
+      this.seriousBoom(x, y, z);
+      this.particles?.create("blast", x, y, z);
+    }
+  }
+
+  /** Ship_Detonate: two to six explosions at once by her class, and smaller ones after. */
+  private detonateShip(war: Warship): void {
+    this.deckBooms(war, Math.trunc(bring2Range(6, 2, 1, 7, war.type.rating ?? 7)) + Math.floor(Math.random() * 3));
+    this.exploding.set(war, 0.6 + Math.random());
+  }
+
+  /** Ship_DetonateSmall: again and again until she is three metres under. */
+  private updateExplosions(dt: number): void {
+    for (const [war, left] of this.exploding) {
+      const ship = this.enemies.find((e) => e.war === war);
+      if (left > dt) {
+        this.exploding.set(war, left - dt);
+        continue;
+      }
+      if (ship && ship.model.group.position.y > -3) this.exploding.set(war, 0.2 + (war.type.rating ?? 6) * 0.3 + Math.random() * 0.9);
+      else this.exploding.delete(war);
+      if (ship) this.deckBooms(war, 1 + Math.floor(Math.random() * 2));
+    }
+  }
+
+  /** AISeaGoods_ShipDead: some of what she carried comes up round her. */
+  private spillCargo({ captain, war }: SeaEnemy): void {
+    const { shops, level } = this;
+    if (!shops) return;
+    for (const good of dropCargo(shops.cargoOf(captain), (id) => shops.floatingKind(id), war.helm)) {
+      const entry = { good, mesh: null as THREE.Object3D | null };
+      this.floating.push(entry);
+      void loadStaticModel(`RESOURCE/MODELS/SwimGoods/${good.model}`, "", "", this.lighting, "lit").then((model) => {
+        if (!model || !this.floating.includes(entry) || this.level !== level) return;
+        entry.mesh = model.group;
+        level.add(model.group);
+      });
+    }
+  }
+
+  /** AISeaGoods::Execute: riding the swell, picked up by any ship that comes within half her length, or going under. */
+  private updateFloating(dt: number, sea: (x: number, z: number) => number): void {
+    if (!this.floating.length) return;
+    this.pickupClock -= dt;
+    const look = this.pickupClock <= 0;
+    if (look) this.pickupClock = PICKUP_CHECK_SECONDS;
+    const { flagship, shops } = this;
+    const { player } = this.session;
+    this.floating = this.floating.filter(({ good, mesh }) => {
+      good.time -= dt;
+      const depth = goodDepth(good.time);
+      const y = sea(good.x, good.z) - (depth ?? 0);
+      let taken = depth === null;
+      if (!taken && good.time > 0 && look && flagship && shops) {
+        const near = (war: Warship) => !war.sinking && Math.hypot(war.helm.x - good.x, y, war.helm.z - good.z) < war.type.length;
+        const other = this.enemies.find((e) => near(e.war));
+        if (near(flagship)) this.showMessage(shops.takeFloating(player, good.good, good.packs));
+        else if (other) shops.takeFloating(other.captain, good.good, good.packs);
+        taken = near(flagship) || !!other;
+      }
+      if (taken && mesh) this.level.remove(mesh);
+      else mesh?.position.set(good.x, y, good.z);
+      return !taken;
+    });
   }
 
   /** AITASK_ATTACK on another group: the nearest of its ships still afloat. */
@@ -3612,7 +3738,12 @@ export class Game {
       const mesh = new THREE.Mesh(this.ballGeometry, this.ballMaterial);
       mesh.position.set(ball.x, ball.y, ball.z);
       this.level.add(mesh);
-      this.shots.push({ ball, mesh });
+      // Ball_AddBall: smoke along the barrel. A bomb trails its own (AIBalls.Balls.Bombs.Particle).
+      const flat = Math.cos(ball.angle);
+      this.particles?.create("cancloud", ball.x, ball.y, ball.z, { x: Math.sin(ball.yaw) * flat, y: Math.sin(ball.angle), z: Math.cos(ball.yaw) * flat });
+      const trail = ball.charge.name === "Bombs" ? this.particles?.create("bomb_smoke", ball.x, ball.y, ball.z) : undefined;
+      if (trail) this.trails.add(trail);
+      this.shots.push({ ball, mesh, trail });
     }
     const first = balls[0];
     if (first) this.sound.play("cannon_fire", { x: first.x, y: first.y, z: first.z });
@@ -5526,6 +5657,11 @@ export class Game {
     this.sinks = [];
     this.fireEffects?.dispose();
     this.fireEffects = null;
+    this.particles?.dispose();
+    this.particles = null;
+    this.exploding.clear();
+    this.trails.clear();
+    this.floating = [];
     this.waterRings?.clear();
     for (const flags of this.flags.values()) flags.dispose();
     this.flags.clear();

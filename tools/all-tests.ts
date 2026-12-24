@@ -38,6 +38,7 @@ const steps: Step[] = [
   { name: "A battle met on the map", command: "npx tsx tools/battle-test.ts --show", browser: true },
   { name: "The bow and stern guns", command: "npx tsx tools/guns-test.ts shots --show", browser: true },
   { name: "The sea abilities", command: "npx tsx tools/sea-abilities-test.ts shots --show", browser: true },
+  { name: "Smoke, explosions and cargo", command: "npx tsx tools/sea-effects-test.ts shots --show", browser: true },
   { name: "Rain stays outdoors", command: "npx tsx tools/rain-test.ts --show", browser: true },
   { name: "The command menus", command: "npx tsx tools/command-test.ts shots --show", browser: true },
   { name: "The abilities screen", command: "npx tsx tools/abilities-test.ts shots --show", browser: true },

@@ -559,7 +559,12 @@ export function detonate(brander: Warship, others: Iterable<Warship>): Warship[]
     if (ship === brander || ship.sinking) continue;
     const distance = Math.hypot(ship.helm.x - brander.helm.x, ship.helm.z - brander.helm.z);
     if (distance > reach) continue;
-    ship.strain(most * bring2Range(1, 0, 10, reach, distance));
+    const share = bring2Range(1, 0, 10, reach, distance);
+    ship.strain(most * share);
+    // MSG_SHIP_ADD_MOVE_IMPULSE, away from the blast by her class. The port's ships only move ahead or astern.
+    const { helm } = ship;
+    const away = ((helm.x - brander.helm.x) * Math.sin(helm.yaw) + (helm.z - brander.helm.z) * Math.cos(helm.yaw)) / (distance || 1);
+    helm.speed += (ship.type.rating ?? 6) * share * away;
     hurt.push(ship);
   }
   brander.fires.length = 0;

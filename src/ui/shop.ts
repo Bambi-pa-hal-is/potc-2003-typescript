@@ -1,3 +1,4 @@
+import type { FloatingKind } from "../engine/seagoods";
 import type { GridCounts } from "./grid";
 import type { Fighter, Weapon } from "../engine/combat";
 import type { DialogSession } from "../engine/dialog";
@@ -85,7 +86,7 @@ const MENU_SCREENS: Record<string, { script: string; ini: string; init: string; 
 /** The tables of globals.c these scripts fill in. The rest of it would replace the character list. */
 const GLOBALS = /^(s\w\w(Man|Women)Names|s\w\wFamilies|Nations)$/i;
 const SCREENS = ["fortcapture.ini", "store.ini", "itemstrade.ini", "itemsbox.ini", "mainmenu.ini", "transfer_main.ini", "transfer_goods.ini", "transfer_crew.ini", "shipyard.ini", "hirecrew.ini", "cannons.ini", "save_load.ini", ...Object.values(MENU_SCREENS).map((s) => `${s.ini}.ini`)];
-const LANGUAGE_FILES = ["GoodsDescribe.txt", "ItemsDescribe.txt", "interface_strings.txt", "commands_name.txt", "AbilityDescribe.txt"];
+const LANGUAGE_FILES = ["GoodsDescribe.txt", "ItemsDescribe.txt", "interface_strings.txt", "commands_name.txt", "AbilityDescribe.txt", "SeaSection.txt"];
 const MAX_ISLANDS = 8;
 
 /** Something lying in a location to pick up. */
@@ -803,6 +804,40 @@ export class Shops {
     const lost = this.classOf(ship);
     const mine = this.classOf(by);
     if (lost && mine) vm.entry("AddCharacterExp", [by, 2 * Math.trunc((lost.hp * (mine.rating ?? 1)) / (lost.rating ?? 1))]);
+  }
+
+  /** Ship.Cargo.Goods, as the names and how many of each. */
+  cargoOf(captain: Obj): [string, number][] {
+    const goods = captain.path("Ship.Cargo.Goods", false);
+    return goods ? [...goods.children].map(([key, n]) => [goods.names.get(key) ?? key, toNumber(n.value)]) : [];
+  }
+
+  /** What Goods[] says of these goods afloat, or null for what sinks. */
+  floatingKind(good: string): FloatingKind | null {
+    const { vm } = this.session;
+    const kind = (vm.globals.get("goods") as Obj[])[toNumber(vm.call("FindGood", [good]))];
+    if (!kind?.has("Swim.Model")) return null;
+    return { model: kind.get("Swim.Model"), minutes: toNumber(kind.get("Swim.Time")), units: toNumber(kind.get("Units")) || 1 };
+  }
+
+  /**
+   * AISeaGoods_ShipEatGood: as much of it as the hold takes. Returns what to tell the player. The rest is lost, and so
+   * is all of it when the hold is full: the script sets DeleteGoodAnyway.
+   */
+  takeFloating(captain: Obj, good: string, packs: number): string {
+    const { vm } = this.session;
+    const index = toNumber(vm.call("FindGood", [good]));
+    const kind = (vm.globals.get("goods") as Obj[])[index];
+    const weight = toNumber(kind.get("Weight")) || 1;
+    vm.call("RecalculateCargoLoad", [captain]);
+    const room = Math.trunc((toNumber(vm.call("GetCargoMaxSpace", [captain])) - toNumber(captain.get("Ship.Cargo.Load"))) / weight);
+    const file = toNumber(vm.call("LanguageOpenFile", ["SeaSection.txt"]));
+    const say = (key: string) => toText(vm.call("LanguageConvertString", [file, key]));
+    const name = say(`seg_${good}`);
+    if (room <= 0) return say("Ship_cant_got_good").replace("%1", name);
+    const taken = Math.min(packs, room);
+    vm.entry("AddCharacterGoods", [captain, index, taken * (toNumber(kind.get("Units")) || 1)]);
+    return say("Ship_got_good").replace("%1", String(taken * weight)).replace("%2", name);
   }
 
   /** The player sank `dead`. */

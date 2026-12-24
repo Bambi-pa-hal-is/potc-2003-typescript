@@ -26,6 +26,16 @@ export function followRadius(current: number, wanted: number, dt: number): numbe
   return current + (wanted - current) * k;
 }
 
+/**
+ * How far behind the character the camera can go with a wall at `hit`: short of it by the clearance. Backed right up to a
+ * wall it comes in closer still, never through it (the door of Silehard's bedroom, 0.2 m behind the player).
+ */
+export function cameraReach(hit: number, clearance: number): number {
+  return Math.max(hit - clearance, Math.min(0.4, hit * 0.5));
+}
+
+/** How far down the camera looks when a place is entered. */
+export const START_PITCH = 0.4;
 export const PITCH_MIN = -1.0;
 export const PITCH_MAX = 0.75;
 export const FP_PITCH_LIMIT = 1.5;
@@ -79,7 +89,7 @@ export class Player {
   pos: Vec3 = { x: 0, y: 0, z: 0 };
   node = -1;
   viewYaw = 0;
-  pitch = 0.4;
+  pitch = START_PITCH;
   bodyYaw = 0;
   vy = 0;
   firstPerson = false;

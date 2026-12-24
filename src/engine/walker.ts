@@ -180,7 +180,10 @@ export class Walker {
   chase(target: Vec3, speed: number, dt: number): void {
     this.walking = false;
     const found = this.mesh.findNode(target);
-    const next = (found.node >= 0 ? this.mesh.findPath(this.node, this.pos, found.node, target) : null) ?? target;
+    let next = (found.node >= 0 ? this.mesh.findPath(this.node, this.pos, found.node, target) : null) ?? target;
+    // Standing on the path point itself (it sits on an edge) there is no direction to it: they would walk on the spot for
+    // good, as Machado did on his way to the player. Go for the target, as update does for its goal.
+    if (Math.hypot(next.x - this.pos.x, next.z - this.pos.z) < 1e-3) next = target;
     this.stepToward(next, speed, dt);
   }
 
@@ -243,4 +246,28 @@ export class Walker {
     const step = TURN_RATE * dt;
     this.yaw += Math.max(-step, Math.min(step, diff));
   }
+}
+
+/**
+ * Location.dll's character collision between two people on the same floor: each gives way by half. Quests put several on
+ * one locator at once (PlaceCharacter: Leborio Drago and the slaves in Oxbay's canyon) and leave it to this to part them;
+ * `turn` tells such a pair which way to go, as they have no direction of their own.
+ */
+export function partBodies(a: Walker, b: Walker, gap: number, turn: number): boolean {
+  let dx = b.pos.x - a.pos.x;
+  let dz = b.pos.z - a.pos.z;
+  let d = Math.hypot(dx, dz);
+  if (d >= gap || Math.abs(a.pos.y - b.pos.y) > 1.5) return false;
+  if (d < 1e-3) {
+    dx = Math.sin(turn * 2.4);
+    dz = Math.cos(turn * 2.4);
+    d = 0;
+  } else {
+    dx /= d;
+    dz /= d;
+  }
+  const push = (gap - d) / 2;
+  a.nudge(-dx * push, -dz * push);
+  b.nudge(dx * push, dz * push);
+  return true;
 }

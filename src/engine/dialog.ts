@@ -58,6 +58,7 @@ function installNatives(vm: Vm, session: DialogSession): void {
   vm.native("IsEntity", (_, [o]) => (o instanceof Obj ? 1 : 0));
   vm.native("GetMainCharacter", () => session.player);
   vm.native("GetMainCharacterIndex", () => session.mainIndex);
+  vm.native("SetMainCharacterIndex", (_, [i]) => session.setMain(toNumber(i)));
   vm.native("GetCharacter", (_, [i]) => session.characterAt(toNumber(i)));
   vm.native("GetCharacterIndex", (_, [id]) => session.indexOf(toText(id)));
   vm.native("characterFromID", (_, [id]) => session.indexOf(toText(id)));
@@ -193,12 +194,31 @@ export class DialogSession {
 
   /** Where the main character is in Characters[]. */
   mainIndex = 0;
+  /** Someone else is the main character from here on (SetMainCharacterIndex). */
+  onMain: () => void = () => {};
+
+  /** SetMainCharacterIndex in globals.c: a quest hands the player another character (dagger_3: Danielle), and back. */
+  setMain(index: number): void {
+    const next = this.characters[index];
+    if (!next || next === this.player) return;
+    this.player.set("MainCharacter", "0").set("model.entity", "NPCharacter");
+    next.set("MainCharacter", "1").set("model.entity", "Player");
+    this.player = next;
+    this.mainIndex = index;
+    this.onMain();
+  }
+
   /** The world's events, once the scripts have booted. */
   events: WorldEvents | null = null;
   /** Who carries out what quests tell characters to do. */
   stage: Stage | null = null;
   /** A quest sends the player somewhere: the game does it when it next can. */
   onReload: (location: string, group: string, locator: string) => void = () => {};
+  /**
+   * LAi_Character_EndDialog: DialogExit completes the actor's quest on the spot, before the rest of the dialog's node
+   * runs. Camilo Machado's goodbye sets main_line after it, and that is the value that stays.
+   */
+  onEnd: () => void = () => {};
   private readonly everything = new Set<string>();
 
   /** Loads another script into this VM. `fresh` replaces it, as LoadSegment does for each screen. */
@@ -255,8 +275,11 @@ export class DialogSession {
 
   exit(): void {
     // dialog.c posts this, and the quests waiting on the end of a conversation hang off it.
-    if (this.running && this.npc) this.events?.post("evntDialogExit", 0, [this.characters.indexOf(this.npc)]);
+    const ended = this.running && this.npc;
     this.running = false;
+    if (!ended) return;
+    this.events?.post("evntDialogExit", 0, [this.characters.indexOf(ended)]);
+    this.onEnd();
   }
 
   /** Starts talking to a character. Returns its first line, or null when it has no dialog file. */

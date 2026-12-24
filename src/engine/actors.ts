@@ -24,6 +24,7 @@ export type Order =
       turned?: number;
     }
   | { kind: "follow"; to: Obj | null; quest: string; left: number }
+  /** With no quest it is a pose, held until something else is asked of them (LAi_type_actor_TemplateComplite resets nothing). */
   | { kind: "animation"; clip: string; quest: string; left: number; started?: boolean }
   | { kind: "attack"; quest: string; to: Obj | null }
   | { kind: "afraid"; of: Obj | null; quest: string; left: number }
@@ -36,6 +37,8 @@ export interface Stage {
   hold(who: Obj): void;
   /** LAi_ActorSetStayMode: up from a chair; an errand under way goes on. */
   stayMode(who: Obj): void;
+  /** LAi_ActorSetLayMode: lying down is how they rest from here on, through a talk too. */
+  layMode(who: Obj): void;
   /** Their address changed, by ChangeCharacterAddressGroup. */
   moved(who: Obj): void;
   /** LAi_Fade: to black and back, while its two quests run. */
@@ -52,6 +55,8 @@ export interface Stage {
   turn(who: Obj, to: Obj | { group: string; locator: string }): void;
   /** GameOver: the end of this game, by what killed the player. */
   gameOver(kind: string): void;
+  /** LaunchMainMenu: a quest puts the main menu up (end_game, after the credits). */
+  mainMenu(): void;
   /** StartVideo: a movie, and ievntEndVideo once it is over. */
   video(name: string): void;
   /** Sea_MapLoad: to the world map, from these sea coordinates if given. */
@@ -85,6 +90,13 @@ function also(vm: Vm, name: string, hook: Native): void {
     hook(m, args);
     return out;
   });
+}
+
+/** How far a group sees an enemy, hears one through anything, and passes the word to its own (LAI_GROUP_DEF_* unless set). */
+export function groupRadii(vm: Vm, group: string): { look: number; hear: number; say: number } {
+  const set = (vm.globals.get("lai_grp_relations") as Obj | undefined)?.path(`radii.${group}`, false);
+  const radius = (key: string, usual: number) => (set?.has(key) ? Number(set.get(key)) : usual);
+  return { look: radius("look", 15), hear: radius("hear", 2.5), say: radius("say", 15) };
 }
 
 export function installActors(vm: Vm, stage: () => Stage | null): void {
@@ -128,6 +140,9 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
   vm.native("LAi_ActorSetStayMode", (_, [who]) => {
     if (who instanceof Obj) stage()?.stayMode(who);
   });
+  also(vm, "LAi_ActorSetLayMode", (_, [who]) => {
+    if (who instanceof Obj) stage()?.layMode(who);
+  });
   vm.native("LAi_ActorSetSitMode", (_, [who]) => give(who, { kind: "stand", sit: true }));
   const turning = (who: unknown, to: Obj | { group: string; locator: string }) => {
     if (who instanceof Obj) stage()?.turn(who, to);
@@ -138,6 +153,12 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
   vm.native("LAi_ActorTurnByLocator", (_, [who, group, locator]) => turning(who, { group: toText(group), locator: toText(locator) }));
   vm.native("LAi_ActorTurnToLocator", (_, [who, group, locator]) => turning(who, { group: toText(group), locator: toText(locator) }));
   also(vm, "LAi_group_SetRelation", (_, [a, b, relation]) => stage()?.groupRelation(toText(a), toText(b), toText(relation)));
+  // CharactersGroups keeps each group's radii. Kept on the relations object, which LAi_group_Init fills before any stage is up.
+  for (const [name, key] of [["LAi_group_SetLookRadius", "look"], ["LAi_group_SetHearRadius", "hear"], ["LAi_group_SetSayRadius", "say"]]) {
+    also(vm, name, (m, [group, radius]) => {
+      (m.globals.get("lai_grp_relations") as Obj | undefined)?.path(`radii.${toText(group)}`)?.set(key, toNumber(radius));
+    });
+  }
   also(vm, "LAi_group_MoveCharacter", () => stage()?.groupsChanged());
   vm.native("LAi_SetFightMode", (_, [, on]) => stage()?.fightMode(toNumber(on) !== 0));
   vm.native("LAi_LockFightMode", (_, [, locked]) => stage()?.lockFight(toNumber(locked) !== 0));
@@ -167,6 +188,7 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
   // A locator under a table or in a wall is no place to put anyone: LAi_FindNearestFreeLocator skips it.
   vm.native("CheckLocationPosition", (_, [, x, y, z]) => (stage()?.walkable(toNumber(x), toNumber(y), toNumber(z)) ?? true ? 1 : 0));
   vm.native("StartVideo", (_, [name]) => stage()?.video(toText(name)));
+  vm.native("LaunchMainMenu", () => stage()?.mainMenu());
   vm.native("GameOver", (_, [kind]) => stage()?.gameOver(toText(kind)));
   vm.native("Sea_MapLoad", () => {
     vm.globals.set("bskipsealogin", 1);

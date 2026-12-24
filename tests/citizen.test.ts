@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { Walker, forwardLocator, type CitizenContext } from "../src/engine/walker";
+import { Walker, forwardLocator, partBodies, type CitizenContext } from "../src/engine/walker";
 import type { WalkMesh } from "../src/engine/walkmesh";
 
 const point = (z: number, x = 0) => ({ x, y: 0, z });
@@ -59,4 +59,27 @@ it("reselects a destination if another character takes the spot en route", () =>
   expect(walker.pos.z).toBe(before);
   for (let i = 0; i < 20; i++) walker.update(0.1, false);
   expect(walker.pos.z).toBeGreaterThan(2);
+});
+
+it("chases on when it stands on the path point itself", () => {
+  // Machado in Smugglers_residence: the path's next point was 0.00005 m from where he stood, for ever.
+  const onEdge = { ...mesh, findPath: (_from: number, at: { x: number; z: number }) => ({ x: at.x, y: 0, z: at.z + 0.00005 }) } as unknown as WalkMesh;
+  const walker = new Walker(onEdge, point(0), 0, []);
+  for (let i = 0; i < 10; i++) walker.chase(point(5), 1.5, 0.1);
+  expect(walker.pos.z).toBeCloseTo(1.5, 5);
+});
+
+it("parts people a quest put on one spot, and leaves those apart alone", () => {
+  // PlaceCharacter gives Leborio Drago and two slaves the same locator in Oxbay's canyon.
+  const three = [0, 1, 2].map(() => new Walker(mesh, point(0), 0, []));
+  for (let round = 0; round < 60; round++) {
+    for (let i = 0; i < 3; i++) for (let j = i + 1; j < 3; j++) partBodies(three[i], three[j], 0.64, i + j);
+  }
+  const apart = (a: Walker, b: Walker) => Math.hypot(a.pos.x - b.pos.x, a.pos.z - b.pos.z);
+  expect(apart(three[0], three[1])).toBeGreaterThan(0.6);
+  expect(apart(three[0], three[2])).toBeGreaterThan(0.6);
+  expect(apart(three[1], three[2])).toBeGreaterThan(0.6);
+  const far = new Walker(mesh, point(5), 0, []);
+  expect(partBodies(three[0], far, 0.64, 0)).toBe(false);
+  expect(far.pos.z).toBe(5);
 });

@@ -1,4 +1,5 @@
 import { Obj } from "../script/vm";
+import type { Order } from "./actors";
 
 /**
  * Saved games. The original dumps the whole script state with SaveEngineState. The port keeps its world
@@ -31,6 +32,50 @@ export function restoreObj(o: Obj, saved: SavedObj): void {
   for (const [name, child] of Object.entries(saved.c ?? {})) restoreObj(o.child(name), child);
 }
 
+/** An errand (Order) for JSON: whoever it is about by their index in Characters[], and no end of time as a word. */
+export type PackedOrder = Record<string, unknown>;
+
+export function packOrder(order: Order, characters: Obj[]): PackedOrder {
+  return Object.fromEntries(
+    Object.entries(order).map(([key, value]) => [key, value instanceof Obj ? { who: characters.indexOf(value) } : value === Infinity ? "ever" : value]),
+  );
+}
+
+export function unpackOrder(packed: PackedOrder, characters: (Obj | undefined)[]): Order {
+  return Object.fromEntries(
+    Object.entries(packed).map(([key, value]) => {
+      if (value && typeof value === "object" && "who" in value) return [key, characters[(value as { who: number }).who] ?? null];
+      return [key, key === "left" && value === "ever" ? Infinity : value];
+    }),
+  ) as unknown as Order;
+}
+
+/**
+ * Script globals that quests change besides characters and locations, and that a save must therefore hold: landings and
+ * models of islands (KhaelRoa1), the ship groups of quests (Story_Pirate_Squadron) and those due at the next sea,
+ * what waits on the map, and the rumours.
+ */
+export const QUEST_TABLES = ["islands", "aigroups", "questmapencounters", "logingroupsnow", "rumour"];
+export const QUEST_FLAGS = ["bquestdisablemapenter", "bdisablefastreload", "squestnameafterreload", "bmainmenulaunchaftervideo"];
+
+export function dumpTables(globals: Map<string, unknown>): Record<string, SavedObj[]> {
+  const out: Record<string, SavedObj[]> = {};
+  for (const name of QUEST_TABLES) {
+    const table = globals.get(name);
+    if (table instanceof Obj) out[name] = [dumpObj(table)];
+    else if (Array.isArray(table)) out[name] = table.map((o) => (o instanceof Obj ? dumpObj(o) : {}));
+  }
+  return out;
+}
+
+export function restoreTables(globals: Map<string, unknown>, saved: Record<string, SavedObj[]>): void {
+  for (const [name, rows] of Object.entries(saved)) {
+    const table = globals.get(name);
+    if (table instanceof Obj) restoreObj(table, rows[0] ?? {});
+    else if (Array.isArray(table)) table.forEach((o, i) => o instanceof Obj && restoreObj(o, rows[i] ?? {}));
+  }
+}
+
 export interface SavedGame {
   version: number;
   /** Everything game.ts holds outside the sheets. */
@@ -47,6 +92,12 @@ export interface SavedGame {
     date: { year: number; month: number; day: number; hour: number; minute: number };
     /** chr_ai.hp of everyone hurt, by their place in the people list. */
     wounds: [number, number][];
+    /** Who lies or sits in a pose a quest put them in: index in Characters[], clip. */
+    poses?: [number, string][];
+    /** What quests have asked of people and is not done yet: index in Characters[], errand. Poses are among them. */
+    orders?: [number, PackedOrder][];
+    /** Where everyone here stands: index in Characters[], x, y, z, yaw. */
+    places?: [number, number, number, number, number][];
     /** LAi_group_SetRelation's table: who is at war with whom, which no sheet holds. Older saves have none. */
     groupRelations?: [string, string][];
   };
@@ -59,6 +110,14 @@ export interface SavedGame {
     locations: SavedObj[];
     characters: Record<string, SavedObj>;
     delays: SavedObj;
+    /** LAi_group_SetCheck: the quests waiting for the last of a group to fall. Older saves have none. */
+    groupQuests?: SavedObj;
+    /** How far each group sees, hears and calls (LAi_grp_relations.radii). */
+    groupRadii?: SavedObj;
+    /** The other tables quests write to (QUEST_TABLES), by name. Older saves have none. */
+    tables?: Record<string, SavedObj[]>;
+    /** And the flags (QUEST_FLAGS). */
+    flags?: Record<string, number | string>;
     relations: number[];
     relationsToPlayer: number[];
   };

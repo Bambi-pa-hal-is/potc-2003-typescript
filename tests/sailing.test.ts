@@ -252,6 +252,13 @@ describe("the world map", () => {
     expect(islandAt(islands, 40, 0)?.id).toBe("A");
     expect(islandAt(islands, 500, 0)).toBeNull();
   });
+
+  it("measures an island's waters from its centre, not from its own sea's origin", () => {
+    // Isla Muelle as worldmap_init.c has it: position.x, z and rx, rz lie 80 apart (WorldMap.dll 0x10009848 uses x, z)
+    const muelle = [{ id: "IslaMuelle", label: "Isla Muelle", x: -669.1, z: -70.5, radius: 185, centreX: -590, centreZ: -80, kRadius: 0.75 }];
+    expect(islandAt(muelle, -484.5, -114.5)?.id).toBe("IslaMuelle");
+    expect(islandAt(muelle, -830, -70)).toBeNull();
+  });
 });
 
 describe("the game's map and faces", () => {

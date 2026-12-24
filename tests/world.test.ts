@@ -7,6 +7,7 @@ import { parseGrs } from "../src/formats/grs";
 import { parsePtc } from "../src/formats/ptc";
 import { parseLocations } from "../src/engine/locations";
 import { isOnDuty, parsePeople, type PersonDef } from "../src/engine/people";
+import { Obj } from "../src/script/vm";
 import { Animator, attachmentMatrix } from "../src/engine/skeleton";
 import { Walker, WALK_SPEED } from "../src/engine/walker";
 import { WalkMesh, type Vec3 } from "../src/engine/walkmesh";
@@ -162,6 +163,13 @@ describe("townspeople", () => {
     expect(isOnDuty(night, 23)).toBe(true);
     expect(isOnDuty(night, 3)).toBe(true);
     expect(isOnDuty(night, 12)).toBe(false);
+    // The live sheet wins: LAi_RemoveLoginTime has Danielle out at any hour, and a quest can change the hours.
+    const sheet = new Obj();
+    expect(isOnDuty(night, 12, sheet)).toBe(true);
+    sheet.set("location.stime", 6);
+    sheet.set("location.etime", 21.98333);
+    expect(isOnDuty(night, 12, sheet)).toBe(true);
+    expect(isOnDuty(night, 23, sheet)).toBe(false);
   });
 });
 

@@ -135,7 +135,9 @@ export async function bootStory(session: DialogSession, screen: ScreenEvents | n
     // Quests leave for wherever they say from wherever the player is, so these all come to one thing here.
     for (const reload of ["DoReloadCharacterToLocation", "DoReloadFromWorldMapToLocation", "DoReloadFromSeaToLocation"]) {
       vm.native(reload, (_, [where, group, locator]) => {
-        if (toNumber(vm.call("FindLocation", [where])) < 0) return 0;
+        // DoReloadCharacterToLocation goes through Reload like any door, and a door may lead to an island's sea.
+        const toSea = reload === "DoReloadCharacterToLocation" && toNumber(vm.call("FindIsland", [where])) >= 0;
+        if (!toSea && toNumber(vm.call("FindLocation", [where])) < 0) return 0;
         vm.globals.set("idxoldlocation", -1); // there is no fake location to clear up
         events.on(LOCATION_LOAD, "DoDeleteFakeLocation");
         session.onReload(toText(where), toText(group), toText(locator));

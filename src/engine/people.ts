@@ -1,5 +1,6 @@
 import type { Expr, Stmt } from "../script/ast";
 import { parseScript } from "../script/parser";
+import type { Obj } from "../script/vm";
 import { gameText } from "./vfs";
 
 /** Everyone the scripts put in a location, read from PROGRAM/Characters/init. */
@@ -121,10 +122,19 @@ function toPerson(f: Fields): PersonDef | null {
   };
 }
 
-/** Whether a character is out at this hour. A window past midnight wraps, as night watchmen's do. */
-export function isOnDuty(person: PersonDef, hour: number): boolean {
-  const { loginFrom: a, loginTo: b } = person;
-  return a <= b ? hour >= a && hour < b : hour >= a || hour < b;
+/**
+ * Whether a character is out at this hour. A window past midnight wraps, as night watchmen's do. The live sheet has the
+ * say when there is one: quests change the hours, and LAi_RemoveLoginTime (Danielle, the governors) takes them away, which
+ * leaves someone out at any hour (LAi_CharacterLogin).
+ */
+export function isOnDuty(person: PersonDef, hour: number, sheet?: Pick<Obj, "has" | "get">): boolean {
+  let { loginFrom: a, loginTo: b } = person;
+  if (sheet) {
+    if (!sheet.has("location.stime") || !sheet.has("location.etime")) return true;
+    a = Number(sheet.get("location.stime"));
+    b = Number(sheet.get("location.etime"));
+  }
+  return a <= b ? hour >= a && hour <= b : hour >= a || hour <= b;
 }
 
 export function parsePeople(files: { name: string; source: string }[], itemsHeader: string): PersonDef[] {

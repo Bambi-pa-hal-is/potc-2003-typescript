@@ -11,6 +11,7 @@ const state = (over: Partial<SeaMenuState> = {}): SeaMenuState => ({
   shot: [100, 20, 0, 5],
   targets: [],
   abilities: [],
+  items: [],
   notes: { sea_Map: "Map", sea_Speed: "Sails", sea_Charge: "Reload", sea_Cancel: "Cancel", sea_Ability: "UseAbility" },
   ...over,
 });
@@ -65,6 +66,13 @@ describe("the sea's command menu, as BattleInterface.c lists it", () => {
   it("lists only the abilities the player can use now", () => {
     expect(rowIcons("ability", state({ abilities: ["Turn180"] })).length).toBe(2);
     expect(rowIcons("ability", state()).length).toBe(1);
+  });
+
+  it("offers an item a quest lets the player use, after the abilities", () => {
+    const row = rowIcons("ability", state({ abilities: ["Turn180"], items: [{ id: "artefact", pic: 0, quest: "onuseartefact" }] }));
+    expect(row.map((i) => i.note)).toEqual(["Turn180", "artefact", "Cancel"]);
+    expect(row[1].next).toEqual({ kind: "item", quest: "onuseartefact" });
+    expect(row[1].normal).toEqual([0, 0, 0.5, 1]);
   });
 });
 

@@ -2,6 +2,9 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { DialogSession } from "../src/engine/dialog";
+import { groupRadii, type Order } from "../src/engine/actors";
+import { dumpObj, dumpTables, packOrder, QUEST_TABLES, restoreTables, unpackOrder } from "../src/engine/savegame";
+import { liveModels, parseLocations } from "../src/engine/locations";
 import { bootStory, completeQuest, doorOpen, location, questNames } from "../src/engine/story";
 import { Obj, toNumber } from "../src/script/vm";
 import { Shops } from "../src/ui/shop";
@@ -104,6 +107,38 @@ describe("booting the real game", () => {
     session.vm.natives.delete("completequestname");
   });
 
+  it("completes the actor's quest inside DialogExit, before the rest of the dialog's node", async () => {
+    // Camilo Machado: machado_back_to_hovernor_type runs in DialogExit, then blaze_exit_from_machado sets main_line.
+    const seen: string[] = [];
+    await session.start(session.characterAt(session.indexOf("Camilo Machado")));
+    session.player.set("quest.main_line", "blaze_talk_with_machado");
+    session.onEnd = () => {
+      seen.push(session.player.get("quest.main_line"));
+      session.player.set("quest.main_line", "night_for_rheims_house_complete");
+    };
+    expect(session.choose("blaze_exit_from_machado")).toBeNull();
+    session.exit(); // a second DialogExit does nothing
+    session.onEnd = () => {};
+    expect(seen).toEqual(["blaze_talk_with_machado"]);
+    expect(session.player.get("quest.main_line")).toBe("blaze_talk_with_machado_complete");
+  });
+
+  it("hands the player another character and back (SetMainCharacterIndex)", () => {
+    // dagger_3: Danielle hears Rheims's last words herself; exit_after_speak_with_rheims gives the player Blaze again.
+    const { vm } = session;
+    const blaze = session.player;
+    const home = session.mainIndex;
+    const danielle = session.indexOf("Danielle");
+    vm.call("SetMainCharacterIndex", [danielle]);
+    expect(session.player.get("id")).toBe("Danielle");
+    expect(vm.call("GetMainCharacter")).toBe(session.player);
+    expect(vm.call("GetMainCharacterIndex")).toBe(danielle);
+    expect(blaze.get("MainCharacter")).toBe("0");
+    vm.call("SetMainCharacterIndex", [home]);
+    expect(session.player).toBe(blaze);
+    expect(blaze.get("MainCharacter")).toBe("1");
+  });
+
   it("keeps world handlers when a screen closes, and lets a screen hear its own", () => {
     const events = session.events!;
     const { vm } = session;
@@ -131,6 +166,82 @@ describe("booting the real game", () => {
     events.fire("EventLoadLocation");
     expect(ran).toBe(1);
     session.vm.natives.delete("completequestname");
+  });
+
+  it("keeps what a quest did to the islands and the ship groups in a save", () => {
+    const { vm } = session;
+    completeQuest(session, "Story_VoyageToKhaelRoaBegan");
+    const islands = vm.globals.get("islands") as Obj[];
+    const khael = islands.find((i) => i.get("id") === "KhaelRoa")!;
+    const pirates = () => (vm.globals.get("aigroups") as Obj[]).find((g) => g.get("id") === "Story_Pirate_Squadron");
+    expect(khael.get("model")).toBe("KhaelRoa1");
+    expect(pirates()).toBeDefined();
+    const before = dumpObj(pirates()!);
+    const saved = JSON.parse(JSON.stringify(dumpTables(vm.globals)));
+    for (const name of QUEST_TABLES) expect(saved[name], name).toBeDefined();
+    khael.set("model", "KhaelRoa");
+    pirates()!.children.clear();
+    restoreTables(vm.globals, saved);
+    expect(khael.get("model")).toBe("KhaelRoa1");
+    expect(dumpObj(pirates()!)).toEqual(before);
+  });
+
+  it("shows a place's models as the scripts have them now", () => {
+    const dir = path.join(GAME, "PROGRAM/Locations/init");
+    const table = parseLocations(readdirSync(dir).map((name) => ({ name, source: readFileSync(path.join(dir, name), "latin1") })));
+    completeQuest(session, "begining"); // puts the stone door into the labyrinth
+    const changed: string[] = [];
+    let same = 0;
+    for (const def of table.values()) {
+      const live = location(session, def.id);
+      if (!live) continue;
+      const [day, night] = [liveModels(live, false), liveModels(live, true)];
+      const alike = JSON.stringify([day.models, night.models]) === JSON.stringify([def.models, def.nightModels]) && day.models.every((m) => JSON.stringify(day.setups.get(m)) === JSON.stringify(def.setups.get(m)));
+      if (alike) same++;
+      else changed.push(def.id);
+    }
+    expect(changed).toEqual(["Labirint_3"]);
+    expect(same).toBeGreaterThan(150);
+    const labyrinth = location(session, "Labirint_3")!;
+    expect(liveModels(labyrinth, false).setups.get("door")).toMatchObject({ locator: { group: "door", name: "door1" }, tech: "dLightModel" });
+    completeQuest(session, "OnUse_Idol_2"); // and the idol takes it away
+    expect(liveModels(labyrinth, false).models).not.toContain("door");
+    expect(labyrinth.get("reload.l28.disable")).toBe("0");
+  });
+
+  it("knows how far each group sees, hears and calls", () => {
+    const { vm } = session;
+    vm.entry("LAi_group_Init"); // as every load does
+    expect(groupRadii(vm, "monsters")).toEqual({ look: 10, hear: 6, say: 15 }); // LAI_GROUP_MNS_*
+    expect(groupRadii(vm, "player")).toEqual({ look: 12, hear: 8, say: 20 }); // LAI_GROUP_PLA_*
+    expect(groupRadii(vm, "nobody set this")).toEqual({ look: 15, hear: 2.5, say: 15 });
+    vm.entry("LAi_group_SetLookRadius", ["monsters", 30]); // monster_generate_in_alcove
+    expect(groupRadii(vm, "MONSTERS").look).toBe(30);
+    vm.entry("LAi_group_FightGroups", ["test_a", "test_b", 0]); // a quest's fight reaches everyone in the place
+    expect(groupRadii(vm, "test_b").hear).toBeGreaterThan(1e6);
+  });
+
+  it("keeps the errands quests have given in a save", () => {
+    const cast = session.characters;
+    const [danielle, blaze] = [cast[session.indexOf("Danielle")], cast[session.indexOf("Blaze")]];
+    const orders: Order[] = [
+      { kind: "dialog", to: blaze, quest: "Test", left: 20 },
+      { kind: "animation", clip: "Ground_sitting", quest: "", left: Infinity },
+      { kind: "goto", group: "reload", locator: "reload1", quest: "Q", left: 5, run: true, then: ["a", "b", "c"] },
+      { kind: "stand", with: null },
+      { kind: "attack", quest: "", to: danielle },
+    ];
+    for (const order of orders) expect(unpackOrder(JSON.parse(JSON.stringify(packOrder(order, cast))), cast)).toEqual(order);
+  });
+
+  it("lets a quest send the player out to an island's sea", () => {
+    let trip: string[] = [];
+    session.onReload = (...where) => (trip = where);
+    expect(session.vm.call("DoReloadCharactertoLocation", ["Oxbay", "reload", "reload_4"])).toBe(1);
+    expect(trip).toEqual(["Oxbay", "reload", "reload_4"]);
+    trip = [];
+    expect(session.vm.call("DoReloadCharacterToLocation", ["Nowhere", "reload", "reload1"])).toBe(0);
+    expect(trip).toEqual([]);
   });
 
   it("turns the text files' backslash n into a line break", async () => {

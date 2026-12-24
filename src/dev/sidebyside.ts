@@ -10,7 +10,7 @@ import type { ReloadLink } from "../engine/locations";
 import { doorOpen, location as scriptLocation } from "../engine/story";
 import { startTutorial } from "./walkthrough";
 import { GameplayRandom } from "./ai-random";
-import { toNumber, type Value } from "../script/vm";
+import { toNumber, type Obj, type Value } from "../script/vm";
 
 // Reaches into the game as the other dev tools do: through its own fields, not a public API.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -271,10 +271,22 @@ export function installSbs(g: G): void {
         let i = sheet ? session().characters.indexOf(sheet) : -1;
         if (i < 0) i = session().indexOf(id);
         if (i < 0) continue;
-        session().vm.entry("LAi_KillCharacter", [session().characterAt(i)]);
+        const who = session().characterAt(i) as Obj;
+        if (who.has("chr_ai.hpchecker")) {
+          // a duel that ends short of death (LAi_SetCheckMinHP: Gervasio Serrao): beaten to that point
+          who.set("chr_ai.hp", 0.5);
+          session().vm.entry("LAi_ProcessCheckMinHP", [who]);
+        } else session().vm.entry("LAi_KillCharacter", [who]);
         done.push(id);
       }
       return done.join(";") || "none";
+    },
+    /** The nameless ones (fantoms) at war with the player here: each game made its own, so each ends its own fight. */
+    killfantoms() {
+      const ids = (g.people as { side: number; dead: boolean; hostile: boolean; def: { id: string } }[])
+        .filter((p) => p.side === 2 && p.hostile && !p.dead && /^location fantom character <\d+>$/i.test(p.def.id))
+        .map((p) => p.def.id);
+      return ids.length ? this.kill(ids) : "none";
     },
     /** A sea battle's end for the story: the captain is killed (LAi_KillCharacter), then the quests are checked. */
     sink(id: string) {
@@ -284,6 +296,45 @@ export function installSbs(g: G): void {
       session().vm.entry("QuestsCheck", []);
       return "ok";
     },
+    /** A battle against a fort won: its guns are silenced (Fort_SetAbordageMode), which is what quests wait for. */
+    breakfort(id: string) {
+      const i = session().indexOf(id);
+      if (i < 0) return "nonpc";
+      if (!g.helm) return "notsea";
+      session().events?.run("Fort_SetAbordageMode", [session().player, session().characterAt(i)]);
+      return "ok";
+    },
+    /** The beaten fort stormed: ashore, as the capture screen's exit does it (the fight inside is not played). */
+    landfort(id: string) {
+      const i = session().indexOf(id);
+      if (i < 0) return "nonpc";
+      if (!g.helm) return "notsea";
+      session().player.set("from_interface.fortCharacterIdx", i);
+      session().events?.run("ReloadAfterFortCapture");
+      return "ok";
+    },
+    /** The item a button waits for (the idol), as E does while the player stands on the button. */
+    async useitem() {
+      for (let i = 0; i < 20 && !g.nearbyButton; i++) await wait(100);
+      if (!g.nearbyButton) return "noitem";
+      void g.interact();
+      return "ok";
+    },
+    /** An item a quest lets the player use at sea (the artefact), only if the command menu offers it. */
+    seaitem(id: string) {
+      if (!g.helm) return "notsea";
+      const item = (g.seaMenuState().items as { id: string; quest: string }[]).find((i) => lc(i.id) === lc(id));
+      if (!item) return "notoffered";
+      void g.carryOut({ kind: "item", quest: item.quest });
+      return "ok";
+    },
+    /** A ship's hull points now. */
+    hull(id: string) {
+      const e = (g.enemies as { captain: Obj; war: { hp: number } }[]).find((x) => lc(x.captain.get("id")) === lc(id));
+      return e ? String(e.war.hp) : "nonpc";
+    },
+    /** The story is over and the main menu is up. */
+    ended: () => !!g.over && !!g.shops?.ui?.open,
     /** Within the loaded location only: stand on a locator. */
     tp(group: string, locator: string) {
       if (g.loading || !g.mesh) return "noloc";
@@ -366,7 +417,10 @@ export function installSbs(g: G): void {
       const len = Math.hypot(dx, dz) || 1;
       ship.x = isl.centreX + (dx / len) * isl.radius * 0.6;
       ship.z = isl.centreZ + (dz / len) * isl.radius * 0.6;
-      for (let i = 0; i < 20 && lc(g.mapIsland?.id) !== lc(island); i++) await wait(100);
+      for (let i = 0; i < 20 && lc(g.mapIsland?.id) !== lc(island); i++) {
+        if (g.shops?.ui?.open) g.shopCommand("B_OK", "click"); // the crew's monthly wages: the map waits for the answer
+        await wait(100);
+      }
       if (lc(g.mapIsland?.id) !== lc(island)) return `notover:${g.mapIsland?.id ?? "none"}`;
       g.mapMerchant = null; // a ship met on the way does not keep the player from the island
       void g.interact();

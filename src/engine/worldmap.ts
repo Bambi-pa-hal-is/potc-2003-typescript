@@ -313,12 +313,15 @@ export function trackStrip(ship: MapShip, alpha: number): Float32Array {
   return out;
 }
 
-/** The island whose waters the ship is in, nearest first. */
+/**
+ * The island whose waters the ship is in, nearest first. Measured from the island's centre (position.x, z), as
+ * WorldMap.dll does it at 0x10009848; position.rx, rz (x, z here) only place the ship in the island's own sea.
+ */
 export function islandAt(islands: MapIsland[], x: number, z: number): MapIsland | null {
   let best: MapIsland | null = null;
   let bestDistance = Infinity;
   for (const island of islands) {
-    const d = Math.hypot(island.x - x, island.z - z);
+    const d = Math.hypot(island.centreX - x, island.centreZ - z);
     if (d < island.radius && d < bestDistance) {
       best = island;
       bestDistance = d;

@@ -18,6 +18,7 @@ export const SHEETS = {
   command: { texture: "battle_interface\\cicons_command.tga", cols: 4, rows: 4 },
   sails: { texture: "battle_interface\\SailControls.tga", cols: 4, rows: 1 },
   ability: { texture: "battle_interface\\sea_abilitys.tga", cols: 4, rows: 2 },
+  item: { texture: "battle_interface\\Artefact.tga", cols: 1, rows: 1 },
 } satisfies Record<string, IconSheet>;
 
 /** The cell of a picture, as u, v, width and height, normal or lit. */
@@ -69,6 +70,13 @@ export interface SailTarget {
   note: string;
 }
 
+/** An item with a quest of its own (Items[].quest): its id, its picture and the quest that using it completes. */
+export interface QuestTool {
+  id: string;
+  pic: number;
+  quest: string;
+}
+
 /** What BI_SetPossibleCommands and procSetUsingAbility read, gathered by the game. */
 export interface SeaMenuState {
   ship: { texture: string; rect: [number, number, number, number] } | null;
@@ -82,6 +90,8 @@ export interface SeaMenuState {
   shot: [number, number, number, number];
   targets: SailTarget[];
   abilities: AbilityId[];
+  /** FindQuestUsableItem: what the player carries that a quest lets them use at sea (the artefact), after the abilities. */
+  items: QuestTool[];
   notes: Record<string, string>;
 }
 
@@ -90,7 +100,8 @@ export type SeaOrder =
   | { kind: "charge"; index: number }
   | { kind: "sail"; state: number }
   | { kind: "sailTo"; target: number }
-  | { kind: "ability"; id: AbilityId };
+  | { kind: "ability"; id: AbilityId }
+  | { kind: "item"; quest: string };
 
 /** One icon in the row: a cell of a sheet, or a ship's own picture, with what it does. */
 export interface MenuIcon {
@@ -161,6 +172,7 @@ export function rowIcons(stage: string, s: SeaMenuState): MenuIcon[] {
       break;
     case "ability":
       for (const a of ABILITIES) if (s.abilities.includes(a.id)) out.push(sheetIcon(SHEETS.ability, a.pic, note(a.id), { kind: "ability", id: a.id }));
+      for (const i of s.items) out.push(sheetIcon(SHEETS.item, i.pic, note(i.id), { kind: "item", quest: i.quest }));
       break;
   }
   out.push(cancel);

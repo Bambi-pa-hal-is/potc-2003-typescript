@@ -4,7 +4,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { parseGm } from "../src/formats/gm";
 import { parsePtc } from "../src/formats/ptc";
 import { config } from "../src/engine/config";
-import { followRadius, emptyInput, Player, type PlayerInput } from "../src/engine/player";
+import { cameraReach, followRadius, emptyInput, Player, type PlayerInput } from "../src/engine/player";
 import { WalkMesh } from "../src/engine/walkmesh";
 
 const GAME =
@@ -164,6 +164,11 @@ describe("the follow camera", () => {
   it("eases in at 10 per second and out at 7, as ChangeRadius does", () => {
     expect(followRadius(3, 1, 0.01)).toBeCloseTo(2.8);
     expect(followRadius(1, 3, 0.01)).toBeCloseTo(1.14);
+  });
+
+  it("never goes through the wall behind the character", () => {
+    expect(cameraReach(2, 0.25)).toBeCloseTo(1.75);
+    for (const hit of [0.05, 0.2, 0.4, 0.6, 1]) expect(cameraReach(hit, 0.25)).toBeLessThan(hit);
   });
 
   it("never quite snaps, however long the frame", () => {

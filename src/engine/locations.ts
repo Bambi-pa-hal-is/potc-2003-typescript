@@ -1,5 +1,6 @@
 import type { Expr, FunctionDecl, Stmt } from "../script/ast";
 import { parseScript } from "../script/parser";
+import type { Obj } from "../script/vm";
 import { gameText } from "./vfs";
 
 /** Script attribute tree. Names are case-insensitive, so keys are lowercased. */
@@ -164,7 +165,24 @@ export interface ModelSetup {
   rotate: [number, number, number] | null;
 }
 
-function modelSetup(entry: Attr): ModelSetup {
+/**
+ * A place's models as the scripts have them now, by day or by night (LocLoadModel over models.always, then the hour's):
+ * quests put one in or take one away - the stone door of Labirint_3 until the idol is used, the pyre in Greenford.
+ */
+export function liveModels(live: Obj, night: boolean): { models: string[]; setups: Map<string, ModelSetup> } {
+  const models: string[] = [];
+  const setups = new Map<string, ModelSetup>();
+  for (const group of ["models.always", night ? "models.night" : "models.day"]) {
+    for (const [key, entry] of live.path(group, false)?.children ?? []) {
+      if (!entry.value || NON_MODEL_KEYS.has(key)) continue;
+      models.push(entry.value);
+      setups.set(entry.value, modelSetup({ str: (path) => (entry.has(path) ? entry.get(path) : null), get: (path) => entry.path(path, false) }));
+    }
+  }
+  return { models, setups };
+}
+
+function modelSetup(entry: { str(path: string): string | null; get(path: string): unknown }): ModelSetup {
   const n = (key: string) => Number(entry.str(key)) || 0;
   const group = entry.str("locator.group");
   const name = entry.str("locator.name");

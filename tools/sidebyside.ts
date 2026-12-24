@@ -19,12 +19,14 @@
  *          --no-watch (do not move the player next to a fight)
  */
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, rmSync, appendFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, appendFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import { OriginalGame, ROOT } from "./sbs/original";
 import { PortGame } from "./sbs/port";
 import { seedGames } from "./sbs/seed";
+import { parseGm } from "../src/formats/gm";
+import { parseLocations } from "../src/engine/locations";
 import { STEPS, landingKey, parseLandings, pickAnswer, route, type Graph, type Landings, type Step } from "./sbs/plan";
 
 const args = process.argv.slice(2);
@@ -53,7 +55,8 @@ const wait = async (ms: number) => {
   while (paused) await sleep(100);
 };
 const lc = (s: string | undefined) => (s ?? "").toLowerCase();
-const norm = (s: string | undefined) => (s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+/** The original's log writes a line break inside a text as a backslash and an n. */
+const norm = (s: string | undefined) => (s ?? "").toLowerCase().replace(/\\n/g, " ").replace(/[^a-z0-9]+/g, "");
 const py = (...a: string[]) => spawnSync("python", [path.join(ROOT, "tools", "sbs_win.py"), ...a], { encoding: "utf8" });
 
 const orig = new OriginalGame();
@@ -150,10 +153,10 @@ async function pause(reason: string): Promise<void> {
   autoPaused = !/by hotkey|by hand/.test(reason);
   // Both games stop first (the snapshot below takes a few seconds), then the panel gets the mouse and the keyboard.
   await Promise.all([USE_PORT ? port.call("freeze", true).catch(() => {}) : null, USE_ORIG ? orig.send("freeze", "0").catch(() => {}) : null]);
-  py("focus", "SBS Control");
+  if (!autoPaused) py("focus", "SBS Control"); // a stop of its own does not take the focus from whoever is working
   snapshotDir = "";
   snapshotDir = await snapshot(reason.slice(0, 30) || "pause");
-  py("focus", "SBS Control");
+  if (!autoPaused) py("focus", "SBS Control");
 }
 
 /** After a pause: both games are told they are active again, set running, and checked to be updating their screens. */
@@ -222,6 +225,18 @@ async function compareFacing(label: string): Promise<void> {
   await differ("facing", `${label}: the player faces ${deg(p.ay)}° in the port, ${deg(o.ay)}° in the original${cam}`, p.ay, o.ay, true);
 }
 
+/** Where a scene's walk brought the player: one held up on the way (Greenford's prison guards) must not pass unseen, as later steps teleport. */
+const SPOT_APART = 1.5;
+async function compareSpot(label: string): Promise<void> {
+  if (!USE_PORT || !USE_ORIG) return;
+  const [p, o] = await Promise.all([port.state(), orig.look()]);
+  if (!p.dlg || !o.dlg || p.sea || o.sea || lc(p.loc) !== lc(o.loc) || !p.pos || !o.pos) return;
+  const apart = Math.hypot(p.pos[0] - o.pos[0], p.pos[p.pos.length - 1] - o.pos[o.pos.length - 1]);
+  if (apart <= SPOT_APART) return;
+  const at = (v: number[]) => v.map((n) => n.toFixed(1)).join(",");
+  await differ("spot", `${label} in ${p.loc}: the player is ${apart.toFixed(1)} m apart, at ${at(p.pos)} in the port, ${at(o.pos)} in the original`, p.pos, o.pos, true);
+}
+
 /**
  * Load holds: each game stops the moment it has loaded a location (src/dev/sidebyside.ts, src/scripts/harness.c), and
  * this lets both go on together once both have. Otherwise a quicker load in one game gives its scripted walks a head
@@ -282,8 +297,8 @@ async function compareWorld(label: string, quiet = false): Promise<void> {
     if (a.sea === b.sea && a.map === b.map && (a.sea || a.map || label.startsWith("after ") || lc(a.loc) === lc(b.loc)) && !a.busy) break;
     await wait(500);
   }
-  const p = await port.state();
-  const o = await orig.look();
+  let p = await port.state();
+  let o = await orig.look();
   if (p.sea !== o.sea) return differ("sea", `${label}: the port is ${p.sea ? "" : "not "}at sea and the original is ${o.sea ? "" : "not "}at sea`, p.sea, o.sea, quiet);
   if (p.map !== o.map) return differ("map", `${label}: the port is ${p.map ? "" : "not "}on the world map and the original is ${o.map ? "" : "not "}on it`, p.map, o.map, quiet);
   if (p.sea || p.map) return; // the sea and the map have no doors or people to compare
@@ -321,6 +336,11 @@ async function compareWorld(label: string, quiet = false): Promise<void> {
     // whichever game has not got him there yet: a matter of speed, logged as a difference but nothing to stop for.
     const rolled = [...missingInPort, ...missingInOrig].every((x) => /^enc_char\d+$|^location fantom character <\d+>$/.test(x) || (/^counterspy$/i.test(x) && /^oxbay_town$/i.test(p.loc)));
     await differ("people", `${p.loc}: not in port [${missingInPort.slice(0, 8)}] not in original [${missingInOrig.slice(0, 8)}]`, [...pp], [...op], quiet || rolled);
+  }
+  // A scene moves the story on when the people reach each other: the slower game gets a few seconds to get there too.
+  for (const end = Date.now() + 8000; norm(p.mainLine) !== norm(o.mainLine) && Date.now() < end; ) {
+    await wait(400);
+    [p, o] = await Promise.all([port.state(), orig.look()]);
   }
   if (norm(p.mainLine) !== norm(o.mainLine)) await differ("mainline", `${label}: port quest.main_line "${p.mainLine}", original "${o.mainLine}"`, p.mainLine, o.mainLine, quiet);
   await compareFacing(`${label}, in ${p.loc}`);
@@ -361,6 +381,12 @@ async function goTo(target: string): Promise<boolean> {
     if (portDone && origDone) return true;
     const ps = USE_PORT ? await port.state() : null;
     const os = USE_ORIG ? await orig.look() : null;
+    // A scene on the way holds the player still or walks them about (the crew's table in Muelle's tavern, until Danielle has
+    // spoken and gone upstairs): it is played out before the test walks on.
+    if (currentStep?.settle && [ps, os].some((s) => s && !s.sea && !s.map && (s.dlg || (s.ptype && s.ptype !== "player")))) {
+      await playOut(currentStep);
+      continue;
+    }
     if (ps?.dlg || os?.dlg) {
       // someone left a conversation open: close it by the way out
       if (ps?.dlg) await port.call("choose", ps.links!.length);
@@ -478,15 +504,18 @@ async function winFight(): Promise<boolean> {
   if (!USE_ORIG || currentStep?.noFight) return false;
   const o = await orig.look();
   if (!o.fight.length) return false;
+  const spare = (currentStep?.spare ?? []).map(lc);
+  if (o.fight.some((f) => spare.includes(lc(f.split("@")[0])))) return false; // the original's harness ends every fight at once
   log(`  ${o.fight.join(", ")} fight the player: the fight is won (they fall in both games)`);
   const killed = await orig.send("killfighters");
   const all = killed === "none" || killed === "noloc" ? [] : killed.split(";").filter(Boolean);
-  // The location's random extras (fantoms) are rolled by each game on its own: the port has none to kill that match.
+  // The location's random extras (fantoms) are rolled by each game on its own: the port ends its fight with its own.
   const ids = all.filter((id) => !/^location fantom character <\d+>$/i.test(id));
   if (USE_PORT && ids.length) {
     const r = await port.call<string>("kill", ids);
     if (r.split(";").length !== ids.length) await differ("fight", `the port could not kill all of ${ids.join(", ")}: ${r}`);
   }
+  if (USE_PORT && ids.length < all.length) log(`    the port's nameless fighters: ${await port.call<string>("killfantoms")}`);
   await wait(1500);
   return true;
 }
@@ -512,6 +541,7 @@ async function sceneAtDoor(): Promise<boolean> {
     if (!taken(p) && !taken(o)) return true; // over without a word: plan again from here
     await wait(400);
   }
+  await compareSpot("a scene opens");
   // the step's answer preferences hold for a scene on the way in too (Berangere's room: pay him, do not threaten him)
   await playDialog(currentStep ?? {}, "scene");
   await wait(1000);
@@ -546,12 +576,19 @@ async function mapToOrig(island: string): Promise<string> {
   const moved = await orig.mapShipTo(island);
   if (moved !== "ok") return `mapmove:${moved}`;
   const key = orig.mapKey(island);
-  const end = Date.now() + 15000;
+  const end = Date.now() + 20000;
   let over = "";
   while (Date.now() < end) {
     await wait(500);
+    if ((await orig.send("paycrew")) === "ok") {
+      log("    the original's crew asked for its monthly wages: paid");
+      await wait(1500);
+      await orig.mapShipTo(island); // the map stood still behind the question and saw neither the leaving nor the arriving
+    }
     over = (await orig.look()).isle ?? "";
-    if (lc(over) === key) return orig.send("mapenter", key);
+    if (lc(over) !== key) continue;
+    const entered = await orig.send("mapenter", key);
+    if (entered !== "locked") return entered; // locked: the wages are about to be asked for
   }
   return `mapmove: the map has the ship over '${over}', not ${island}`;
 }
@@ -567,10 +604,12 @@ async function doHopOrig(h: NonNullable<ReturnType<typeof route>>[number], from 
   if (h.kind === "seamap") return orig.send("seamap");
   if (h.kind === "mapto") return mapToOrig(h.island);
   if (h.kind === "door") {
-    const r = await orig.send("tp", "reload", h.locator);
+    const here = orig.last?.sea || orig.last?.map ? "" : from;
+    const r = await orig.send("tp", "reload", h.locator, here);
+    if (r === "gone") return "ok"; // the first teleport onto the door was the move
     if (r !== "ok") return `tp:${r}`;
     if (from && (await origLeft(from))) return "ok"; // an auto-reload door: standing on it was enough
-    return orig.send("door", h.locator);
+    return orig.send("door", h.locator, here);
   }
   // ashore from the sea at a landing point, the way "Moor" does it, only where the game would offer it
   return orig.send("land", h.port);
@@ -648,6 +687,11 @@ async function converse(step: Step): Promise<void> {
       await playDialog(step, "scene");
       return;
     }
+    // The story is where the step should bring it (Danielle came up and said it all herself): nobody has more to say.
+    if (step.expect && [a1, b1].every((s) => !s || lc(String(s.mainLine)) === lc(step.expect!))) {
+      log(`  the scene is over and the story is at "${step.expect}": the scene was the step's talk`);
+      return;
+    }
     // The scene may take the person away (Wilfred is sent off and the player is taken to the tavern): its talk was the step's talk.
     const stillP = a1 ? idsOf(a1.people).has(lc(npc)) : false;
     const stillO = b1 ? idsOf(b1.people).has(lc(npc)) : false;
@@ -679,11 +723,7 @@ async function follow(step: Step): Promise<void> {
     const [p, o] = await Promise.all([USE_PORT ? port.state() : null, USE_ORIG ? orig.look() : null]);
     if (p?.dlg || o?.dlg) {
       // the same talk may open a moment later in the other game
-      for (const until = Date.now() + 8000; USE_PORT && USE_ORIG && (p?.dlg ?? false) !== (o?.dlg ?? false) && Date.now() < until; ) {
-        await wait(400);
-        const [p2, o2] = await Promise.all([port.state(), orig.look()]);
-        if (p2.dlg && o2.dlg) break;
-      }
+      if ((p?.dlg ?? false) !== (o?.dlg ?? false)) await sameTalk();
       await playDialog(step, npc);
       await wait(800);
       continue;
@@ -703,6 +743,26 @@ async function follow(step: Step): Promise<void> {
     await wait(1500);
   }
   await pause(`still held following ${npc}: the scene did not let the player go`);
+}
+
+/** A talk is open in one game only: the other gets a few seconds to come to it. */
+async function sameTalk(): Promise<void> {
+  if (!USE_PORT || !USE_ORIG) return;
+  let ended = false;
+  for (let until = Date.now() + 8000; Date.now() < until; ) {
+    await wait(400);
+    const [p, o] = await Promise.all([port.state(), orig.look()]);
+    if (p.dlg === o.dlg) return;
+    // The original's fight is won and its scene has begun while the port's still goes on (each game rolls its own blows):
+    // it is won there too, and the scene gets the time to come to the same talk.
+    if (o.dlg && !ended) {
+      const fell = await port.call<string>("killfantoms");
+      if (fell === "none") continue;
+      log(`  the original's fight is over and its scene has begun: the port's ends too (${fell})`);
+      ended = true;
+      until = Date.now() + 25000;
+    }
+  }
 }
 
 /**
@@ -725,11 +785,7 @@ async function playOut(step: Step): Promise<void> {
     if (skipStep) return;
     const [p, o] = await Promise.all([USE_PORT ? port.state() : null, USE_ORIG ? orig.look() : null]);
     if (p?.dlg || o?.dlg) {
-      for (const until = Date.now() + 8000; USE_PORT && USE_ORIG && (p?.dlg ?? false) !== (o?.dlg ?? false) && Date.now() < until; ) {
-        await wait(400);
-        const [p2, o2] = await Promise.all([port.state(), orig.look()]);
-        if (p2.dlg && o2.dlg) break;
-      }
+      if ((p?.dlg ?? false) !== (o?.dlg ?? false)) await sameTalk();
       await playDialog(step, "scene");
       quietSince = Date.now();
       continue;
@@ -768,6 +824,7 @@ async function playOut(step: Step): Promise<void> {
       quietSince = Date.now();
       await watchFight(p, o);
     }
+    if (step.awaitGone?.some((id) => [p, o].some((s) => s && idsOf(s.people).has(lc(id))))) quietSince = Date.now();
     // a load, or the player led by the scene (an actor), is the scene still going
     if (p?.busy || (p?.ptype && p.ptype !== "player") || (o?.ptype && o.ptype !== "player")) quietSince = Date.now();
     // Soldiers fighting each other come out differently in the two games (who strikes whom is each game's own). Once the
@@ -776,7 +833,10 @@ async function playOut(step: Step): Promise<void> {
     if (p && o && Date.now() - quietSince >= 4000 && !synced.has(crowd)) {
       synced.add(crowd);
       const there = idsOf(o.people);
-      const extra = p.people.map((x) => x.split("@")[0]).filter((id) => !there.has(lc(id)) && bothSeen.has(lc(id)) && !/^enc_char\d+$/i.test(id));
+      const missing = p.people.map((x) => x.split("@")[0]).filter((id) => !there.has(lc(id)) && bothSeen.has(lc(id)) && !/^enc_char\d+$/i.test(id));
+      // Only those the original says are dead: someone who walked off there is a difference to report, not to kill for.
+      const extra: string[] = [];
+      for (const id of missing) if ((await orig.send("isdead", id)) !== "alive") extra.push(id);
       if (extra.length) {
         log(`  the fight ended differently: ${extra.join(", ")} still stand in the port but have fallen in the original: they fall in the port too`);
         await port.call<string>("kill", extra);
@@ -793,7 +853,9 @@ async function playOut(step: Step): Promise<void> {
     }
     // A fight left to the games is not over while its enemies are in either place: standing still for a while is no end.
     if (step.natural && [p, o].some((st) => st?.people.some((x) => /^(fra_arrester|fra_patrol|fra_occupant)/i.test(x)))) quietSince = Date.now();
-    if (Date.now() - quietSince >= QUIET_MS) return;
+    // Still short of where the story should come to: someone may be walking somewhere first (the guard in the mine).
+    const short = (!!step.until && [p, o].some((st) => st && lc(nodeOf(st)) !== step.until)) || !!step.expect && [p, o].some((st) => st && lc(String(st.mainLine)) !== lc(step.expect!));
+    if (Date.now() - quietSince >= (short ? 60000 : QUIET_MS)) return;
     await wait(500);
   }
   await pause("the scene did not settle in 5 minutes");
@@ -956,7 +1018,10 @@ async function playDialog(step: { picks?: RegExp[] }, who: string): Promise<void
       const pl = (p.links ?? []).map(norm);
       const ol = (o.links ?? []).map(norm);
       if (pl.join("|") !== ol.join("|")) {
-        await differ("dialog-answers", `turn ${turn}, ${npc} (node ${o.node}): the answers differ`, p.links, o.links);
+        // The first answer to a rolled greeting is the reply to it (Greenford soldier_dialog.c); the rest must agree.
+        const reply = norm(o.node) === "firsttime" && lineKey(p.text) !== lineKey(o.text)
+          && pl.length === ol.length && pl.slice(1).join("|") === ol.slice(1).join("|");
+        await differ("dialog-answers", `turn ${turn}, ${npc} (node ${o.node}): the answers differ`, p.links, o.links, reply);
       }
     }
     const links = (o?.dlg ? o.links : p?.links) ?? [];
@@ -970,6 +1035,13 @@ async function playDialog(step: { picks?: RegExp[] }, who: string): Promise<void
       p?.dlg ? port.call("choose", Math.min(pick, p.links?.length ?? 1)) : "-",
       o?.dlg ? orig.send("choose", String(Math.min(pick, o.links?.length ?? 1))) : "-",
     ]);
+    // The talk closed by itself just before the answer came: some last lines are on a timer of their own (Explanation_4
+    // in Found_Blaze_1_dialog.c leaves for the tavern after a second). Whatever comes next is compared as always.
+    if (results.some((r) => r === "nodialogopen")) {
+      log(`  the talk closed by itself before the answer: port ${results[0]}, original ${results[1]}`);
+      await wait(1000);
+      continue;
+    }
     if (results.some((r) => r !== "ok" && r !== "-")) await differ("choose", `answer ${pick} failed: port ${results[0]}, original ${results[1]}`);
   }
 }
@@ -988,6 +1060,83 @@ async function syncClock(): Promise<void> {
     USE_PORT ? port.call("settime", hour).then(() => port.call("weather", TEST_WEATHER)) : null,
     USE_ORIG ? orig.send("settime", String(hour)).then(() => orig.send("weather", TEST_WEATHER)) : null,
   ]);
+}
+
+/** Each place's locators by "group/name" (lower case), from the original's files. */
+const spotsOf = new Map<string, Map<string, [number, number, number]>>();
+function locatorsOf(place: string): Map<string, [number, number, number]> | undefined {
+  if (!spotsOf.size) {
+    const dir = path.join(ROOT, "test-install", "PROGRAM", "Locations", "init");
+    for (const def of parseLocations(readdirSync(dir).map((name) => ({ name, source: readFileSync(path.join(dir, name), "latin1") }))).values()) {
+      const file = path.join(ROOT, "test-install", "RESOURCE", "MODELS", def.modelsPath, `${def.locators}.gm`);
+      if (!def.locators || !existsSync(file)) continue;
+      const raw = readFileSync(file);
+      const labels = parseGm(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer).labels;
+      spotsOf.set(lc(def.id), new Map(labels.map((l) => [lc(`${l.groupName}/${l.name}`), [l.matrix[12], l.matrix[13], l.matrix[14]]])));
+    }
+  }
+  return spotsOf.get(lc(place));
+}
+
+/** The scripts list doors that the place has no spot for (the labyrinth's reload9_back): nobody can walk into those. */
+function dropDoorsWithoutSpot(): void {
+  const dropped: string[] = [];
+  for (const [place, doors] of Object.entries(graph)) {
+    const spots = locatorsOf(place);
+    if (!spots) continue;
+    graph[place] = doors.filter((d) => spots.has(lc(`reload/${d.name}`)) || (dropped.push(`${place}:${d.name}`), false));
+  }
+  log(`${dropped.length} doors in the scripts have no spot in their place and are not used`);
+}
+
+/** Stands on a spot in both games; for a portal (`a>b`) until both have come out at b. */
+async function standOn(place: string, spot: string): Promise<void> {
+  const [from, to] = spot.split(">");
+  const [group, locator] = from.split("/");
+  // A portal takes whoever steps onto it, and only once it works again, 2 s after the last trip (recharge_portals).
+  if (to) await wait(4000);
+  log(`  standing on ${from}${to ? `, a portal to ${to}` : ""}`);
+  const [rp, ro] = await Promise.all([USE_PORT ? port.call<string>("tp", group, locator) : "-", USE_ORIG ? orig.send("tp", group, locator, place) : "-"]);
+  if ((rp !== "ok" && rp !== "-") || (ro !== "ok" && ro !== "-")) await differ("spot", `standing on ${from}: port ${rp}, original ${ro}`);
+  if (!to) return;
+  const goal = locatorsOf(place)?.get(lc(to));
+  if (!goal) throw new Error(`${place} has no ${to}`);
+  const there = (pos: number[] | null | undefined) => !!pos && Math.hypot(pos[0] - goal[0], pos[2] - goal[2]) < 3;
+  let out = [!USE_PORT, !USE_ORIG];
+  for (const end = Date.now() + 20000; Date.now() < end && out.includes(false); ) {
+    await wait(150);
+    const [p, o] = await Promise.all([USE_PORT ? port.state() : null, USE_ORIG ? orig.look() : null]);
+    out = [out[0] || there(p?.pos), out[1] || there(o?.pos)];
+  }
+  if (out.includes(false)) await differ("portal", `through ${from} to ${to}: port ${out[0] ? "came out" : "did not"}, original ${out[1] ? "came out" : "did not"}`);
+}
+
+/** The artefact at sea: used in both, and the ship it weakens has as much hull left in both. */
+async function useSeaItem({ item, ship }: { item: string; ship: string }): Promise<void> {
+  const hulls = () => Promise.all([USE_PORT ? port.call<string>("hull", ship) : "-", USE_ORIG ? orig.send("hull", ship) : "-"]);
+  const before = await hulls();
+  log(`  using the ${item}: ${ship}'s hull before is ${before.join(" in the port, ")} in the original`);
+  const [rp, ro] = await Promise.all([USE_PORT ? port.call<string>("seaitem", item) : "-", USE_ORIG ? orig.send("quest", `onUse${item[0].toUpperCase()}${item.slice(1)}`) : "-"]);
+  if ((rp !== "ok" && rp !== "-") || (ro !== "ok" && ro !== "-")) await differ("item", `using the ${item}: port ${rp}, original ${ro}`);
+  await wait(6000); // its film, and what comes after
+  const after = await hulls();
+  log(`  ${ship}'s hull after is ${after.join(" in the port, ")} in the original`);
+  const [p, o] = after.map(Number);
+  if (USE_PORT && USE_ORIG && !(Math.abs(p - o) <= 0.1 * o)) await differ("hull", `${ship}'s hull after the ${item}: port ${after[0]}, original ${after[1]}`);
+}
+
+/** Up to the main menu. The original's own script handlers are gone by then (GameOver clears them), so its log is read. */
+async function theEnd(): Promise<void> {
+  const logFile = path.join(ROOT, "test-install", "compile.log");
+  const from = readFileSync(logFile, "latin1").length;
+  const reached = { port: !USE_PORT, original: !USE_ORIG };
+  for (const end = Date.now() + 90000; Date.now() < end && !(reached.port && reached.original); ) {
+    await wait(1000);
+    if (!reached.port) reached.port = await port.call<boolean>("ended").catch(() => false);
+    if (!reached.original) reached.original = /end_game/i.test(readFileSync(logFile, "latin1").slice(Math.max(0, from - 20000)));
+  }
+  if (!reached.port || !reached.original) await differ("ending", `the main menu after the credits: port ${reached.port ? "reached" : "not reached"}, original ${reached.original ? "reached" : "not reached"}`);
+  else log(`  THE END: both games have shown the ending and the credits and are at the main menu`);
 }
 
 async function runStep(step: Step, index: number, arrivedStart = false): Promise<void> {
@@ -1014,17 +1163,49 @@ async function runStep(step: Step, index: number, arrivedStart = false): Promise
       if ((!pa || (pa.canSave && !pa.dlg)) && (!oa || (oa.canSave && !oa.dlg))) await saveCheckpoint(index + 1, true);
     }
   }
+  if (step.seaItem) await useSeaItem(step.seaItem);
   if (step.sink) {
-    log(`  the sea battle is won: ${step.sink} falls in both games`);
+    for (const captain of step.sink.split(";")) {
+      log(`  the sea battle is won: ${captain} falls in both games`);
+      const [rp, ro] = await Promise.all([
+        USE_PORT ? port.call<string>("sink", captain) : "-",
+        USE_ORIG ? orig.send("sink", captain) : "-",
+      ]);
+      if (rp !== "ok" && rp !== "-") await differ("sink", `port could not sink ${captain}: ${rp}`);
+      if (ro !== "ok" && ro !== "-") await differ("sink", `original could not sink ${captain}: ${ro}`);
+    }
+  }
+  if (step.fort) {
+    log(`  the fort is beaten: ${step.fort}'s guns fall silent in both games`);
     const [rp, ro] = await Promise.all([
-      USE_PORT ? port.call<string>("sink", step.sink) : "-",
-      USE_ORIG ? orig.send("sink", step.sink) : "-",
+      USE_PORT ? port.call<string>("breakfort", step.fort) : "-",
+      USE_ORIG ? orig.send("breakfort", step.fort) : "-",
     ]);
-    if (rp !== "ok" && rp !== "-") await differ("sink", `port could not sink ${step.sink}: ${rp}`);
-    if (ro !== "ok" && ro !== "-") await differ("sink", `original could not sink ${step.sink}: ${ro}`);
+    if ((rp !== "ok" && rp !== "-") || (ro !== "ok" && ro !== "-")) await differ("fort", `${step.fort}: port ${rp}, original ${ro}`);
+    await wait(2000);
+    log(`  the fort is stormed: ashore behind it in both games`);
+    const [lp, lo] = await Promise.all([
+      USE_PORT ? port.call<string>("landfort", step.fort) : "-",
+      USE_ORIG ? orig.send("landfort", step.fort) : "-",
+    ]);
+    if ((lp !== "ok" && lp !== "-") || (lo !== "ok" && lo !== "-")) await differ("fort", `ashore from ${step.fort}: port ${lp}, original ${lo}`);
+    await wait(2000);
+    await bothSettled();
   }
   if (step.npc) await converse(step);
   if (step.npc && step.follow) await follow(step);
+  if (step.stand) {
+    log(`  standing at the door ${step.stand}, not going through it`);
+    await Promise.all([USE_PORT ? port.call("tp", "reload", step.stand) : null, USE_ORIG ? orig.send("tp", "reload", step.stand, step.location) : null]);
+  }
+  for (const spot of step.spots ?? []) await standOn(step.location, spot);
+  if (step.useItem) {
+    await wait(1500);
+    log(`  using the item the button waits for`);
+    const [rp, ro] = await Promise.all([USE_PORT ? port.call<string>("useitem") : "-", USE_ORIG ? orig.send("useitem") : "-"]);
+    if ((rp !== "ok" && rp !== "-") || (ro !== "ok" && ro !== "-")) await differ("item", `using the item: port ${rp}, original ${ro}`);
+  }
+  if (step.ends) return theEnd();
   if (step.settle) await playOut(step);
   await wait(3000); // scenes that start when a conversation ends
   await bothSettled();
@@ -1035,6 +1216,8 @@ async function runStep(step: Step, index: number, arrivedStart = false): Promise
     pendingCheckpoint = 0;
   }
   const [p, o] = await Promise.all([USE_PORT ? port.state() : null, USE_ORIG ? orig.look() : null]);
+  const missed = [p, o].filter((s) => s && step.expect && String(s.mainLine).toLowerCase() !== step.expect.toLowerCase());
+  if (missed.length) await differ("story", `the step should end at main_line "${step.expect}": port "${p?.mainLine}", original "${o?.mainLine}"`);
   log(`  done: port [${p?.loc} mainLine "${p?.mainLine}"]  original [${o?.loc} mainLine "${o?.mainLine}"]`);
 }
 
@@ -1220,11 +1403,11 @@ function shutdown(): void {
   void port.stop();
 }
 
-/** The original only runs properly while its window is in front, so it is put back there whenever one of ours takes over. */
+/** The original stops its frames when another window becomes the active one: it is told, over and over, that it is active. The focus is not taken. */
 function keepOriginalInFront(): void {
   setInterval(() => {
     if (!paused && USE_ORIG) py("keepfront", "Storm Engine", "SBS Control", "SBS Port");
-  }, 2000);
+  }, 1000);
 }
 
 /** Fixed scenes for lighting and HUD checks. Never load or write story checkpoints. */
@@ -1336,6 +1519,7 @@ async function main(): Promise<void> {
     await port.call("newgame");
     await port.call("god", true);
     graph = await port.call<Graph>("graph");
+    dropDoorsWithoutSpot();
     islands = new Set(await port.call<string[]>("islands"));
   }
   if (USE_ORIG) {
@@ -1359,7 +1543,7 @@ async function main(): Promise<void> {
   log("The § key (or Pause/Break) pauses and resumes. Type a comment in the panel; Ctrl+Enter or § again saves it.");
   if (USE_ORIG) {
     await wait(1500);
-    py("focus", "Storm Engine");
+    py("wake", "Storm Engine");
   }
   if (RESUME) await resumeFrom(RESUME, ARRIVED);
   await compareWorld("start", true);

@@ -375,6 +375,29 @@ export class CharacterGroups<T extends object> {
     this.wave = [];
   }
 
+  /** Someone is gone from here: nobody goes after them any more. */
+  dropTarget(who: T): void {
+    this.targets.delete(who);
+    for (const known of this.targets.values()) known.delete(who);
+  }
+
+  /** What each two groups are to each other, without how high the alarm between them stands: that belongs to the place. */
+  relations(): [string, string][] {
+    return [...this.pairs].map(([key, p]) => [key, [p.min, p.max, p.down, p.alarmed, p.calm, p.active && !p.down ? 1 : 0].join(",")]);
+  }
+
+  setRelations(key: string, value: string | null): void {
+    if (value === null) return void this.pairs.delete(key);
+    const [min, max, down, alarmed, calm, war] = value.split(",");
+    const [a, b] = key.split("|");
+    const pair = this.pair(a ?? "", b ?? "");
+    const was = pair.active && !pair.down;
+    Object.assign(pair, { min: Number(min), max: Number(max), down: Number(down), alarmed: relation(alarmed, "enemy"), calm: relation(calm, "neitral") });
+    if (war === "1") Object.assign(pair, { alarm: 1, active: true });
+    else if (was) Object.assign(pair, { alarm: 0, active: false });
+    pair.current = pair.active ? pair.alarmed : pair.calm;
+  }
+
   clearTargets(): void {
     this.targets = new Map();
     this.wave = [];

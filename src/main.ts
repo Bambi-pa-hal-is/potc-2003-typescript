@@ -1,6 +1,7 @@
 import { DialogHead } from "./engine/dialogHead";
 import { Game } from "./engine/game";
 import { MouseLock } from "./engine/mouseLock";
+import { TogetherPanel } from "./net/panel";
 import { gameFile, gameText } from "./engine/vfs";
 import { LandMapView } from "./ui/landmap";
 import type { UiNode } from "./ui/xinterface";
@@ -92,8 +93,31 @@ async function main(): Promise<void> {
     if (!busy()) lock();
   };
 
+  const together = new TogetherPanel(game, {
+    release: () => release(),
+    resume: () => {
+      if (!busy()) lock();
+    },
+    playing: () => started,
+    begun: () => {
+      started = true;
+      inMenu = false;
+      savesOpen = false;
+      if (screen?.open) screen.close();
+      screenShown = false;
+      overlay.hidden = true;
+      game.restoreMusic();
+    },
+  });
+  (window as unknown as { potcTogether: TogetherPanel }).potcTogether = together;
+  addEventListener("keydown", (e) => {
+    if (e.code !== "F3") return;
+    e.preventDefault();
+    if (!e.repeat && !together.open) void together.show().catch(showError);
+  });
+
   const openMenu = () => {
-    if (!game.shops || inMenu || screen?.open) return;
+    if (!game.shops || inMenu || screen?.open || together.open) return;
     inMenu = true;
     if (started) game.takePicture();
     void game.shops.openMenu(started, started && game.canSave).catch(showError);
@@ -338,6 +362,9 @@ async function main(): Promise<void> {
       case "KeyD":
         input.right = down;
         break;
+      case "KeyE":
+        game.actionHeld = down;
+        break;
       case "ShiftLeft":
       case "ShiftRight":
         input.sprint = down;
@@ -355,6 +382,9 @@ async function main(): Promise<void> {
     held(e.code, true);
     if (e.repeat) return;
     switch (e.code) {
+      case "KeyY":
+        game.coop?.join();
+        break;
       case "KeyE":
         void game.interact().catch(showError);
         break;
@@ -473,7 +503,7 @@ async function main(): Promise<void> {
   });
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
-  const busy = () => !!game.status.dialog || !!screen?.open || game.shopLaunching || !!endMovie || mouseCommands || map.open;
+  const busy = () => !!game.status.dialog || !!screen?.open || game.shopLaunching || !!endMovie || mouseCommands || map.open || together.open;
   document.addEventListener("pointerlockchange", () => {
     if (locked()) {
       overlay.hidden = true;
@@ -483,7 +513,7 @@ async function main(): Promise<void> {
     releasing = false;
     if (!ours) mouse.refused(); // Esc, or the browser: either way it will not give the mouse back for a moment
     game.block(false);
-    for (const code of ["KeyW", "KeyS", "KeyA", "KeyD", "ShiftLeft", "Space"]) held(code, false);
+    for (const code of ["KeyW", "KeyS", "KeyA", "KeyD", "KeyE", "ShiftLeft", "Space"]) held(code, false);
     if (busy() || !overlay.hidden) return;
     if (performance.now() > ignoreUnlockUntil) openMenu(); // Esc: the browser takes the mouse back and the menu comes up
     else mouse.ask(); // only the end of closing a screen. If the browser refuses, pointerlockerror asks for a click
@@ -502,8 +532,9 @@ async function main(): Promise<void> {
   });
   overlay.hidden = true;
   overlay.classList.add("ready");
-  if (game.shops) openMenu();
-  else {
+  if (new URLSearchParams(location.search).has("together")) void together.show().catch(showError);
+  if (game.shops && !together.open) openMenu();
+  else if (!game.shops) {
     // Without the scripts there is no menu, but the game still plays.
     started = true;
     overlay.hidden = false;

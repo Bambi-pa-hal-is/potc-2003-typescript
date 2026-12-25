@@ -214,6 +214,8 @@ export class DialogSession {
   stage: Stage | null = null;
   /** A quest sends the player somewhere: the game does it when it next can. */
   onReload: (location: string, group: string, locator: string) => void = () => {};
+  /** Runs one node of a dialog, for whoever wants to know what it gives. */
+  around: (work: () => void) => void = (work) => work();
   /**
    * LAi_Character_EndDialog: DialogExit completes the actor's quest on the spot, before the rest of the dialog's node
    * runs. Camilo Machado's goodbye sets main_line after it, and that is the value that stays.
@@ -306,7 +308,7 @@ export class DialogSession {
 
   private step(): DialogLine | null {
     try {
-      this.vm.entry("ProcessDialogEvent");
+      this.around(() => this.vm.entry("ProcessDialogEvent"));
     } catch (e) {
       // Whatever went wrong in a script, the conversation ends rather than trapping the player.
       console.warn(e instanceof ScriptError ? e.message : e);

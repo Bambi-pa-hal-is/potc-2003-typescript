@@ -1,0 +1,12 @@
+{
+  "maxPlayers": 4,
+  "fastEnemies": true,
+  "attackOnTheMove": true,
+  "gatherSeconds": 15,
+  "downSeconds": 30,
+  "reviveSeconds": 3,
+  "reviveHealth": 0.4,
+  "friendlyFire": false,
+  "sharedRewards": true,
+  "officers": false
+}

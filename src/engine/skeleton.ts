@@ -153,6 +153,15 @@ export class Animator {
     return this.ani.actions.has(name.toLowerCase());
   }
 
+  /** Clips begun so far, so that the same one begun again shows. */
+  private plays = 0;
+
+  /** What another game needs to show the same. */
+  get state(): { clip: string; plays: number; loop: boolean; speed: number } {
+    const { current } = this;
+    return { clip: current?.action.name ?? "", plays: this.plays, loop: current?.loop ?? true, speed: current?.speed ?? 1 };
+  }
+
   get actionName(): string {
     return this.current?.action.name ?? "";
   }
@@ -176,6 +185,7 @@ export class Animator {
       return true;
     }
     const reverse = action.type === "reverse" || action.type === "rpingpong";
+    this.plays++;
     this.previous = this.current;
     this.current = {
       action,

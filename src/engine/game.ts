@@ -62,6 +62,8 @@ import { SeaMirror } from "./reflection";
 import { Heavens, LAST_LAYER, REFLECTED_LAYER, skySettings } from "./sky";
 import { Wakes } from "./wake";
 import {  compositeFragment, quadVertex, skyFragment, skyVertex } from "./shaders";
+import type { Avatar, Together } from "../net/together";
+import { ALONE, type Rules } from "../net/rules";
 import { also, type Order, type Stage } from "./actors";
 import { bootStory, doorOpen, LOCATION_LOAD, LOCATION_UNLOAD, location as storyLocation } from "./story";
 import { Obj, toNumber, toText, type Value } from "../script/vm";
@@ -147,6 +149,9 @@ export interface Status {
 
 const RUN_SPEED = 3.3; // "Walk speed" of the run clip
 const FIGHT_REACH = 1.9;
+/** With the rule on: how much farther off a running enemy begins a blow, and from where they sprint. */
+const LUNGE_REACH = 0.9;
+const SPRINT_AFTER = 4;
 /** From LAi_afraid.c: closer than this and a frightened person runs. */
 const PERSONAL_SPACE = 0.9;
 const AUDIBLE_DISTANCE = 30;
@@ -360,6 +365,7 @@ const TIMID: Record<string, { come: number; leave: number }> = {
 };
 /** Drawn at 128 on a canvas of 720 by 540, and so at about twice that. */
 const PICTURE_SIZE = 256;
+const round1 = (n: number) => Math.round(n * 10) / 10;
 /** How long the way to the objective stays on the screen. */
 const GUIDE_SECONDS = 30;
 /** Ship_CheckMainCharacter runs on SHIP_CHECK_RELOAD_ENABLE's second, not every frame. */
@@ -372,8 +378,10 @@ const isLying = (p: Person): boolean => p.idle === "Lay_1";
 /** LAi_Character_Dead_Process posts LAi_event_Character_Dead this long after a death (10000 ms). */
 const BODY_SECONDS = 10;
 
-interface Person {
+export interface Person {
   def: PersonDef;
+  /** Another player, by their number in the lobby: their own game moves them and says what a blow does to them. */
+  remote?: number;
   /** Which side of a boarding this person is on. Zero everywhere else, where the groups of the scripts tell friend from foe. */
   side: number;
   /** Whom they fight or fear while hostile. Null is the player. */
@@ -437,8 +445,12 @@ export class Game {
   status: Status = { location: "", prompt: null, message: null, hp: LAI_DEFAULT_HP, maxHp: LAI_DEFAULT_HP, dialog: null, speaking: false };
   readonly fighter = makeFighter(LAI_DEFAULT_HP, LAI_DEFAULT_HP, 1);
   readonly sound = new SoundSystem();
-  private session!: DialogSession;
+  session!: DialogSession;
   private alarmed = false;
+  /** The other players, while there are any. */
+  coop: Together | null = null;
+  /** The action key is down. */
+  actionHeld = false;
   /** The main character, among those the groups know. */
   private readonly me = { player: true };
   /** CharactersGroups: friends, enemies, the alarm between each two groups, and whom everyone here knows of. */
@@ -449,24 +461,24 @@ export class Game {
   private restoring = false;
   private peacefulMusic: string | null = null;
   private wasAir = false;
-  private readonly sheets = new Map<PersonDef, Obj>();
+  readonly sheets = new Map<PersonDef, Obj>();
   /** Where everyone was meant to be at the last login or recast: a quest that moves someone here logs them in. */
   private readonly lastLocation = new Map<PersonDef, string>();
   private gunReady = 1;
-  private respawn = 0;
+  respawn = 0;
   loading = false;
   /** Set by the page, so a failed shader reaches the player instead of only the console. */
   onError: ((error: Error) => void) | null = null;
   private table = new Map<string, LocationDef>();
-  private peopleDefs: PersonDef[] = [];
-  private people: Person[] = [];
+  peopleDefs: PersonDef[] = [];
+  people: Person[] = [];
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.PerspectiveCamera(60, 1, 0.1, 9000);
   /** Everything in game coordinates; the mirror turns left-handed data right-handed. */
   private readonly world = new THREE.Group();
   private readonly level = new THREE.Group();
-  private readonly crowd = new THREE.Group();
+  readonly crowd = new THREE.Group();
   private readonly environment = new THREE.Group();
   private readonly postScene = new THREE.Scene();
   private readonly postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -601,7 +613,7 @@ export class Game {
   private fadingItems: { object: THREE.Object3D; left: number }[] = [];
   private shirt: ShirtColour | null = null;
   /** Where a quest wants the player next. */
-  private travel: { location: string; group: string; locator: string } | null = null;
+  travel: { location: string; group: string; locator: string } | null = null;
   /** Each nation's model, in Nations[] order, never drawn itself. */
   private mapShipModels: THREE.Object3D[] = [];
   private readonly mapDate = new MapDate();
@@ -650,7 +662,7 @@ export class Game {
   private stormy = false;
   private relationClock = 0;
   /** Who loginFantoms made for this location. */
-  private fantomDefs: PersonDef[] = [];
+  fantomDefs: PersonDef[] = [];
   /** loginFantoms is running the scripts, and loads whoever they make itself. */
   private loggingFantoms = false;
   private scope: Scope | null = null;
@@ -738,7 +750,7 @@ export class Game {
   /** How far back the player has the camera, by the wheel: 0 is first person. */
   private cameraZoom = CAMERA_RADIUS;
   private weapon = 1;
-  private bladeDrawn = false;
+  bladeDrawn = false;
   private gunOut = false;
   private frameIndex = 0;
   private readonly time = { value: 0 };
@@ -912,7 +924,7 @@ export class Game {
   }
 
   /** Sound events inside animation clips, for anyone. Character::ProcessEvent in the engine. */
-  private clipSound(event: string, pos: Vec3, node: number, female: boolean, blade: boolean, yaw = 0): void {
+  clipSound(event: string, pos: Vec3, node: number, female: boolean, blade: boolean, yaw = 0): void {
     const { sound } = this;
     switch (event) {
       case "LStep":
@@ -997,9 +1009,24 @@ export class Game {
       this.bladeImpact(person.fighter.blocking, person.pos, person.def.animation !== "man");
       const hit = bladeHit(this.fighter, person.fighter, person.fighter.blocking);
       this.pay(person, hit);
-      this.hurt(person, hit.killed);
+      this.hurt(person, hit.killed, null, hit.damage);
+    }
+    for (const mate of this.friendlyFire ? this.coop!.avatars.values() : []) {
+      if (mate.down || Math.abs(mate.pos.y - pos.y) > 1.8 || !inAttackArc(pos.x, pos.z, bodyYaw, mate.pos.x, mate.pos.z)) continue;
+      this.bladeImpact(mate.fighter.blocking, mate.pos, false);
+      this.coop!.duel(mate, bladeHit(this.fighter, mate.fighter, mate.fighter.blocking).damage);
     }
   }
+
+  private get friendlyFire(): boolean {
+    return !!this.coop?.link.rules.friendlyFire;
+  }
+
+  /** What the game is played by: alone, nothing differs from the original. */
+  get rules(): Rules {
+    return this.coop?.link.rules ?? this.aloneRules;
+  }
+  aloneRules: Rules = ALONE;
 
   /** The end of LAi_ApplyCharacterBladeDamage: experience for the blow, and the log's word on a critical. */
   private pay(person: Person, hit: HitResult): void {
@@ -1022,7 +1049,7 @@ export class Game {
     const look = this.camera.getWorldDirection(new THREE.Vector3());
     const from = { x: eye.x, y: eye.y, z: -eye.z }; // back into game coordinates
     const along = { x: look.x, y: look.y, z: -look.z };
-    const people = this.people.filter((p) => !p.dead && p.side !== CREW);
+    const people = [...this.people.filter((p) => !p.dead && p.side !== CREW), ...(this.friendlyFire ? [...this.coop!.avatars.values()].filter((a) => !a.down) : [])];
     const reach = GUN_RANGE + this.cameraGap;
     const { index, distance } = bodyOnLine(from, along, people.map((p) => p.pos), reach);
     if (index < 0) return;
@@ -1033,10 +1060,11 @@ export class Game {
     const { pos } = this.player;
     const range = Math.hypot(person.pos.x - pos.x, person.pos.y - pos.y, person.pos.z - pos.z);
     const hit = gunHit(this.fighter, person.fighter, Math.max(0, 1 - range / GUN_RANGE));
-    if (hit.damage <= 0) return void this.groups.attack(this.me, person); // a miss is an attack all the same
+    if (hit.damage <= 0) return void (person.remote === undefined && !this.coop?.guest && this.groups.attack(this.me, person)); // a miss is an attack all the same
     this.bladeImpact(false, person.pos, person.def.animation !== "man");
+    if (person.remote !== undefined) return this.coop!.duel(person as Avatar, hit.damage);
     this.pay(person, hit);
-    this.hurt(person, hit.killed);
+    this.hurt(person, hit.killed, null, hit.damage);
   }
 
   private bladeImpact(blocked: boolean, pos: Vec3, female: boolean): void {
@@ -1048,12 +1076,13 @@ export class Game {
     this.sound.play(female ? "woman_hit" : "man_hit", pos);
   }
 
-  private hurt(person: Person, killed: boolean, by: Person | null = null): void {
+  hurt(person: Person, killed: boolean, by: Person | null = null, damage = 0): void {
     // Only the player's reputation is anyone's business, and nobody loses any over one who cannot be hurt.
     if (!by && !toNumber(person.sheet?.get("chr_ai.immortal") ?? 0)) {
       const loss = reputationLoss(this.hasBlade(person), killed);
       if (loss) this.session.changeReputation(loss);
     }
+    if (this.coop?.guest) return this.coop.strike(person, damage, killed);
     this.groups.attack(by ?? this.me, person);
     this.groups.watch(person); // LAi_group_UpdateTargets
     const animator = person.character.animator;
@@ -1090,10 +1119,15 @@ export class Game {
   }
 
   private npcStrike(person: Person): void {
+    if (this.coop?.guest) return;
     const target = person.foe;
     if (target) {
       if (target.dead || Math.abs(person.pos.y - target.pos.y) > 1.8) return;
       if (!inAttackArc(person.pos.x, person.pos.z, person.yaw, target.pos.x, target.pos.z)) return;
+      if (target.remote !== undefined) {
+        this.groups.attack(person, target);
+        return this.coop?.struck(target as Avatar, person, false);
+      }
       this.bladeImpact(target.fighter.blocking, target.pos, false);
       if (!target.fighter.blocking && this.typeOf(person) === "monkey") this.monkeyStrike(target.sheet);
       this.hurt(target, bladeHit(person.fighter, target.fighter, target.fighter.blocking).killed, person);
@@ -1102,20 +1136,26 @@ export class Game {
     const { pos } = this.player;
     if (this.respawn > 0 || Math.abs(person.pos.y - pos.y) > 1.8) return;
     if (!inAttackArc(person.pos.x, person.pos.z, person.yaw, pos.x, pos.z)) return;
-    const blocked = this.fighter.blocking;
-    this.bladeImpact(blocked, pos, false);
-    if (!blocked && this.typeOf(person) === "monkey") this.monkeyStrike(this.session.player);
     this.groups.attack(person, this.me);
+    this.struckBy(person);
+  }
+
+  /** Someone's blade reaches the player. */
+  struckBy(person: Person): void {
+    const blocked = this.fighter.blocking;
+    this.bladeImpact(blocked, this.player.pos, false);
+    if (!blocked && this.typeOf(person) === "monkey") this.monkeyStrike(this.session.player);
     this.playerHit(blocked, bladeHit(person.fighter, this.fighter, blocked).killed);
   }
 
   /** The player has been struck. */
-  private playerHit(blocked: boolean, killed: boolean): void {
+  playerHit(blocked: boolean, killed: boolean): void {
     if (this.shops?.ui.open) this.shops.ui.close(); // being struck ends a trade
     if (killed) {
+      if (this.coop?.fall()) this.down = true;
       this.status.dialog = null; // only a death ends a conversation (LAi_Character_Dead_Process); a blow does not
       this.respawn = DEATH_SECONDS;
-      this.showMessage("You have been killed.");
+      if (!this.down) this.showMessage("You have been killed.");
       this.character?.animator.play("death_1", { loop: false, restart: true });
       this.oneShot = true;
       return;
@@ -1353,7 +1393,7 @@ export class Game {
         action: this.helm || this.mapShip ? -1 : this.nearbyDoor || this.boarding?.canLeave ? ACTION_RELOAD : this.nearbyPerson ? ACTION_TALK : this.shutDoor ? ACTION_CLOSED : -1,
         seaAction: this.seaAction(),
         ...this.seaHud(),
-        prompt: status.prompt ?? "",
+        prompt: this.coop?.notice || (status.prompt ?? ""),
         guide: this.guideLine,
         message: status.message ?? "",
         log: this.log.view(),
@@ -3563,8 +3603,9 @@ export class Game {
    * GameOver: the story stops, the movie plays, and the main menu comes up with Resume and Save off.
    * `over` stays up until a new game or a load, and holds everything still behind the menu.
    */
-  private endGame(kind: string): void {
+  endGame(kind: string): void {
     this.over = true;
+    this.down = false;
     this.respawn = Infinity;
     this.status.dialog = null;
     this.status.prompt = null;
@@ -3953,15 +3994,16 @@ export class Game {
 
   /** What the groups see of the place. */
   private readonly groupsWorld: GroupsWorld<object> = {
-    all: () => [this.me, ...this.people],
+    all: () => [this.me, ...this.people, ...(this.coop?.avatars.values() ?? [])],
     groupOf: (who) => {
       if (who === this.me) return "player";
-      const { side, sheet } = who as Person;
+      const { side, sheet, remote } = who as Person;
+      if (remote) return "player";
       if (side) return side === CREW ? "player" : "brdenemy";
       return sheet?.get("chr_ai.group") ?? "";
     },
     dead: (who) => (who === this.me ? this.respawn > 0 : (who as Person).dead),
-    armed: (who) => (who === this.me ? !!this.session.player.get("equip.blade") : this.hasBlade(who as Person)),
+    armed: (who) => (who === this.me ? !!this.session.player.get("equip.blade") : (who as Person).remote !== undefined || this.hasBlade(who as Person)),
     pos: (who) => (who === this.me ? this.player.pos : (who as Person).pos),
     yaw: (who) => (who === this.me ? this.player.bodyYaw : (who as Person).yaw),
     height: CHARACTER_HEIGHT,
@@ -4805,7 +4847,19 @@ export class Game {
   }
 
   /** New Game from the menu: the start of the game, with nothing remembered. */
-  async newGame(): Promise<void> {
+  /** A lobby's game, already playing, from here on: with what a captain sets out with, where the host is. */
+  async joinIn(): Promise<void> {
+    this.shops?.outfitPlayer(true);
+    void this.wearEquipment();
+    this.orders.clear();
+    this.travel = null;
+    const host = this.coop?.link.player(this.coop.link.host)?.place ?? "";
+    const to = this.table.get(host) ?? this.table.get(this.shipAt) ?? this.table.get("oxbay_port")!;
+    if (to.hasSea) this.moorShip(to.id);
+    await this.enter(to.id, "reload", to.reloads[0]?.name ?? "reload1");
+  }
+
+  async newGame(begin = true): Promise<void> {
     this.groups.forget();
     this.wounds.clear();
     this.stayed = 0;
@@ -4831,7 +4885,7 @@ export class Game {
     this.travel = null;
     await this.bootScripts(false);
     this.startClock();
-    await this.enter(FIRST_LOCATION, "reload", "reload1"); // NewGame_continue in seadogs.c
+    if (begin) await this.enter(FIRST_LOCATION, "reload", "reload1"); // NewGame_continue in seadogs.c
   }
 
   /** The player's equip attributes on the model, which quests and the items screen change. */
@@ -4867,7 +4921,7 @@ export class Game {
   private closeChained = false;
 
   /** Quests' orders, by character. */
-  private readonly orders = new Map<Obj, Order>();
+  readonly orders = new Map<Obj, Order>();
   private fightLocked = false;
   private inLocators = new Map<Obj, Set<string>>();
   /** Someone's address changed while a location is loaded. */
@@ -4889,7 +4943,7 @@ export class Game {
   private cameraSpot: Vec3 | null = null;
   private cameraEye: THREE.Vector3 | null = null;
   /** Conversations whose first line is still being fetched. */
-  private talkStarting = 0;
+  talkStarting = 0;
   /** Seconds an actor with an order has been missing from the place they are addressed to. */
   private readonly absentSince = new Map<Obj, number>();
   private readonly stage: Stage = {
@@ -5224,7 +5278,7 @@ export class Game {
     for (const def of this.peopleDefs) this.lastLocation.set(def, this.addressOf(def).location.toLowerCase());
   }
 
-  private gotoPoints(): Vec3[] {
+  gotoPoints(): Vec3[] {
     return this.locators
       .filter((l) => l.groupName.toLowerCase() === "goto")
       .map((l) => ({ x: l.matrix[12], y: l.matrix[13], z: l.matrix[14], yaw: Math.atan2(l.matrix[8], l.matrix[10]) }));
@@ -5576,6 +5630,7 @@ export class Game {
 
   private syncAllHp(): void {
     this.playerHp = this.syncHp(this.session.player, this.fighter, this.playerHp);
+    if (this.coop?.guest) return;
     for (const person of this.people) {
       if (!person.sheet || person.dead) continue;
       person.syncedHp = this.syncHp(person.sheet, person.fighter, person.syncedHp);
@@ -5652,7 +5707,7 @@ export class Game {
   }
 
   /** qmIsNoReload: between StartQuestMovie and EndQuestMovie no door opens. */
-  private get inScene(): boolean {
+  get inScene(): boolean {
     return toNumber(this.session.vm.globals.get("questmovieprocess") as Value ?? 0) > 0 && toNumber(this.session.vm.call("qmIsNoReload", [])) !== 0;
   }
 
@@ -5890,10 +5945,26 @@ export class Game {
     }
     this.status.hp = f.hp;
     this.status.maxHp = f.maxHp;
-    if (this.respawn > 0) {
+    if (this.down) this.respawn = DEATH_SECONDS; // until a friend helps, or the time is up
+    else if (this.respawn > 0) {
       this.respawn -= dt;
       if (this.respawn <= 0 && !this.over) this.endGame(this.boarding ? "boarding" : "land"); // LAi_event_GameOver
     }
+  }
+
+  /** Lying, with friends about who can help. */
+  private down = false;
+
+  /** Up again, with this much of their health. */
+  stand(share: number): void {
+    this.down = false;
+    this.respawn = 0;
+    this.fighter.hp = Math.max(1, this.fighter.maxHp * share);
+    this.session.player.set("chr_ai.hp", this.fighter.hp);
+    this.playerHp = this.fighter.hp;
+    this.oneShot = false;
+    this.player.acting = false;
+    this.showMessage("");
   }
 
   /** The alarm is over: back to normal life, and guards back to their posts. */
@@ -6007,7 +6078,13 @@ export class Game {
       person.acting = false;
       person.fighter.blocking = false;
     }
+    const { fastEnemies, attackOnTheMove } = this.rules;
     if (person.acting) {
+      // Not in the original, whose fighters stand to strike: with the rule on they keep after whoever runs from the blow.
+      if (attackOnTheMove && !animator.finished && distance > FIGHT_REACH * 0.7 && /^attack/i.test(animator.actionName)) {
+        walker?.chase(at, config.combatMoveSpeed, dt);
+        if (walker) person.yaw = walker.yaw;
+      }
       if (!animator.finished) return;
       person.acting = false;
     }
@@ -6019,9 +6096,17 @@ export class Game {
     this.npcAim(person, distance, dt);
     if (person.acting) return;
     if (distance > FIGHT_REACH) {
-      walker?.chase(at, RUN_SPEED, dt);
+      // As fast as a player runs, and as they sprint when they are getting away.
+      const speed = !fastEnemies ? RUN_SPEED : config.runSpeed * (distance > SPRINT_AFTER ? config.sprintMultiplier : 1);
+      walker?.chase(at, speed, dt);
       if (walker) person.yaw = walker.yaw;
-      animator.play("fight run");
+      if (attackOnTheMove && distance < FIGHT_REACH + LUNGE_REACH && person.cooldown <= 0 && Math.random() < npcRates(person.fighter).attack * dt) {
+        person.acting = true;
+        person.cooldown = NPC_ATTACK_GAP + Math.random() * NPC_ATTACK_GAP;
+        animator.play(`attack_${1 + Math.floor(Math.random() * 4)}`, { loop: false, restart: true });
+        return;
+      }
+      animator.play("fight run", { speed: speed / RUN_SPEED });
       // One that runs on the spot (the walk mesh gives no way to a foe who is another's target) is put at the foe's side.
       const mark = person.chaseMark;
       if (!mark || mark.distance - distance > 0.25) person.chaseMark = { distance, time: 0 };
@@ -6072,11 +6157,24 @@ export class Game {
 
   /** The shot on the clip's Fire frame: LAi_ApplyCharacterFireDamage, on the player. */
   private npcShot(person: Person): void {
-    const { pos } = this.player;
     this.sound.play("pistol_shot", person.pos);
-    const range = Math.hypot(person.pos.x - pos.x, person.pos.z - pos.z);
-    if (this.respawn > 0 || range > GUN_RANGE || !this.sees(person)) return;
+    if (this.coop?.guest) return;
+    const mate = person.foe?.remote !== undefined ? (person.foe as Avatar) : null;
+    const { pos } = mate ?? this.player;
+    if (Math.hypot(person.pos.x - pos.x, person.pos.z - pos.z) > GUN_RANGE || !this.sees(person, pos)) return;
+    if (mate) {
+      this.groups.attack(person, mate);
+      return this.coop?.struck(mate, person, true);
+    }
+    if (this.respawn > 0) return;
     this.groups.attack(person, this.me);
+    this.shotBy(person);
+  }
+
+  /** Someone's shot is aimed well enough to have a chance at the player. */
+  shotBy(person: Person): void {
+    const { pos } = this.player;
+    const range = Math.hypot(person.pos.x - pos.x, person.pos.z - pos.z);
     const hit = gunHit(person.fighter, this.fighter, Math.max(0, 1 - range / GUN_RANGE));
     if (hit.damage > 0) this.playerHit(false, hit.killed);
   }
@@ -6108,6 +6206,7 @@ export class Game {
   async enter(locationId: string, group: string, name: string): Promise<void> {
     const def = this.table.get(locationId.toLowerCase());
     if (!def) throw new Error(`no location ${locationId}`);
+    this.coop?.leaving();
     this.loading = true;
     this.loggedOff.clear();
     this.cameraSpot = null; // a new place starts with the camera behind the player (locCameraInit)
@@ -6209,6 +6308,7 @@ export class Game {
       this.initGroups();
       this.restoreAshore();
     }
+    await this.coop?.arriving(def.id.toLowerCase());
     this.placeOfficers(def);
     this.placeFollowers(def);
     this.captured = toNumber(this.session.vm.call("IsLocationCaptured", [def.id])) !== 0;
@@ -6232,6 +6332,7 @@ export class Game {
     this.showMessage(this.status.location); // the log line, as there is no fixed place label
     this.startLocationSound(def);
     this.loading = false;
+    this.coop?.arrived();
     this.faderReady = true;
     this.fadeIn(RELOAD_FADE);
   }
@@ -6493,6 +6594,7 @@ export class Game {
     const mine = loaded.filter((p): p is Person => !!p);
     this.people = [...mine, ...joined];
     for (const person of mine) this.bindPerson(person);
+    if (this.coop?.guest) return; // whoever runs this place says who else is here
     await this.loginFantoms(def);
     await this.loadLeftBehind(def);
   }
@@ -6574,7 +6676,7 @@ export class Game {
 
   private playerModel = "Blaze";
 
-  private async loadPerson(person: PersonDef, gotos: Vec3[]): Promise<Person | null> {
+  async loadPerson(person: PersonDef, gotos: Vec3[]): Promise<Person | null> {
     const mesh = this.mesh!;
     {
       {
@@ -6748,7 +6850,7 @@ export class Game {
     }
   }
 
-  private fantomDef(sheet: Obj, location: string): PersonDef {
+  fantomDef(sheet: Obj, location: string): PersonDef {
     const hp = Number(sheet.get("chr_ai.hp")) || LAI_DEFAULT_HP;
     return {
       id: sheet.get("id"),
@@ -6795,7 +6897,7 @@ export class Game {
   }
 
   /** Clip events to sounds and hits, and the character into the scene. */
-  private bindPerson(person: Person): void {
+  bindPerson(person: Person): void {
     person.character.animator.onEvent = (event) => {
       if (Math.hypot(person.pos.x - this.player.pos.x, person.pos.z - this.player.pos.z) < AUDIBLE_DISTANCE) {
         this.clipSound(event, person.pos, person.walker?.node ?? -1, person.def.animation !== "man", person.bladeOut, person.yaw);
@@ -6915,7 +7017,7 @@ export class Game {
     this.nearbyItem = null;
     this.nearbyButton = null;
     this.status.prompt = null;
-    if (this.respawn > 0 || this.status.dialog || this.shops?.ui.open) return;
+    if (this.respawn > 0 || this.status.dialog || this.shops?.ui.open || this.coop?.fallen) return;
     const { pos } = this.player;
     let best = Infinity;
     for (const link of this.location?.reloads ?? []) {
@@ -7171,8 +7273,10 @@ export class Game {
       if (this.boarding.canLeave) await this.leaveDeck();
       return;
     }
+    if (this.coop?.fallen) return; // the key is held to help them up
     const person = this.nearbyPerson;
     if (person) {
+      if (this.coop && !(await this.coop.take())) return this.showMessage("Someone else is being spoken to here.");
       await this.talk(person);
       return;
     }
@@ -7237,12 +7341,42 @@ export class Game {
     const painted = await new THREE.TextureLoader().loadAsync(`/shirts/${colour}.png?${Date.now()}`).catch(() => null);
     if (this.shirt !== colour) return; // pressed on again while it loaded
     if (!painted) return this.character?.setShirt(SHIRT_COLOURS[colour]);
+    this.character?.setSkin(this.skinTexture(painted));
+  }
+
+  /** A painted shirt as a character wears it. */
+  skinTexture(painted: THREE.Texture): THREE.Texture {
     painted.flipY = false; // the game's textures are stored top row first
     painted.wrapS = painted.wrapT = THREE.RepeatWrapping;
     painted.anisotropy = 16;
     painted.colorSpace = THREE.NoColorSpace;
     painted.needsUpdate = true;
-    this.character?.setSkin(painted);
+    return painted;
+  }
+
+  /** The sail and shirt aside, what another player's game asks of this one. */
+  get onMapNow(): boolean {
+    return !!this.mapShip;
+  }
+
+  get pistolOut(): boolean {
+    return (this.weapon === 2 && this.player.fighting) || this.gunOut;
+  }
+
+  /** In a fight on the water or on a deck, for the others' maps. */
+  get inBattle(): boolean {
+    return !!this.boarding || (!!this.helm && this.enemies.some((e) => e.hostile && !e.war.sinking));
+  }
+
+  /** Where the player is on the world map. */
+  chartPoint(): { x: number; z: number; yaw: number } | null {
+    if (this.mapShip) return { x: round1(this.mapShip.x), z: round1(this.mapShip.z), yaw: Math.round(this.mapShip.yaw * 100) / 100 };
+    return null;
+  }
+
+  /** The story has changed in another game: people may have moved, and doors opened. */
+  storyChanged(): void {
+    if (this.coop?.owner) this.castChanged = true;
   }
 
   /** Tab at sea: SeaCameras_Switch between the ship camera and the deck camera. */
@@ -7505,6 +7639,7 @@ export class Game {
   private updatePeople(dt: number): void {
     const { pos } = this.player;
     this.frameIndex++;
+    if (this.coop?.guest) return this.coop.movePeople(dt);
     for (const person of this.people) {
       const { walker, character } = person;
       const distance = Math.hypot(person.pos.x - pos.x, person.pos.z - pos.z);
@@ -7785,15 +7920,18 @@ export class Game {
     if (this.commands.open && (this.commandsAtSea ? !this.helm : !this.mesh || !!this.helm)) this.commands.close();
     if (this.mesh && !this.loading) {
       this.stayed += dt;
-      this.groups.update(dt);
+      const guest = !!this.coop?.guest;
+      if (!guest) this.groups.update(dt);
       this.bobMooredShip();
       if (this.respawn > 0 || this.status.dialog || ui?.open) Object.assign(this.input, emptyInput());
       else this.updatePlayerOrder(dt);
       this.player.update(this.mesh, this.input, dt);
       this.updateFight(dt);
       this.separatePlayer();
-      this.separatePeople();
-      this.clearDead(dt);
+      if (!guest) {
+        this.separatePeople();
+        this.clearDead(dt);
+      }
       const seated = this.seatPlayer();
       this.input.lookX = 0;
       this.input.lookY = 0;
@@ -7826,6 +7964,7 @@ export class Game {
       if (this.messageTimer <= 0) this.status.message = null;
     }
     this.log.update(dt);
+    this.coop?.update(dt);
     this.updateGuide(dt);
     this.draw();
   }

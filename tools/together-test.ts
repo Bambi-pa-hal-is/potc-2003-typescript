@@ -5,9 +5,11 @@ import { fakePointerLock } from "./fake-lock";
 
 /**
  * Two players in one lobby, each in a browser of their own, on a lobby server of the test's own that only this computer
- * can reach. Pass --show to watch, and names of parts to run only those.
+ * can reach. Pass --show to watch, and names of parts to run only those. --stay leaves the two windows open afterwards,
+ * to play on in: `npm run test:together -- storm --stay` puts both in a storm.
  */
 const args = process.argv.slice(2);
+const stay = args.includes("--stay");
 const only = args.filter((a) => !a.startsWith("--"));
 const out = "shots";
 mkdirSync(out, { recursive: true });
@@ -26,13 +28,14 @@ const check = (name: string, ok: boolean, detail: unknown = "") => {
 const errors: string[] = [];
 const browsers = await Promise.all([0, 1].map((i) => chromium.launch({
   executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe",
-  headless: !args.includes("--show"),
+  headless: !stay && !args.includes("--show"),
   args: ["--use-angle=d3d11", "--ignore-gpu-blocklist", "--enable-webgl", "--window-size=820,560", `--window-position=${i * 830},40`],
 })));
 
 async function player(i: number, name: string): Promise<Page> {
   const page = await browsers[i].newPage({ viewport: { width: 800, height: 450 } });
-  await fakePointerLock(page);
+  if (stay) await page.addInitScript("window.__name = (f) => f"); // the real mouse, for whoever plays on
+  else await fakePointerLock(page);
   page.on("pageerror", (e) => errors.push(`${name}: ${e.message}`));
   page.on("console", (m) => (m.type() === "error" || /script error/i.test(m.text())) && !/Failed to load resource/.test(m.text()) && errors.push(`${name}: ${m.text().slice(0, 300)}`));
   await page.addInitScript((n) => localStorage.setItem("potc.player", n), name);
@@ -43,6 +46,10 @@ async function player(i: number, name: string): Promise<Page> {
 }
 
 const finish = async () => {
+  if (stay) {
+    console.log(failures ? `${failures} failed` : "all passed", "- close both windows to end");
+    await Promise.all(browsers.map((b) => new Promise<void>((gone) => (b.isConnected() ? b.on("disconnected", () => gone()) : gone()))));
+  }
   await Promise.all(browsers.map((b) => b.close()));
   server.kill();
   console.log(failures ? `${failures} failed` : "all passed");
@@ -441,6 +448,73 @@ try {
     await ann.screenshot({ path: `${out}/together-map.png` });
   });
 
+  await part("storm", async () => {
+    // A storm on the world map catches Ann; Ben, near her, sails in after her.
+    await Promise.all([ann, ben].map((p, i) => p.evaluate(async (i) => { const { G } = window as any; if (!G.mapShip) await G.enterMap({ x: i * 900, z: i * 500, yaw: 0.6 }); }, i)));
+    const caught = await ann.evaluate(async () => {
+      const { G, until } = window as any;
+      G.stormGenerator.update = () => null; // only this one
+      G.mapShip.goForward = false;
+      G.mapShip.speed = 0;
+      await G.addMapStorm({ x: G.mapShip.x + 60, z: G.mapShip.z, dirX: -1, dirZ: 0, speed: 12, life: 60 });
+      const ok = await until(() => G.helm && !G.loading, 25000);
+      return { ok, storm: G.stormy, lock: G.stormLock, prompt: G.status.prompt, rain: !!G.rain, lightning: !!G.lightning };
+    });
+    check("a storm on the map catches a ship, and holds her", caught.ok && caught.storm && caught.lock > 40 && caught.rain && caught.lightning, caught);
+    const joined = await ben.evaluate(async () => {
+      const { G, until, wait } = window as any;
+      G.stormGenerator.update = () => null;
+      const there = await until(() => /^sea:/.test(G.coop.link.others[0].place) && G.coop.link.others[0].chart, 5000);
+      const { chart } = G.coop.link.others[0];
+      G.mapShip.x = chart.x + 5; G.mapShip.z = chart.z + 5; G.mapShip.goForward = false; G.mapShip.speed = 0;
+      await wait(1500);
+      const { prompt } = G.status;
+      void G.interact();
+      const ok = await until(() => G.helm && !G.loading && G.enemies.length === 1, 25000);
+      return { there, prompt, ok, storm: G.stormy, lock: G.stormLock, rain: !!G.rain, lightning: !!G.lightning, guest: G.coop.guest, same: G.coop.place === G.coop.link.others[0].place };
+    });
+    check("a friend who sails in after her is in the same storm", joined.ok && joined.same && joined.guest && joined.storm && joined.lock > 40 && joined.rain && joined.lightning, joined);
+    await sameSkies("the storm has the same sky, wind and waves for both");
+    const [seas] = await skies();
+    check("and its waves are high", Math.max(...seas.waves) - Math.min(...seas.waves) > 0.3 && seas.storm, seas);
+    // Seven seconds of it: the bolts each sees, and what it does to the ships.
+    const weathered = await Promise.all([ann, ben].map((p) => p.evaluate(async () => {
+      const { G } = window as any;
+      const hp = G.flagship.hp;
+      const sp = G.flagship.sp;
+      const bolts: Record<number, [number, number]> = {};
+      const begun = performance.now();
+      while (performance.now() - begun < 7000) {
+        await new Promise(requestAnimationFrame);
+        const s = G.lightning;
+        if (!s || s.slot < 0 || s.slot in bolts || s.life <= 0) continue;
+        const { x, y } = s.bolt.material.map.offset;
+        bolts[s.slot] = [Math.round((x + y * 10) * 1000), Math.atan2(s.bolt.position.x - G.camera.position.x, s.bolt.position.z - G.camera.position.z)];
+      }
+      return { bolts, hp: [hp, G.flagship.hp], sp: [sp, G.flagship.sp] };
+    })));
+    const [a, b] = weathered;
+    const both = Object.keys(a.bolts).filter((slot) => slot in b.bolts).map(Number);
+    const unlike = both.filter((slot) => a.bolts[slot][0] !== b.bolts[slot][0] || Math.abs(Math.sin(a.bolts[slot][1] - b.bolts[slot][1])) > 0.1);
+    check("both see the same bolts", both.length >= 5 && !unlike.length && Math.abs(Object.keys(a.bolts).length - Object.keys(b.bolts).length) <= 1, { both: both.length, unlike, a: a.bolts, b: b.bolts });
+    check("it wears both ships down", weathered.every((w) => w.hp[1] < w.hp[0] && w.hp[1] > 0), weathered.map(({ hp, sp }) => ({ hp, sp })));
+    await ann.waitForTimeout(500);
+    const hulls = await Promise.all([ann, ben].map((p) => p.evaluate(() => { const { G } = window as any; return { mine: G.flagship.hp, friends: G.enemies.find((e: any) => e.friend)?.war.hp }; })));
+    check("and each knows how the other's ship is", Math.abs(hulls[0].mine - hulls[1].friends) < 10 && Math.abs(hulls[1].mine - hulls[0].friends) < 10, hulls);
+    await Promise.all([ann, ben].map((p, i) => p.screenshot({ path: `${out}/together-storm-${i}.png` })));
+    if (stay) return;
+    // It lets go after a minute: that wait is cut short here.
+    const left = await Promise.all([ann, ben].map((p) => p.evaluate(async () => {
+      const { G, until } = window as any;
+      await G.openWorldMap();
+      const held = !G.mapShip && !!G.helm;
+      G.stormLock = 0.2;
+      const free = await until(() => G.stormLock === 0, 3000);
+      await G.openWorldMap();
+      return { held, free, map: !!G.mapShip, storm: G.stormy };
+    })));
+    check("there is no way out until it lets go, and then both sail on", left.every((o) => o.held && o.free && o.map && !o.storm), left);
+  });
   await part("sea", async () => {
     // Ann meets a ship; Ben sees the battle on the map and joins it.
     await ann.evaluate(async () => {

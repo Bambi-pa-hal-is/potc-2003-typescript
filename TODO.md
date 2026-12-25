@@ -423,6 +423,9 @@ Known limits:
   the wind and the lightning are worked out from that alone, so they are the same everywhere. Whoever comes to a place
   first brings its weather, and the server gives it to those who come after. Single drops of rain still differ, and on the
   world map everyone has their own.
+- **Storms** (`npm run test:together -- storm`; add `--stay` to be put in one with two windows): one on the map catches whoever is
+  under it, and a friend who sails in after them gets the same storm, waves and bolts. Each ship is worn down by her own game,
+  and has her own minute before it lets go.
 - **A new lobby begins on Oxbay's dock**, by the original's own `Tut_SkipTutorialOnShip`; guests get the same kit.
 - **In a lobby Esc only frees the mouse**, and a second Esc is the menu: the others play on, so there is nothing to pause.
 - Shots on forts are counted by each game for itself.

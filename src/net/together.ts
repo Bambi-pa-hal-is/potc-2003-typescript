@@ -244,7 +244,7 @@ export class Together {
     const { location } = game;
     if (game.helm) this.dyeOwn();
     if (location && game.mesh && !game.boarding && !game.groups.alarmActive) this.safe = { place: location.id, group: game.session.player.get("location.group"), locator: game.session.player.get("location.locator") };
-    this.clocks.self = 0;
+    this.clocks.self = this.clocks.date = 0; // a day may have gone by on the way: the others are told at once
   }
 
   private dyeOwn(): void {

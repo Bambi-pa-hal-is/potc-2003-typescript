@@ -21,6 +21,7 @@ import { PRESETS, type Look, SeaParticles, type ParticleSystem, type PresetName 
 import { BladeTrail } from "./bladetrail";
 import { BodySplash, Flies } from "./landanimals";
 import { planWildlife, Wildlife } from "./wildlife";
+import { periscopeDay, SeaCreatures } from "./seacreatures";
 import { dropCargo, goodDepth, PICKUP_CHECK_SECONDS, type FloatingGood } from "./seagoods";
 import { Battery, cannonDamage, FORT_ABORDAGE, FORT_NORMAL } from "./fort";
 import { Captain, type Shot, type Task, type Waters } from "./captain";
@@ -494,6 +495,7 @@ export class Game {
   private turnLeft = 0;
   /** BallSplash: where balls fall in. */
   private wildlife: Wildlife | null = null;
+  private creatures: SeaCreatures | null = null;
   private bodySplashes: { splash: BodySplash; drawn: { look: Look; sprites: BodySplash["sprites"] } }[] = [];
   /** The player is over the sea in a jump or a fall. */
   private aboveSea = false;
@@ -1650,8 +1652,36 @@ export class Game {
     if (storm) this.showMessage("A storm!");
     // CreateSeaAnimals: a flock about the sea's origin, unless rain, night or storm.
     await this.releaseGulls([{ x: 0, z: 0 }]);
+    await this.releaseSeaCreatures();
     this.loading = false;
     this.fadeIn(SEA_FADE_IN);
+  }
+
+  /** sea.c's Sharks and CreateSeaAnimals' fish schools, in every sea. */
+  private async releaseSeaCreatures(): Promise<void> {
+    const { helm } = this;
+    if (!helm) return;
+    const now = this.session.vm.globals.get("environment");
+    const at = (name: string) => (now instanceof Obj ? toNumber(now.get(name)) : 0);
+    const periscope = !this.seaIsland && periscopeDay(at("date.year"), at("date.month"), at("date.day"), at("time"));
+    this.creatures = await SeaCreatures.load(
+      { parent: this.level, above: this.afterSeaWorld, depth: { sceneDepth: this.afterSeaDepth, viewport: this.afterSeaViewport }, lighting: this.lighting },
+      { x: helm.x, y: SEA_CAMERA_HEIGHT, z: helm.z },
+      periscope,
+    );
+  }
+
+  private updateSeaCreatures(dt: number): void {
+    const { creatures, helm, shipModel } = this;
+    if (!creatures || !helm || !shipModel) return;
+    const eye = this.camera.position;
+    const ships = [{ x: helm.x, z: helm.z, width: shipModel.width, length: shipModel.length }];
+    for (const e of this.enemies) if (!e.fort) ships.push({ x: e.war.helm.x, z: e.war.helm.z, width: e.width, length: e.length });
+    const waves = this.sea?.waves;
+    const surface = (x: number, z: number) => waves?.sample(x, z).y ?? 0;
+    // Sharks feel for land from 100 m up to 50 m down.
+    const land = this.colliders.length ? (x: number, z: number) => this.isShoal(x, z, -50) : null;
+    creatures.update(dt, { x: eye.x, y: eye.y, z: -eye.z }, ships, surface, land);
   }
 
   private seaParticles(): SeaParticles {
@@ -1969,6 +1999,7 @@ export class Game {
       this.camera.position.set(eye.x, eye.y, -eye.z);
       this.camera.lookAt(target.x, target.y, -target.z);
     }
+    this.updateSeaCreatures(dt * steps);
     input.jumpPressed = false;
     this.player.pos.x = helm.x;
     this.player.pos.z = helm.z;
@@ -5921,6 +5952,8 @@ export class Game {
     this.fadingItems = [];
     this.butterflies = null;
     this.wildlife?.dispose();
+    this.creatures?.dispose();
+    this.creatures = null;
     this.wildlife = null;
     this.bodySplashes = [];
     for (const trail of this.bladeTrails.values()) trail.dispose();

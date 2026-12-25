@@ -5,6 +5,7 @@ import type { DialogSession } from "../engine/dialog";
 import type { ShipStats } from "../engine/sailing";
 import { CHARGE_RULES, type Charge, type Gun, type ShipClass } from "../engine/seabattle";
 import type { MapIsland, MapLocation } from "../engine/worldmap";
+import { walkMap, type WalkMap } from "../engine/shipcrew";
 import type { SaveEntry, SaveStore } from "../engine/savegame";
 import { parseScript } from "../script/parser";
 import { Obj, toNumber, toText, type Value } from "../script/vm";
@@ -337,6 +338,12 @@ export class Shops {
       if (id === code("msg_interface_delete_save_file")) {
         this.saves = this.saves.filter((s) => s.name !== plain(args[3]));
         void this.store?.remove(plain(args[3]));
+        return 1;
+      }
+      if (id === code("ai_message_add_ship")) {
+        const [, , , , count, verts, graph, types] = args;
+        const list = (v: Value) => (Array.isArray(v) ? v.map(toNumber) : []);
+        this.walk = walkMap(toNumber(count), list(verts), list(graph), list(types));
         return 1;
       }
       if (id === code("ai_message_group_get_attack_hp")) {
@@ -1012,6 +1019,9 @@ export class Shops {
 
   /** Group_GetAttackHP, which only the ships on the water can answer. */
   attackHp: (group: string, distance: number) => number = () => 0;
+  /** What Ship_Walk_Create last sent to PeopleOnShip. */
+  private walk: WalkMap | null = null;
+  private walksReady = false;
 
   /**
    * SeaLogin's end: the player's own group with the companions in it, the captains told their groups, and each group
@@ -1076,6 +1086,16 @@ export class Shops {
   checkGroupTask(group: string): void {
     const attacks = toNumber(this.seaGroup(group)?.get("Task") ?? "") === this.session.vm.defines.get("aitask_attack");
     if (attacks && this.seaGroup(this.seaGroup(group)!.get("Task.Target"))) this.session.events?.run("AIAttack_CheckTask", [group]);
+  }
+
+  /** Ship_Walk_Create: where the hands go on this captain's kind of ship. Null for one shipWalk.c has no map of. */
+  shipWalk(captain: Obj): WalkMap | null {
+    const { events, vm } = this.session;
+    if (!this.walksReady) events?.run("Ship_Walk_Init");
+    this.walksReady = true;
+    this.walk = null;
+    events?.runWith("Ship_Walk_Create", [toNumber(captain.get("index")), captain.path("Ship", true) ?? vm.globals.get("peopleonship") ?? ""]);
+    return this.walk;
   }
 
   /** Ship_FireAction's end: the player's group is at them, and they choose between fighting back and running. */

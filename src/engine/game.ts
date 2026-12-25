@@ -15,6 +15,7 @@ import { bring2Range, Helm, KNOTS_TO_METRES, stormHullDamage, stormSailDamage, s
 import { ShadowSystem, type ShadowCaster, type V3 } from "./shadows";
 import { BrowserStore, dumpObj, dumpTables, packOrder, QUEST_FLAGS, restoreObj, restoreTables, SAVE_VERSION, type SavedGame, unpackOrder } from "./savegame";
 import { ShipModel } from "./ship";
+import { Crew, SHIP_SAIL, SHIP_STORM, SHIP_WAR, ShipCrew } from "./shipcrew";
 import { FireEffects } from "./shipfire";
 import { SeaParticles, type ParticleSystem } from "./particles";
 import { dropCargo, goodDepth, PICKUP_CHECK_SECONDS, type FloatingGood } from "./seagoods";
@@ -520,6 +521,8 @@ export class Game {
   /** rigging.dll's FLAG: each ship's flags, by nation. */
   private readonly flags = new Map<ShipModel, ShipFlags>();
   private flagTexture: THREE.Texture | null = null;
+  /** PEOPLE_ON_SHIP: the hands on each deck; null for a ship with no walk map. */
+  private readonly crews = new Map<ShipModel, ShipCrew | null>();
   private foamLoading = false;
   /** SINKEFFECT: the planks of ships gone down, and the four plank models they are drawn with. */
   private wreckage: { piece: Flotsam; mesh: THREE.Object3D }[] = [];
@@ -2185,6 +2188,7 @@ export class Game {
       this.foams.delete(model);
     }
     this.updateFlags(dt);
+    this.updateCrews(dt);
     for (const [model, helm] of afloat) {
       let foam = this.foams.get(model);
       if (!foam) {
@@ -2219,6 +2223,38 @@ export class Game {
       }
       model.group.updateMatrix();
       flags.update(dt, model.group.matrix, this.wind.angle);
+    }
+  }
+
+  /** PEOPLE_ON_SHIP for every ship afloat; one going down loses hers, as MSG_SHIP_DELETE has it. */
+  private updateCrews(dt: number): void {
+    const { shops, camera } = this;
+    if (!shops) return;
+    const ships = new Map<ShipModel, { captain: Obj; war: Warship }>();
+    if (this.shipModel && this.flagship && !this.flagship.sinking) ships.set(this.shipModel, { captain: this.session.player, war: this.flagship });
+    for (const e of this.enemies) if (!e.fort && !e.war.sinking) ships.set(e.model, { captain: e.captain, war: e.war });
+    for (const [model, crew] of this.crews) {
+      if (ships.has(model)) continue;
+      crew?.dispose();
+      this.crews.delete(model);
+    }
+    const eye = new THREE.Vector3(camera.position.x, camera.position.y, -camera.position.z);
+    const horizontal = 2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * camera.aspect);
+    for (const [model, { captain, war }] of ships) {
+      let crew = this.crews.get(model);
+      if (crew === undefined) {
+        const map = shops.shipWalk(captain);
+        const cursed = toNumber(captain.get("Ship.Type")) === this.session.vm.defines.get("ship_black_pearl") && toNumber(this.session.vm.call("Whr_IsNight", [])) !== 0;
+        crew = map && new ShipCrew(new Crew(map, war.crew), this.lighting, cursed);
+        if (crew) this.level.add(crew.group);
+        this.crews.set(model, crew);
+      }
+      // Ship_CheckMainCharacter sets the mode for the player's ship only; the others stay as Ship_Create left them.
+      const own = model === this.shipModel;
+      const mode = !own ? SHIP_SAIL : this.stormLock > 0 ? SHIP_STORM : this.enemyClose ? SHIP_WAR : SHIP_SAIL;
+      model.group.updateMatrix();
+      // From the deck camera the player's own hands are left out (IsOnDeck, with HidePeopleOnDeck on by default).
+      crew?.update(dt, mode, model.group.matrix, eye, horizontal, !(own && this.deckView));
     }
   }
 
@@ -5780,6 +5816,8 @@ export class Game {
     this.waterRings?.clear();
     for (const flags of this.flags.values()) flags.dispose();
     this.flags.clear();
+    for (const crew of this.crews.values()) crew?.dispose();
+    this.crews.clear();
     this.gulls = null;
     this.wreckage = [];
     this.splashes?.clear(); // they live outside the level, but belong to this sea

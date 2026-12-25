@@ -162,7 +162,7 @@ export class Animator {
   }
 
   /** speed multiplies the clip rate, which keeps feet planted when run_speed differs from the clip. */
-  play(name: string, options: { loop?: boolean; speed?: number; restart?: boolean } = {}): boolean {
+  play(name: string, options: { loop?: boolean; speed?: number; restart?: boolean; blend?: number } = {}): boolean {
     const action = this.ani.actions.get(name.toLowerCase());
     if (!action) return false;
     const speed = options.speed ?? 1;
@@ -180,7 +180,7 @@ export class Animator {
       done: false,
     };
     const fromData = Number(action.data["blend time"]);
-    this.blendTime = this.previous ? (Number.isFinite(fromData) && fromData > 0 ? Math.min(fromData, 0.3) : 0.2) : 0;
+    this.blendTime = options.blend !== undefined ? options.blend : this.previous ? (Number.isFinite(fromData) && fromData > 0 ? Math.min(fromData, 0.3) : 0.2) : 0;
     this.blend = this.blendTime > 0 ? 0 : 1;
     return true;
   }
@@ -228,6 +228,11 @@ export class Animator {
       const a = an.rootPositions[f0 * 3 + i];
       root[i] = a + (an.rootPositions[f1 * 3 + i] - a) * k;
     }
+  }
+
+  /** Time goes by with nobody looking: the clip moves on and no bone is posed. */
+  pass(dt: number): void {
+    if (this.current) this.advance(this.current, dt);
   }
 
   update(dt: number): void {

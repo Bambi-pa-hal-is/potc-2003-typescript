@@ -530,6 +530,25 @@ describe("booting the real game", () => {
     expect(session.player.get("quest.Story_BerangereStartTalkingToBlaze.win_condition")).toBe("Story_BerangereStartTalkingToBlaze");
   });
 
+  it("takes each ship's walk map from Ship_Walk_Create", () => {
+    const { player, vm } = session;
+    const before = player.get("Ship.Type");
+    const types = vm.globals.get("shipstypes") as unknown as Obj[];
+    const without = new Set<string>();
+    for (let type = 0; type < toNumber(vm.defines.get("ship_types_quantity")); type++) {
+      player.set("Ship.Type", type);
+      const map = shops.shipWalk(player);
+      if (!map) without.add(types[type].get("name"));
+      else {
+        expect(map.points.length).toBeGreaterThan(4);
+        expect(map.paths.length).toBeGreaterThan(4);
+        expect(map.points.every((p) => Number.isFinite(p.x + p.y + p.z + p.type))).toBe(true);
+      }
+    }
+    player.set("Ship.Type", before);
+    expect([...without]).toEqual(["Fearless"]); // shipWalk.c has no case for her
+  });
+
   it("lets AIAttack.c share out the tasks of a sea fight, and break it off", () => {
     const { vm } = session;
     const ids = ["Remy Gatien", "Yves Giner", "Begon Monchaty"];

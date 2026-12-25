@@ -91,6 +91,14 @@ export class WorldEvents {
     this.data = held;
   }
 
+  /** One handler, as the event it waits for would run it: data is what GetEventData gives it. */
+  runWith(fn: string, data: Value[]): void {
+    const held = this.data;
+    this.data = [...data];
+    this.run(fn);
+    this.data = held;
+  }
+
   update(dt: number): void {
     const due = this.posted.filter((p) => (p.left -= dt) <= 0);
     this.posted = this.posted.filter((p) => p.left > 0);

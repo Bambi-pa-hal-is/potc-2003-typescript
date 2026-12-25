@@ -190,6 +190,27 @@ export class Animator {
     return true;
   }
 
+  /**
+   * Location.dll 0x1000e440: standing still is one of several clips, played to its end, and then another is picked, each
+   * as likely as its "Probability" in the .ani file says (1 where it says nothing).
+   */
+  rest(clips: readonly string[], random: () => number = Math.random): void {
+    const { current } = this;
+    if (current && clips.some((c) => c.toLowerCase() === current.action.name.toLowerCase())) {
+      current.loop = false;
+      current.speed = 1;
+      if (!current.done) return;
+    }
+    const chance = (clip: string) => {
+      const action = this.ani.actions.get(clip.toLowerCase());
+      const given = Number.parseFloat(action?.data["probability"] ?? "1");
+      return action ? Math.min(1, Math.max(0, Number.isFinite(given) ? given : 1)) : 0;
+    };
+    let at = random() * clips.reduce((sum, c) => sum + chance(c), 0);
+    const pick = clips.find((c) => (at -= chance(c)) < 0) ?? clips.find((c) => this.has(c));
+    if (pick) this.play(pick, { loop: false, restart: true });
+  }
+
   private advance(track: Track, dt: number): void {
     const { action } = track;
     const rate = this.an.fps * action.rate * track.speed;

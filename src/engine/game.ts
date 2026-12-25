@@ -66,7 +66,8 @@ import { bootStory, doorOpen, LOCATION_LOAD, LOCATION_UNLOAD, location as storyL
 import { Obj, toNumber, toText, type Value } from "../script/vm";
 import { gameFile, gameText } from "./vfs";
 import { approach } from "./approach";
-import { CITIZEN_PACE, PATROL_PACE, Walker, partBodies } from "./walker";
+import { Fright, Habit, type Body } from "./habits";
+import { CITIZEN_PACE, WALK_SPEED, Walker, partBodies } from "./walker";
 import { interiorAmbient, parseWeather, shadowSunDirection, sunDirection, type Weather } from "./weather";
 import { WalkMesh, type Vec3 } from "./walkmesh";
 
@@ -118,15 +119,18 @@ const PASSING_GAP = 0.64;
 const LOCATOR_BODY_SLACK = 0.3;
 const MAX_PEOPLE = 40;
 
-/** Standing clips by script type. The first the skeleton has is used. */
-const IDLE_CLIPS: Record<string, string[]> = {
-  Sit: ["Sit_Look_Around", "idle_2"],
-  Barman: ["Barman_idle", "idle_2"],
-  Huber: ["Gov_think_1", "Gov_Look_Around", "idle_2"],
-  // LAi_type_poor_Init: the beggar's idle actions are Ground_sitting, Ground_look_around and Ground_Scratch.
-  Poor: ["Ground_sitting", "idle_2"],
-};
-const WANDERERS = new Set(["Citizen", "Patrol", "Waitress"]);
+/** characters.c: SetDefaultStayIdle, SetDefaultSitIdle, SetHuberAnimation and LAi_type_poor_Init, one picked after another. */
+const STAND = Array.from({ length: 10 }, (_, i) => `idle_${i + 1}`);
+const SIT = ["Sit_Look_Around", "Sit_Lower_head", "Sit_WaveFly", "Sit_Blew_1", "Sit_Blew_1", "Sit_Blew_1"];
+const GOVERN = ["Gov_ObserveHands", "Gov_LegOnLeg", "Gov_Look_Around", "Gov_think_1", "Gov_think_2"];
+const BEG = ["Ground_sitting", "Ground_look_around", "Ground_Scratch"];
+const STAND_ARMED = ["fight stand_1", "fight stand_2", "fight stand_3", "fight stand_4"];
+/** By the clip that names the pose. */
+const POSES = new Map([STAND, SIT, GOVERN, BEG].flatMap((clips) => clips.map((c) => [c, clips] as const)));
+/** The pose of a trade. All the rest stand. */
+const TRADE_POSE: Record<string, string> = { sit: SIT[0], huber: GOVERN[3], poor: BEG[0] };
+/** LAi_type_player_CharacterUpdate: a weapon held this long with nothing done is put away. */
+const WEAPON_IDLE_SECONDS = 300;
 
 export interface Status {
   location: string;
@@ -143,7 +147,6 @@ export interface Status {
 const RUN_SPEED = 3.3; // "Walk speed" of the run clip
 const FIGHT_REACH = 1.9;
 /** From LAi_afraid.c: closer than this and a frightened person runs. */
-const AFRAID_RUN_DISTANCE = 5;
 const PERSONAL_SPACE = 0.9;
 const AUDIBLE_DISTANCE = 30;
 const GUN_RANGE = 30;
@@ -346,9 +349,8 @@ const BOARDERS = 2;
 const FIGHTERS = new Set(["guardian", "patrol", "warrior", "officer", "monkey"]);
 /** The types that fear an enemy: how near one must come, and how far off they breathe again. */
 const TIMID: Record<string, { come: number; leave: number }> = {
-  citizen: { come: 5, leave: 10 },
+  citizen: { come: 5, leave: 5 },
   merchant: { come: 4.5, leave: 5.5 },
-  priest: { come: 4.5, leave: 5.5 },
   barman: { come: 3, leave: 4.5 },
   waitress: { come: 5, leave: 5 },
   poor: { come: 5, leave: 5 },
@@ -388,6 +390,12 @@ interface Person {
   owed: number;
   gotos: Vec3[];
   idle: string;
+  /** What they do while nobody bothers them, by their LAi type. */
+  habit?: Habit | null;
+  /** Where a citizen without a blade is with being afraid. */
+  fright?: (Fright & { fled?: boolean; to?: Vec3; of?: object }) | null;
+  /** A clip the habit has them play over the idle ones. */
+  clip?: { name: string; loop: boolean; started?: boolean } | null;
   fighter: Fighter;
   armed: boolean;
   hostile: boolean;
@@ -1057,7 +1065,15 @@ export class Game {
     const animator = person.character.animator;
     person.dead = true;
     person.acting = true;
-    const clips = ["death_0", "death_1", "death_2", "death_3"].filter((c) => animator.has(c));
+    person.habit?.interrupt();
+    // characters.c: SetDefaultFightDead with a weapon out, else what the pose has: SetAfraidDead, SetDefaultSitDead and so on.
+    const pose = POSES.get(person.idle);
+    const falls = person.bladeOut ? ["death_0", "death_1", "death_2", "death_3"]
+      : pose === BEG ? ["Ground_Death"]
+      : pose === SIT ? ["Sit_Death"]
+      : person.afraid && person.hostile ? ["death_afraid_1", "death_afraid_2"]
+      : ["death_citizen_1", "death_citizen_2"];
+    const clips = falls.filter((c) => animator.has(c));
     animator.play(clips[Math.floor(Math.random() * clips.length)] ?? "death_0", { loop: false, restart: true });
     this.personDied(person);
   }
@@ -1214,6 +1230,7 @@ export class Game {
     // The dialog file may take a moment to fetch: until the first line is up, the conversation is still to begin, and the
     // quest that waits for it to end (afterTalk) must not take the empty screen for an end.
     this.talkStarting++;
+    person.habit?.startTalk();
     let line: Awaited<ReturnType<typeof this.session.start>>;
     try {
       line = await this.session.start(person.sheet);
@@ -1222,6 +1239,7 @@ export class Game {
     }
     if (this.respawn > 0 || person.dead || person.hostile) return;
     if (!line) {
+      person.habit?.endTalk();
       this.showMessage(`${person.def.name} has nothing to say.`);
       return;
     }
@@ -1280,7 +1298,7 @@ export class Game {
     person.walker = new Walker(this.mesh, start, person.yaw, this.gotoPoints(), () => this.aiRandom(), CITIZEN_PACE);
     person.pos = person.walker.pos;
     person.idle = person.def.type === "Sit" ? "idle_1" : person.idle;
-    person.character.animator.play(person.idle);
+    this.rest(person);
 
   }
 
@@ -3924,7 +3942,8 @@ export class Game {
     const armed = type === "citizen" && this.hasBlade(person);
     if (armed && at && groups.isTarget(person, at)) return at;
     if ((this.frameIndex + person.phase) % 4) return at;
-    // Once afraid they are so until the enemy is a little farther off, or in a citizen's case has let them run.
+    if (person.fright && at && !person.fright.over && !this.groupsWorld.dead(at)) return at;
+    // Once afraid they are so until the enemy is a little farther off. A citizen's fright ends by itself (LAi_afraid.c).
     const near = groups.nearEnemy(person, at && !armed ? reach.leave : reach.come, !at);
     person.afraid = !armed;
     return near;
@@ -3948,6 +3967,102 @@ export class Game {
       if (next && gap(world.pos(next), pos) < OFFICER_FIGHT_RANGE && gap(world.pos(next), person.pos) < OFFICER_FIGHT_RANGE) return next;
     }
     return null;
+  }
+
+  /** On their feet, in a chair or on the ground, by the pose they have. */
+  private rest(person: Person): void {
+    person.character.animator.rest(POSES.get(person.idle) ?? [person.idle]);
+  }
+
+  private playClip(person: Person): void {
+    const { clip } = person;
+    if (!clip || clip.started) return;
+    clip.started = true;
+    if (!person.character.animator.play(clip.name, { loop: clip.loop, restart: true })) person.clip = null;
+  }
+
+  /** What they do by their type, which a quest may change under them. */
+  private habitOf(person: Person): Habit | null {
+    const type = this.typeOf(person);
+    if (person.habit?.type === type) return person.habit;
+    person.habit?.interrupt();
+    person.clip = null;
+    if (!Habit.has(type) || isLying(person) || (type === "sit" && person.walker)) return (person.habit = null);
+    if (person.walker) {
+      const pose = TRADE_POSE[type] ?? STAND[0];
+      person.idle = person.character.animator.has(pose) ? pose : STAND[0];
+    }
+    return (person.habit = new Habit(type, this.bodyOf(person), person.yaw));
+  }
+
+  /** The rand of what people do for themselves. Citizens' walks have their own, which the comparison with the original seeds. */
+  habitRoll = (max: number) => Math.floor(Math.random() * (max + 1));
+
+  private bodyOf(person: Person): Body {
+    const kept = new Map<string, number>();
+    const { sheet } = person;
+    const spot = (group: string, locator: string) => {
+      const m = this.findLocator(group, locator)?.matrix;
+      return m && { x: m[12], y: m[13], z: m[14], yaw: Math.atan2(m[8], m[10]) };
+    };
+    return {
+      roll: (max) => this.habitRoll(max),
+      woman: sheet?.get("sex") === "woman",
+      pos: () => person.pos,
+      near: (radius, visible) => {
+        const all = [this.me as object, ...this.people].flatMap((who) => {
+          if (who === person || this.groupsWorld.dead(who)) return [];
+          const at = this.groupsWorld.pos(who);
+          const distance = Math.hypot(at.x - person.pos.x, at.y - person.pos.y, at.z - person.pos.z);
+          if (distance > radius || (visible && !this.sees(person, at))) return [];
+          const me = who === this.me;
+          const other = me ? null : (who as Person);
+          return [{
+            type: other ? this.typeOf(other) : "player",
+            pos: at,
+            distance,
+            me,
+            fighting: other ? other.bladeOut : this.player.fighting,
+            habit: other && !other.hostile && !(other.sheet && this.orders.has(other.sheet)) ? other.habit ?? null : null,
+          }];
+        });
+        return all.sort((a, b) => a.distance - b.distance);
+      },
+      spot,
+      spots: (group) => this.locators.filter((l) => l.groupName.toLowerCase() === group).map((l) => l.name),
+      walk: (to) => {
+        const { walker } = person;
+        const mesh = this.mesh;
+        if (!walker || !mesh) return false;
+        return walker.goTo(mesh.findNode(to).node >= 0 ? to : mesh.nearestPoint(to), WALK_SPEED);
+      },
+      walking: () => !!person.walker?.walking,
+      halt: () => {
+        if (person.walker) person.walker.walking = false;
+      },
+      teleport: (to) => {
+        person.walker?.teleport(to);
+        if (person.walker) person.pos = person.walker.pos;
+      },
+      play: (clip, loop) => {
+        person.clip = clip ? { name: clip, loop } : null;
+      },
+      played: () => !person.clip || (!!person.clip.started && person.character.animator.finished),
+      say: (sound) => this.sound.play(sound, person.pos),
+      threatened: () => !!this.groups.nearEnemy(person, 5),
+      sneak: () => toNumber(this.session.player.get("skill.Sneak") || 0),
+      // DialogMain, with LAi_type_player_CanDialog: not over another conversation, and not with a weapon drawn.
+      addressPlayer: () => {
+        const busy = this.status.dialog || this.speaker || this.talkStarting || this.shops?.ui.open || this.shopOpening || this.loading ||
+          this.inScene || this.boarding || this.player.fighting || this.respawn > 0 || this.afterTalk || this.orders.has(this.session.player);
+        if (busy || !this.canTalkTo(person) || this.shunsTalk(person)) return false;
+        void this.talk(person);
+        return true;
+      },
+      stroll: () => person.walker?.stroll(),
+      get: (name) => (sheet ? toNumber(sheet.get(`chr_ai.type.${name}`) || 0) : kept.get(name) ?? 0),
+      set: (name, value) => void (sheet ? sheet.set(`chr_ai.type.${name}`, value) : kept.set(name, value)),
+    };
   }
 
   /** LAi_group_Init, at every load. What was made of the groups since is kept over it (LoadDataRelations). */
@@ -4016,7 +4131,8 @@ export class Game {
     }
     walker?.update(dt, false);
     if (walker) person.yaw = walker.yaw;
-    animator.play(walker?.walking ? "run" : person.idle);
+    if (walker?.walking) animator.play("run");
+    else this.rest(person);
   }
 
   /** LAi_BoardingGroupKill and LAi_EnableReload: five seconds after the last enemy here falls. */
@@ -4749,8 +4865,8 @@ export class Game {
       // plain idle from here on.
       const loaded = this.people.find((p) => p.sheet === who);
       if (loaded) {
-        const plain = ["idle_2", "idle_1"].find((c) => loaded.character.animator.has(c));
-        if (plain && who.get("chr_ai.type.mode") !== "lay" && loaded.idle !== plain && loaded.idle !== "Sit_Look_Around") loaded.idle = plain;
+        const plain = STAND.find((c) => loaded.character.animator.has(c));
+        if (plain && who.get("chr_ai.type.mode") !== "lay" && loaded.idle !== plain && POSES.get(loaded.idle) !== SIT) loaded.idle = plain;
       }
       // Entering actor type from sit type starts in stay mode in LAi_actor.c.
       if (order && "sit" in order && order.sit && who.get("chr_ai.type.mode") === "stay") {
@@ -4760,7 +4876,7 @@ export class Game {
     },
     citizen: (who) => {
       const person = this.people.find((p) => p.sheet === who);
-      if (!person || person.dead || !this.mesh || !person.walker || WANDERERS.has(person.def.type)) return;
+      if (!person || person.dead || !this.mesh || !person.walker || person.def.type === "Citizen") return;
       // Edgar Attwood in the Redmond prison: a cell prisoner until the quest makes him a citizen, who then walks off.
       const gotos = this.gotoPoints();
       if (!gotos.length) return;
@@ -4773,7 +4889,7 @@ export class Game {
     },
     stayMode: (who) => {
       const lying = this.people.find((p) => p.sheet === who && isLying(p));
-      if (lying) lying.idle = lying.character.animator.has("idle_2") ? "idle_2" : "idle_1";
+      if (lying) lying.idle = STAND[0];
       const order = this.orders.get(who);
       if (!order || ("sit" in order && order.sit)) this.stage.order(who, { kind: "stand", by: "LAi_ActorSetStayMode" });
       // An actor made to stand from the chair (the shipyard owner called to the player) must be able to walk: a seated
@@ -5251,7 +5367,7 @@ export class Game {
         walker.faceToward(there, dt);
         person.yaw = walker.yaw;
       }
-      character.animator.play(person.idle);
+      this.rest(person);
       order.talk = (order.talk ?? 0) - dt;
       if (order.talk <= 0) this.orderDone(sheet, order);
       return;
@@ -5283,14 +5399,14 @@ export class Game {
         order.left -= dt;
         walker.faceToward(goal, dt);
         person.yaw = walker.yaw;
-        character.animator.play(person.idle);
+        this.rest(person);
         return;
       }
       order.left -= dt;
       if (order.wait && order.wait > 0 && order.left > 0) {
         // LAi_tmpl_goto_BusyPos: they stand until the wait runs down to a second, then set off again.
         order.wait -= dt;
-        character.animator.play(person.idle);
+        this.rest(person);
         if (order.wait <= 1 && goal && walker) {
           order.wait = 0;
           order.started = walker.goTo(goal, speed, ERRAND_ARRIVE);
@@ -5311,7 +5427,7 @@ export class Game {
         }
         walker.walking = false;
         order.wait = 3 + Math.floor(Math.random() * 4) * 0.5; // chr.chr_ai.tmpl.wait = 3.0 + rand(4)*0.5
-        character.animator.play(person.idle);
+        this.rest(person);
         return;
       }
       if (walker && order.started && walker.walking && order.left > 0) {
@@ -5336,7 +5452,7 @@ export class Game {
       const step = approach((order.way ??= {}), person.pos, target);
       if (step === "there") {
         if (Number.isFinite(order.left)) this.orderDone(sheet, order); // FollowEverywhere just keeps on
-        else character.animator.play(person.idle);
+        else this.rest(person);
         return;
       }
       this.goAfter(person, target, step === "run", dt);
@@ -5358,21 +5474,23 @@ export class Game {
       return;
     }
     if (order.kind === "afraid") {
-      order.left -= dt;
-      if (order.left <= 0) return this.orderDone(sheet, order);
-      this.cower(person, distance, dt);
+      // LAi_ActorAfraid: every script that asks for it lets them move. LAi_type_actor has them so until the next order.
+      const of = order.of && order.of !== this.session.player ? this.people.find((p) => p.sheet === order.of) : this.me;
+      if (of && walker) this.flee(person, of, dt);
+      else this.rest(person);
       return;
     }
     if (order.kind !== "stand") return;
     if (order.sit) {
-      if (character.animator.has("Sit_Look_Around")) character.animator.play("Sit_Look_Around");
+      if (character.animator.has(SIT[0])) character.animator.rest(SIT);
+      if (this.typeOf(person) === "sit") this.habitOf(person)?.update(dt);
       return;
     }
     if (walker && !isLying(person)) {
       walker.faceToward(pos, dt);
       person.yaw = walker.yaw;
     }
-    if (!person.acting) character.animator.play(person.idle);
+    if (!person.acting) this.rest(person);
     else if (character.animator.finished) person.acting = false;
   }
 
@@ -5706,6 +5824,7 @@ export class Game {
   /** The alarm is over: back to normal life, and guards back to their posts. */
   private calmDown(person: Person): void {
     person.hostile = false;
+    person.fright = null;
     person.fighter.blocking = false;
     person.blockTime = 0;
     if (person.bladeOut) {
@@ -5713,35 +5832,64 @@ export class Game {
       person.character.setSlot("blade", "Saber_belt");
       person.acting = person.character.animator.play("Fight to normal", { loop: false, restart: true });
     }
-    if (person.def.type !== "Citizen" && person.def.type !== "Patrol") {
+    if (!["citizen", "patrol", "waitress", "barman"].includes(this.typeOf(person))) {
       person.walker?.goTo(person.walker.home, RUN_SPEED);
     }
+    person.habit?.calmed();
   }
 
-  /** LAi_afraid.c: stand and cower, or run for another point when someone comes close. */
-  private cower(person: Person, distance: number, dt: number, from: Vec3 = this.player.pos, canMove = true): void {
-    const { walker, character } = person;
-    const animator = character.animator;
+  /** Merchants, barmen, waitresses and beggars stay where they are, turned as they were, and shake. */
+  private cower(person: Person): void {
+    const { animator } = person.character;
     if (person.acting) {
       if (!animator.finished) return;
       person.acting = false;
     }
-    if (!walker) return;
-    if (walker.walking) {
-      walker.update(dt, false);
-      person.yaw = walker.yaw;
-      animator.play("run");
-      return;
+    if (person.walker) person.walker.walking = false;
+    if (animator.has("afraid")) animator.play("afraid");
+    else this.rest(person);
+  }
+
+  /** A citizen without a blade (Fright). */
+  private flee(person: Person, enemy: object, dt: number): void {
+    const { character } = person;
+    const walker = person.walker!;
+    const at = this.groupsWorld.pos(enemy);
+    if (person.acting) {
+      if (!character.animator.finished) return;
+      person.acting = false;
     }
-    if (canMove && distance < AFRAID_RUN_DISTANCE && person.gotos.length) {
-      const far = [...person.gotos].sort(
-        (a, b) => Math.hypot(b.x - from.x, b.z - from.z) - Math.hypot(a.x - from.x, a.z - from.z),
-      );
-      if (walker.goTo(far[Math.floor(Math.random() * Math.min(4, far.length))], RUN_SPEED)) return;
+    if (!person.fright || person.fright.over || person.fright.of !== enemy) {
+      walker.walking = false;
+      person.fright = new Fright({
+        roll: (max) => this.habitRoll(max),
+        woman: person.sheet?.get("sex") === "woman",
+        distance: () => {
+          const from = this.groupsWorld.pos(enemy);
+          return Math.hypot(from.x - person.pos.x, from.y - person.pos.y, from.z - person.pos.z);
+        },
+        run: (fast, again) => {
+          const { fright, gotos } = person;
+          if (!gotos.length || !fright) return false;
+          if (!again || !fright.to) fright.to = gotos[this.habitRoll(gotos.length - 1)];
+          return walker.goTo(fright.to, fast ? RUN_SPEED : WALK_SPEED);
+        },
+        moving: () => walker.walking,
+        halt: () => void (walker.walking = false),
+      });
     }
-    walker.faceToward(from, dt);
+    const fright = person.fright!;
+    fright.of = enemy;
+    fright.update(dt, !!fright.fled);
+    fright.fled = fright.state === "escape" && walker.flee(at, RUN_SPEED, dt);
+    if (walker.walking) walker.update(dt, false);
+    else if (fright.state === "afraid") walker.faceToward(at, dt);
     person.yaw = walker.yaw;
-    animator.play(animator.has("afraid") ? "afraid" : person.idle);
+    const { animator } = character;
+    if (fright.state === "escape" || (walker.walking && walker.speed > 2)) animator.play("run");
+    else if (walker.walking) animator.play("walk");
+    else if (fright.state === "afraid" && animator.has("afraid")) animator.play("afraid");
+    else this.rest(person);
   }
 
   /** Characters stand apart: the engine keeps them out of each other's radius. */
@@ -6384,16 +6532,15 @@ export class Game {
         const seated = liveType ? liveType === "sit" : person.type === "Sit";
         // An actor (a quest has taken them over: LAi_type_actor) stands with the plain idle, whatever their trade.
         const idleType = seated ? "Sit" : liveType === "actor" || person.type === "Sit" ? "" : person.type;
-        const pace = person.type === "Patrol" ? PATROL_PACE : CITIZEN_PACE;
         const walker = seated
           ? null
-          : new Walker(mesh, start, yaw, WANDERERS.has(person.type) ? gotos : [], () => this.aiRandom(), pace,
+          : new Walker(mesh, start, yaw, person.type === "Citizen" ? gotos : [], () => this.aiRandom(), CITIZEN_PACE,
               person.type === "Citizen" ? this.citizenContext(person) : undefined);
         const lies = liveType === "actor" && sheet?.get("chr_ai.type.mode") === "lay" && character.animator.has("Lay_1");
         const idle = lies ? "Lay_1" :
-          (IDLE_CLIPS[idleType] ?? ["idle_2", "idle_1"]).find((c) => character.animator.has(c)) ?? "idle_1";
+          [TRADE_POSE[idleType.toLowerCase()], ...STAND].find((c) => c && character.animator.has(c)) ?? STAND[0];
         if (person.type === "Sit" || seated) sbsTrace(`loaded ${person.id}: chr_ai.type "${liveType ?? ""}", seated ${seated}, idle ${idle}, walker ${!!walker}`);
-        character.animator.play(idle);
+        character.animator.rest(POSES.get(idle) ?? [idle]);
         character.update(Math.random() * 4); // so a crowd does not breathe in step
         const fighter = makeFighter(wound || person.hp, person.maxHp, person.fencing);
         if (sheet) this.shops?.fitFighter(sheet, fighter);
@@ -7122,7 +7269,8 @@ export class Game {
       else switch (player.locomotion) {
         case "idle":
           // A chosen pistol is held up, as the patch's Aim action does.
-          animator.play(!fight ? "idle_2" : this.weapon === 2 ? "Aim" : "fight stand_1");
+          if (fight && this.weapon === 2) animator.play("Aim");
+          else animator.rest(fight ? STAND_ARMED : STAND);
           break;
         case "run":
           animator.play(fight ? "fight run" : "run", { speed: Math.max(0.6, pace) });
@@ -7147,6 +7295,7 @@ export class Game {
     character.setSlot("blade", this.bladeDrawn && !pistol ? "Saber_hand" : "Saber_belt");
     character.setSlot("gun", pistol || this.gunOut ? "Gun_Hand" : "Gun_Belt");
 
+    this.weaponIdle(dt);
     character.update(dt);
     const g = character.group;
     g.position.set(player.pos.x, player.pos.y, player.pos.z);
@@ -7155,6 +7304,14 @@ export class Game {
     character.setVisible(!player.firstPerson && !close, player.firstPerson || !close);
 
   }
+
+  /** LAi_type_player_CharacterUpdate: standing about with a weapon out and no alarm on, for five minutes. */
+  private weaponIdle(dt: number): void {
+    const { player } = this;
+    if (!player.fighting || this.oneShot || player.locomotion !== "idle" || player.acting || this.groups.alarmActive) this.weaponTime = 0;
+    else if ((this.weaponTime += dt) > WEAPON_IDLE_SECONDS) this.toggleFight();
+  }
+  private weaponTime = 0;
 
   /** Keeps the player out of people, pushing along the walk mesh so walls still hold. */
   private separatePlayer(): void {
@@ -7229,14 +7386,19 @@ export class Game {
         person.foe = enemy === this.me ? null : (enemy as Person);
         person.hostile = true;
       } else if (person.hostile && !person.dead && !person.side && order?.kind !== "attack") this.calmDown(person);
+      const free = !person.dead && !person.side && !enemy && !person.hostile && !order;
+      const habit = free ? this.habitOf(person) : null;
+      if (!free) person.habit?.interrupt();
       if (person.dead) {
         // Lies where it fell; the clip holds its last frame.
+        person.habit = null;
       } else if (person.side) {
         this.updateBoarder(person, dt);
       } else if (enemy) {
         if (person.afraid) {
           const at = this.groupsWorld.pos(enemy);
-          this.cower(person, Math.hypot(at.x - person.pos.x, at.z - person.pos.z), dt, at, this.typeOf(person) === "citizen");
+          if (this.typeOf(person) === "citizen" && person.walker) this.flee(person, enemy, dt);
+          else this.cower(person);
         } else this.fightEnemy(person, enemy, dt);
       } else if (person === this.speaker && !person.hostile) {
         if (walker && !isLying(person)) {
@@ -7244,7 +7406,7 @@ export class Game {
           person.yaw = walker.yaw;
         }
         if (person.acting && character.animator.finished) person.acting = false;
-        if (!person.acting) character.animator.play(person.idle);
+        if (!person.acting) this.rest(person);
       } else if (order && order.kind !== "attack") {
         this.updateOrder(person, order, distance, dt);
         // For the side-by-side test: what someone on a scripted order is doing, every two seconds.
@@ -7269,12 +7431,19 @@ export class Game {
         const ahead =
           Math.sin(walker.yaw) * (pos.x - person.pos.x) + Math.cos(walker.yaw) * (pos.z - person.pos.z) > 0;
         const blocked = ahead && distance < BODY_RADIUS * 2.4;
-        walker.update(dt, blocked, goal => this.goalTaken(person, goal));
+        habit?.update(dt);
+        const strolls = !habit || habit.tmpl === "walk";
+        if (strolls || walker.walking) walker.update(dt, blocked, strolls ? (goal) => this.goalTaken(person, goal) : undefined);
+        if (habit && !walker.walking && !strolls && habit.facing !== null) walker.faceYaw(habit.facing, dt);
         const moving = walker.walking && !blocked;
-        // Standing people look at someone who comes close (the "look" state in LAi_walk.c).
-        if (person.def.type !== "Citizen" && !walker.walking && distance < 2) walker.faceToward(pos, dt);
         person.yaw = walker.yaw;
-        character.animator.play(!moving ? person.idle : walker.speed > 2 ? "run" : "walk");
+        if (person.clip) this.playClip(person);
+        else if (moving) character.animator.play(walker.speed > 2 ? "run" : "walk");
+        else this.rest(person);
+      } else {
+        habit?.update(dt);
+        if (person.clip) this.playClip(person);
+        else this.rest(person);
       }
       character.group.position.set(person.pos.x, person.pos.y, person.pos.z);
       character.group.rotation.y = person.yaw;
@@ -7427,6 +7596,7 @@ export class Game {
       }
     }
     if (!this.status.dialog && !ui?.open && !this.shopOpening && this.talkStarting === 0) {
+      this.speaker?.habit?.endTalk();
       this.speaker = null;
       if (this.afterTalk) this.questDone(this.afterTalk);
       this.afterTalk = "";
@@ -7493,7 +7663,7 @@ export class Game {
       this.updateBoarding(dt);
       this.updateFadingItems(dt);
       this.updateAnimation(dt);
-      if (seated && this.character?.animator.has("Sit_Look_Around")) this.character.animator.play("Sit_Look_Around");
+      if (seated && this.character?.animator.has(SIT[0])) this.character.animator.rest(SIT);
       this.updatePeople(dt);
       this.updateBladeTrails(dt);
       this.spreadCrowd(dt);

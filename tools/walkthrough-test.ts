@@ -110,7 +110,7 @@ for (let i = 0; i < WALK_STOPS.length; i++) {
             await sleep(150);
           }
           const d = g.status.dialog;
-          const line = d ? { opened: true, speaker: g.speaker?.def.id, text: d.text.slice(0, 90), links: d.links.map((l: any) => l.text.slice(0, 50)), gos: d.links.map((l: any) => String(l.go)) } : { opened: false, links: [] as string[], gos: [] as string[] };
+          const line = d ? { opened: true, speaker: g.speaker?.def.id, text: d.text.slice(0, 90), links: d.links.map((l: any) => l.text.slice(0, 50)), gos: d.links.map((l: any) => String(l.go)) } : { opened: false, text: JSON.stringify({ hostile: person.hostile, dead: person.dead, respawn: g.respawn, over: g.over, hp: g.fighter.hp, alarm: g.groups.alarmActive, fighting: g.fighting, group: person.sheet.get("chr_ai.group"), node: person.sheet.get("Dialog.CurrentNode"), here: g.people.includes(person), at: g.location?.id }), links: [] as string[], gos: [] as string[] };
           g.closeDialog?.();
           await sleep(150);
           return line;

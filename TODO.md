@@ -14,12 +14,25 @@ Brought up to date on 2026-12-25. Details are in the sections below.
 4. **At sea**: in. Only `sail.dll`'s own layout of the holes in sails is left.
 5. **Weather**: in (see "The sky, the sun and the sea's mirror" below).
 6. **Story scenes**: in (`npm run test:scene`). While a scene runs (`questmovieprocess`), doors stay shut and the game cannot be saved; a shut door shows the closed icon and knocks. The artefact's plasma is in (`plasma.ts`). The black bars are never shown in the shipped game: every live `StartQuestMovie` passes false for the lock, and the only call that passes true sits in `ExecuteAfterDialogTask`, whose body is commented out.
-7. **People on land**: the alarm is in, for each pair of groups as `Location.dll` keeps it (`groups.ts`, `tests/groups.test.ts`; see "The groups and their alarm" below). The original's own task system and the small habits of the `LAi` types are left.
+7. **People on land: in.** The alarm for each pair of groups (`groups.ts`), and what people do by their `LAi` type (`habits.ts`; `npm run test:habits`). See "The groups and their alarm" and "What people do all day" below.
 8. **Interface**: pictures in the save list, and the patch's quest guidance.
 9. **Needs a person to judge**: how hard land fights are, how often raiders come, how dark mornings are, chests in forts, the rivers.
 10. **Multiplayer**: long term, once the rest is in.
 
 **Tests:** The earlier failures of `fantom-test`, `group-test` and `massoni-test`, and the three people missing in the story walk, were the tests' own mistakes, and are fixed.
+
+## What people do all day
+
+From `PROGRAM/Loc_ai/types` and `templates`, asked twice a second as `Location.dll` does (0x1002c8d0).
+
+- Standing still is several clips, one after another, each as likely as its `Probability` in the `.ani` file (0x1000e440). The port looped one. Governors, sitters and beggars have their own sets, and the player too.
+- Merchants and barmen turn to whoever stands near and ask, for a minute, then leave them be. Barmen walk between their spots and work there while nobody is near. Waitresses go from the bar to a table and tidy it.
+- Citizens stop for a chat with a citizen, guard or patrol beside them. Guards keep their post and the way they face: they no longer turn to whoever is near, which was the port's own idea.
+- Patrols walk to any goto point. One time in five, less with Sneak, a patrol stops the player for a word, once in a game for each of them.
+- A citizen without a blade walks or runs off from an enemy, flees straight away when it is close, and cowers now and then with a wall behind (`Fright`). Shopkeepers stay where they are and shake.
+- The dead fall by what they were at: fighting, standing, sitting, cowering or on the ground.
+- A weapon held for five minutes with nothing done is put away.
+- Slips of the original that are kept: `LAi_SetPriestType` makes a governor of a priest, so no priest tells beads or fears anyone. No script sets the map and window `LAi_huberstay` would walk to. A waitress who means to stand aside asks for `stay1` among the tables, where there is none, and stays at the bar until someone talks to her.
 
 ## The groups and their alarm
 
@@ -49,7 +62,7 @@ Checked against the shipped DLLs (REA/Ghidra), `PROGRAM` scripts and the port: a
 
 **Behaviour that is simplified**
 - Land alarm: in, a level for each pair of groups (`groups.ts`).
-- Land AI: the task system, and the 17 `LAi` types and 10 templates, which the port has in its own simpler versions.
+- Land AI: in, the types and templates of `Loc_ai` (`habits.ts`). Left out: the short random delays before a guard sets off or goes back.
 - **Ships that strike: in** (`collision.ts`; `npm run test:collide`), from `touch.dll` and `ship.dll`. Every hull's waterline is traced each two metres. Ships that meet cost each other (1 - slide) x knots x their share by weight x 20 of hull, push and swing each other, and are set apart. Land begins where the island's depth map says ten metres or less: it costs knots x 3, scrapes included, since the original always sends no slide for land, and a ship is pushed off it and no longer sticks. Over a shoal she keeps going, but her keel grinds: 4 x speed / 7 of hull every 100 to 200 ms with the `ship_aground` sound, which `SandbankManeuver` spares her. It holds for every ship. Balls now also strike one's own side: hitting a companion costs reputation, and one marked `CompanionEnemyEnable` (only Virgile Boon, on his quest) turns on the player. Inferred: which way a struck side pushes, and the corners of the stand-in hull when a trace misses.
 - Ship details: `sail.dll`'s own hole layout.
 - **The bow's spray: in** (`BowSpray` in `seafoam.ts`; `npm run test:sea-effects`), from `seafoam.dll` 0x10002680 and `RESOURCE/INI/particles.ini`: a puff either side of the stem all the time, further ahead the faster she goes, and in a storm a burst of drops with the `ship_bow` sound whenever the water climbs the stem faster than half a metre a second. The original keeps one last waterline for all ships together, which can only be a slip; the port keeps one for each.

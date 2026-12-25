@@ -58,6 +58,7 @@ const result = await page.evaluate(async () => {
   const before = g.fighter.hp;
   let reacted = false;
   for (let i = 0; i < 3; i++) {
+    s.yaw = Math.atan2(g.player.pos.x - s.pos.x, g.player.pos.z - s.pos.z); // a guard at peace faces as the post does
     g.npcStrike(s);
     reacted ||= clip() === "block_hit";
     await wait(120);

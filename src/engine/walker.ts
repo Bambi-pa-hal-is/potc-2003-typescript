@@ -11,7 +11,6 @@ export interface Pace {
 }
 
 export const CITIZEN_PACE: Pace = { waitMin: 5, waitRange: 30 };
-export const PATROL_PACE: Pace = { waitMin: 2, waitRange: 20 };
 
 export interface CitizenContext {
   roll(max: number): number;
@@ -127,6 +126,17 @@ export class Walker {
     this.stuckTime = 0;
   }
 
+  /** LAi_tmpl_walk_InitTemplate, after a chat or a fright: off again three times in four, else a moment's rest first. */
+  stroll(): void {
+    this.looking = undefined;
+    this.walking = false;
+    if (!this.citizen) return void (this.wait = this.points.length ? 1 : Infinity);
+    this.restYaw = this.yaw;
+    this.walkLeft = this.citizen.roll(5);
+    if (this.citizen.roll(3) !== 0) this.citizenGoal(this.citizen);
+    else this.wait = this.walkLeft;
+  }
+
   private setGoal(p: Vec3): boolean {
     const found = this.mesh.findNode(p);
     if (found.node < 0 || !this.mesh.findPath(this.node, this.pos, found.node, p)) return false;
@@ -176,6 +186,15 @@ export class Walker {
     this.goal = null;
   }
 
+  /** One frame straight away from someone. True when something is in the way of it. */
+  flee(from: Vec3, speed: number, dt: number): boolean {
+    this.walking = false;
+    const { x, z } = this.pos;
+    const d = Math.hypot(x - from.x, z - from.z) || 1;
+    this.stepToward({ x: x + ((x - from.x) / d) * 5, y: this.pos.y, z: z + ((z - from.z) / d) * 5 }, speed, dt);
+    return Math.hypot(this.pos.x - x, this.pos.z - z) < speed * dt * 0.5;
+  }
+
   /** One frame toward a moving target, for a fight. */
   chase(target: Vec3, speed: number, dt: number): void {
     this.walking = false;
@@ -185,6 +204,10 @@ export class Walker {
     // good, as Machado did on his way to the player. Go for the target, as update does for its goal.
     if (Math.hypot(next.x - this.pos.x, next.z - this.pos.z) < 1e-3) next = target;
     this.stepToward(next, speed, dt);
+  }
+
+  faceYaw(yaw: number, dt: number): void {
+    this.turnTo(yaw, dt);
   }
 
   faceToward(target: Vec3, dt: number): void {

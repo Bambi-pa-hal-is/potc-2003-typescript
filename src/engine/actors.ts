@@ -28,7 +28,7 @@ export type Order =
   /** With no quest it is a pose, held until something else is asked of them (LAi_type_actor_TemplateComplite resets nothing). */
   | { kind: "animation"; clip: string; quest: string; left: number; started?: boolean }
   | { kind: "attack"; quest: string; to: Obj | null }
-  | { kind: "afraid"; of: Obj | null; quest: string; left: number }
+  | { kind: "afraid"; of: Obj | null }
   /** with: who a character waiting for a talk (LAi_ActorWaitDialog) will talk to, and no one else. */
   | { kind: "stand"; sit?: boolean; by?: string; with?: Obj | null };
 
@@ -136,7 +136,7 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
   });
   vm.native("LAi_ActorAnimation", (_, [who, clip, quest, timeout]) => give(who, { kind: "animation", clip: toText(clip), quest: toText(quest), left: seconds(timeout) }));
   vm.native("LAi_ActorAttack", (_, [who, to, quest]) => give(who, { kind: "attack", quest: toText(quest), to: obj(to) }));
-  vm.native("LAi_ActorAfraid", (_, [who, of, quest]) => give(who, { kind: "afraid", of: obj(of), quest: toText(quest), left: NO_TIMEOUT }));
+  vm.native("LAi_ActorAfraid", (_, [who, of]) => give(who, { kind: "afraid", of: obj(of) }));
   vm.native("LAi_ActorWaitDialog", (_, [who, by]) => give(who, { kind: "stand", by: "LAi_ActorWaitDialog", with: obj(by) }));
   vm.native("LAi_ActorStay", (_, [who]) => give(who, { kind: "stand", by: "LAi_ActorStay" }));
   // Only the actor's mode and standing animation (LAi_actor.c): a goto in hand goes on. LAi_type_actor_Init calls it

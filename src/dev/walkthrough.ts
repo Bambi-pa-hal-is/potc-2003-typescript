@@ -66,10 +66,12 @@ export async function startTutorial(g: G): Promise<void> {
   await wait(500);
 }
 
-/** A person who has been fighting is forgiven for the walk's sake: the alarm and a low name are reset, not the nations. */
+/** A person who has been fighting is forgiven for the walk's sake: the alarms, the war with England's soldiers and a low name are reset, not the nations. */
 function forgive(g: G): void {
   const { vm, player } = g.session;
-  g.alarm?.clear();
+  g.groups.restore();
+  // The story makes this peace on Redmond's shore after Silehard's guards, in a scene between two stops.
+  if (g.groups.relationOf("ENGLAND_SOLDIERS", "player") === "enemy") g.groups.setRelation("ENGLAND_SOLDIERS", "player", "friend");
   const neutral = Number(vm.defines.get("reputation_neutral") ?? 45);
   if (Number(player.get("reputation")) < neutral) player.set("reputation", neutral);
 }

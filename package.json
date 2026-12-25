@@ -37,6 +37,7 @@
     "test:guns": "tsx tools/guns-test.ts shots",
     "test:fort": "tsx tools/fort-test.ts",
     "test:crew": "tsx tools/crew-test.ts shots",
+    "test:collide": "tsx tools/collide-test.ts",
     "test:captains": "tsx tools/captains-test.ts",
     "test:side-quests": "tsx tools/side-quests-test.ts",
     "test:talk-distance": "tsx tools/talk-distance-test.ts",

@@ -129,6 +129,11 @@ export class SeaChart {
     }
   }
 
+  /** Whether the island has a depth map. */
+  get mapped(): boolean {
+    return !!this.depths;
+  }
+
   /** ISLAND::GetDepth: the sea bed's height, -50 off the map. */
   depth(x: number, z: number): number {
     const map = this.depths;

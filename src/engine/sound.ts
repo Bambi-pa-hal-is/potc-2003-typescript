@@ -259,6 +259,8 @@ export class SoundSystem {
   private startChannels(): void {
     for (const loop of this.loops) loop.stop(1);
     this.loops = [];
+    for (const loop of this.held.values()) loop?.stop(1);
+    this.held.clear();
     this.channels = [];
     if (!this.ctx) return;
     for (const name of this.wantedSchemes) {
@@ -270,6 +272,22 @@ export class SoundSystem {
         }
       }
     }
+  }
+
+  private readonly held = new Map<object, Playing | null>();
+
+  /** A loop that lasts until its owner lets it go: Play3DSoundComplex and StopSound. */
+  async startLoop(owner: object, name: string, pos: Point): Promise<void> {
+    this.held.set(owner, null);
+    const playing = await this.start(name, this.fxVolume, pos, true);
+    if (!playing) return;
+    if (this.held.has(owner)) this.held.set(owner, playing);
+    else playing.stop();
+  }
+
+  stopLoop(owner: object, fade: number): void {
+    this.held.get(owner)?.stop(fade);
+    this.held.delete(owner);
   }
 
   /** Looping sounds placed on a map, such as fountains and fireplaces. */

@@ -119,13 +119,6 @@ describe("the helm", () => {
     expect(Math.abs(h.rotate)).toBeLessThan(Math.abs(turning));
   });
 
-  it("stays put aground", () => {
-    const h = new Helm(LUGGER);
-    h.sail = 1;
-    h.aground = true;
-    sail(h, 10);
-    expect(h.speed).toBe(0);
-  });
 });
 
 describe("the game's ship and island data", () => {

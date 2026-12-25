@@ -1,3 +1,4 @@
+import { boxContour, type HullPoint, type KeelPoint } from "./collision";
 import { bring2Range, Helm, type ShipStats, type Wind } from "./sailing";
 
 /** Cannon fire and a fighting ship, from AIBalls and AICannon in sea_ai.dll and AIBalls.c, AICannon.c, AIShip.c. */
@@ -179,6 +180,7 @@ export interface SeaPerks {
   LongRangeShoot?: boolean;
   /** Ship_UpdateParameters: four tenths off what a storm does to the hull and sails. */
   StormProfessional?: boolean;
+  SandbankManeuver?: boolean;
   /** What her balls do to sails, from rigDamageFactor. */
   rig?: number;
 }
@@ -218,6 +220,11 @@ export class Warship {
   readonly loaded: [number, number, number, number] = [0, 0, 0, 0];
   /** The model's cannonl, cannonr, cannonf and cannonb locators, which are the guns she has. Without them, only broadsides. */
   guns: GunPlaces | null = null;
+  /** Her waterline and keel, for touch.dll's collisions: traced from the model, or a box's until it is. */
+  contour: HullPoint[];
+  keel: KeelPoint[] = [];
+  /** Seconds to the next grind on a shoal. */
+  nextGrind = 0;
   charge: Charge = ROUND_SHOT;
   /** Ship.Crew.Quantity. Kept as a float, as Ship_ApplyCrewHitpoints does. */
   get crew(): number {
@@ -250,10 +257,16 @@ export class Warship {
     readonly cannons: number,
     readonly fit: { crew: number; maxCrew?: number; minCrew: number; sp: number; maxSp: number; defence: number; repair?: number } = { crew: 100, minCrew: 100, sp: 100, maxSp: 100, defence: 0 },
   ) {
+    this.contour = boxContour(type.length, type.beam);
     this.hp = hp;
     this.crew = fit.crew;
     this.sp = fit.sp;
     this.applyFit();
+  }
+
+  /** Takes the contour and keel traced from her model. */
+  trace(traced: { contour: HullPoint[]; keel: KeelPoint[] } | null): void {
+    if (traced) Object.assign(this, traced);
   }
 
   /** Crew.MinRatio: a quarter of the minimum crew can barely work the ship. */
@@ -464,9 +477,9 @@ export class Warship {
     return this.perks.ShipDefenseProfessional ? 0.4 : this.perks.AdvancedBattleState ? 0.25 : this.perks.BasicBattleState ? 0.15 : 0;
   }
 
-  /** Ship_ApplyHullHitpoints for a storm or a blast, with no gun behind it. */
-  strain(amount: number): void {
-    this.hp = Math.max(0, this.hp - amount * (1 - this.hullDefence));
+  /** Ship_ApplyHullHitpoints for a storm, a blast, a shore or a ram; more is the striker's perks. */
+  strain(amount: number, more = 0): void {
+    this.hp = Math.max(0, this.hp - amount * (1 + more - this.hullDefence));
     if (this.hp <= 0) this.sinking = true;
   }
 
@@ -519,80 +532,4 @@ export function detonate(brander: Warship, others: Iterable<Warship>): Warship[]
   brander.hp = 0;
   brander.sinking = true;
   return hurt;
-}
-
-/** How the two hull boxes overlap, along the axis that parts them soonest, pointing from a to b. */
-function hullOverlap(a: Warship, b: Warship): { depth: number; x: number; z: number; reach: number } | null {
-  const box = (s: Warship) => ({ fx: Math.sin(s.helm.yaw), fz: Math.cos(s.helm.yaw), length: s.type.length, beam: s.type.beam });
-  const A = box(a);
-  const B = box(b);
-  const span = (s: typeof A, x: number, z: number) => s.length * Math.abs(s.fx * x + s.fz * z) + s.beam * Math.abs(s.fz * x - s.fx * z);
-  const dx = b.helm.x - a.helm.x;
-  const dz = b.helm.z - a.helm.z;
-  let best: { depth: number; x: number; z: number; reach: number } | null = null;
-  for (const [x, z] of [[A.fx, A.fz], [A.fz, -A.fx], [B.fx, B.fz], [B.fz, -B.fx]]) {
-    const along = dx * x + dz * z;
-    const reach = span(A, x, z);
-    const depth = reach + span(B, x, z) - Math.abs(along);
-    if (depth <= 0) return null;
-    if (!best || depth < best.depth) best = { depth, x: along < 0 ? -x : x, z: along < 0 ? -z : z, reach };
-  }
-  return best;
-}
-
-export interface ShipTouch {
-  /** Knots the ships run into each other at, and how much of the blow goes along the hull, 0..1. */
-  power: number;
-  slide: number;
-  x: number;
-  z: number;
-}
-
-/**
- * TOUCH::Collide and Ship_Ship2ShipCollision: hull damage of (1 - slide) x power x 20, with the blow shared
- * by weight so the lighter ship takes more, then the push and the spin. touch.dll works on the hulls'
- * contours; this works on the boxes the balls already use. Masts are untouched: no module sends ShpMastDamage.
- */
-export function ramShips(a: Warship, b: Warship): ShipTouch | null {
-  const hit = hullOverlap(a, b);
-  if (!hit) return null;
-  const ha = a.helm;
-  const hb = b.helm;
-  const weightA = a.type.weight ?? 1;
-  const weightB = b.type.weight ?? 1;
-  const biased = (weightB - weightA) / (2 * Math.max(weightA, weightB, 1));
-  const shareA = biased + 0.5;
-  const shareB = 0.5 - biased;
-  ha.x -= hit.x * hit.depth * shareA;
-  ha.z -= hit.z * hit.depth * shareA;
-  hb.x += hit.x * hit.depth * shareB;
-  hb.z += hit.z * hit.depth * shareB;
-  // On a's side of the overlap, halfway along it between the two centres.
-  const beside = ((hb.x - ha.x) * hit.z - (hb.z - ha.z) * hit.x) / 2;
-  const x = ha.x + hit.x * hit.reach + hit.z * beside;
-  const z = ha.z + hit.z * hit.reach - hit.x * beside;
-
-  const faceA = Math.sin(ha.yaw) * hit.x + Math.cos(ha.yaw) * hit.z;
-  const faceB = Math.sin(hb.yaw) * hit.x + Math.cos(hb.yaw) * hit.z;
-  const vx = Math.sin(ha.yaw) * ha.speed - Math.sin(hb.yaw) * hb.speed;
-  const vz = Math.cos(ha.yaw) * ha.speed - Math.cos(hb.yaw) * hb.speed;
-  const power = Math.hypot(vx, vz);
-  const closing = vx * hit.x + vz * hit.z;
-  if (closing <= 0) return { power: 0, slide: 1, x, z }; // already parting: only the push
-  const slide = 1 - closing / power;
-  for (const [ship, share, face] of [[a, shareA, faceA], [b, shareB, -faceB]] as const) {
-    const hurt = (1 - slide) * power * share * 20;
-    ship.hp = Math.max(0, ship.hp - hurt);
-    if (ship.hp <= 0) ship.sinking = true;
-    const h = ship.helm;
-    h.speed -= closing * share * face;
-    // Struck forward of the middle on one side, she swings one way; the other way round, the other.
-    const dx = x - h.x;
-    const dz = z - h.z;
-    const along = dx * Math.sin(h.yaw) + dz * Math.cos(h.yaw);
-    const across = dx * Math.cos(h.yaw) - dz * Math.sin(h.yaw);
-    const off = Math.max(0, Math.min(1, 1.1 - Math.abs(along) / Math.hypot(along, across || 1)));
-    h.rotate += (along * across < 0 ? 1 : -1) * off * power * share * 0.02;
-  }
-  return { power, slide, x, z };
 }

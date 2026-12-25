@@ -81,6 +81,7 @@ export class Helm {
   sail: SailOrder = 0;
   /** How much canvas is actually out, 0..1. */
   deployed = 0;
+  /** Her keel is on a shoal, which costs hull but does not hold her. */
   aground = false;
   /** What is left of the sails, 0..1. GetSailSpeed in sail.cpp takes holes off each sail's speed one for one. */
   rigging = 1;
@@ -114,7 +115,7 @@ export class Helm {
 
     let drive = sailForce(this.yaw, wind, this.squareShare) * this.deployed * this.rigging;
     if (this.sail > 0 && drive < MIN_SAIL_SPEED) drive = MIN_SAIL_SPEED;
-    const wanted = this.aground ? 0 : drive * maxSpeedZ(stats, wind, this.load) * this.speedBonus;
+    const wanted = drive * maxSpeedZ(stats, wind, this.load) * this.speedBonus;
     const k = dt * MASS_INERTIA;
     if (wanted > 0) this.speed += k * (wanted - this.speed) * stats.accelZ;
     else this.speed += k * -this.speed * stats.brakeZ;

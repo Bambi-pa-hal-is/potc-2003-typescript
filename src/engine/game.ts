@@ -26,7 +26,8 @@ import { dropCargo, goodDepth, PICKUP_CHECK_SECONDS, type FloatingGood } from ".
 import { Battery, cannonDamage, FORT_ABORDAGE, FORT_NORMAL, type FortCannon } from "./fort";
 import { Captain, type Shot, type Task, type Waters } from "./captain";
 import { parseGraph, pursuitStart, SeaChart, startBerth, type SeaPoint } from "./seachart";
-import { branderDistance, BRANDER_FUSE, detonate, ramShips, rigDamageFactor, SIDES, Ball, BALL_TIME_SCALE, CANNON_12, maxRange, Warship, type SeaPerks, type ShipClass } from "./seabattle";
+import { COLLISION_DEPTH, grind, onStrand, ramShips, strikeLand, traceHull } from "./collision";
+import { branderDistance, BRANDER_FUSE, detonate, rigDamageFactor, SIDES, Ball, BALL_TIME_SCALE, CANNON_12, maxRange, Warship, type SeaPerks, type ShipClass } from "./seabattle";
 import { MapCompass, MapCounter } from "./mapcounter";
 import { Splashes } from "./splash";
 import { Rain } from "./rain";
@@ -187,8 +188,6 @@ const MAP_CAMERA_RADIUS = MAP_CAMERA_HEIGHT / Math.sin(MAP_CAMERA_PITCH);
 const MAP_TO_SEA_ENCOUNTERS_SCALE = 10; // WDM_MAP_TO_SEA_ENCOUNTERS_SCALE
 /** objActivePerkShower.Textures: each texture's pictures across and down, the lit halves counted in. */
 const PERK_GRIDS: Record<string, [number, number]> = { sea_abilitys: [8, 2], landcommands: [4, 4], timespeed: [1, 1], sinking: [1, 1] };
-/** Ship_Ship2IslandCollision's hull per knot of a blow. */
-const ISLAND_HIT = 3;
 /** SeaDeckCamera.h_def and StepUp, and a walking pace. */
 const DECK_EYE_HEIGHT = 1.6;
 const DECK_STEP_UP = 0.5;
@@ -264,9 +263,6 @@ interface SeaEnemy {
   /** At her wheel, and the seconds to her next Ship_CheckSituation. */
   master?: Captain;
   situation?: number;
-  /** When to look again whether she has struck land, and which way she is turning off it. */
-  shoreCheck?: number;
-  shoreTurn?: number;
 }
 
 /** A fort on this island's shore. */
@@ -476,7 +472,6 @@ export class Game {
   private shipY = 0;
   private wasForward = false;
   private wasBackward = false;
-  private shoalTimer = 0;
   /** Model to FaceId, from the table in characters_init.c. */
   private faces = new Map<string, number>();
   private mapShip: MapShip | null = null;
@@ -1591,6 +1586,7 @@ export class Game {
     this.flagship.rigWidth = ship.width;
     this.flagship.firePlaces = ship.firePlaces;
     this.flagship.guns = ship.guns;
+    this.flagship.trace(traceHull(ship.hull));
     // Drawn after the sea, in the level's mirrored frame there, as the splashes are.
     if (!this.afterSeaWorld.parent) {
       this.afterSeaWorld.scale.z = -1;
@@ -1635,6 +1631,7 @@ export class Game {
       war.rigWidth = width;
       war.firePlaces = model.firePlaces;
       war.guns = model.guns;
+      war.trace(traceHull(model.hull));
       war.sinking = !!foe.sinking; // ShipDead with KILL_BY_ABORDAGE: she goes down once the prize is left
       const fights = !foe.friend && (!foe.group || shops.isEnemy(captain, foe.group));
       h.sail = foe.friend ? 1 : foe.sinking || !fights ? 0 : 1;
@@ -1977,30 +1974,7 @@ export class Game {
     if (!this.helm) return; // the ship went down
     this.updateAbordage(dt);
     if (this.loading) return; // a stronger crew has come over the side
-    this.shoalTimer -= dt;
-    if (this.shoalTimer <= 0) {
-      this.shoalTimer = 0.2;
-      // The SandbankManeuver perk takes her over shallows that would hold anyone else: only land stops her.
-      const keel = this.perkOn("SandbankManeuver") ? 0 : undefined;
-      if (this.isShoal(helm.x + Math.sin(helm.yaw) * HULL_LENGTH, helm.z + Math.cos(helm.yaw) * HULL_LENGTH, keel)) {
-        if (!helm.aground) {
-          this.showMessage("Aground!");
-          // Ship_Ship2IslandCollision: (1 - slide) x power x 3 off the hull, a rock's crunch past power 1. The
-          // probe is at the bow, so the blow is taken head on, with no slide.
-          const power = Math.abs(helm.speed);
-          const flag = this.flagship;
-          if (flag && power > 0) {
-            flag.hp = Math.max(0, flag.hp - power * ISLAND_HIT);
-            if (flag.hp <= 0) flag.sinking = true;
-          }
-          if (power > 1) this.sound.play("coll_ship2rock", { x: helm.x, y: 0, z: helm.z });
-        }
-        helm.aground = true;
-        helm.x = before.x;
-        helm.z = before.z;
-        helm.speed = 0;
-      } else helm.aground = false;
-    }
+    if (this.flagship) this.minds(this.flagship, this.shipY, dt * steps);
 
     const waves = sea?.waves;
     if (waves) {
@@ -2095,7 +2069,7 @@ export class Game {
     // An officer's perk serves as well as the captain's own, except for sails.
     const on = (perk: string) => toNumber(vm.call("CheckOfficersPerk", [captain, perk])) !== 0;
     const perks: SeaPerks = { rig: rigDamageFactor((perk) => toNumber(vm.call("IsCharacterPerkOn", [captain, perk])) !== 0) };
-    for (const p of ["HullDamageUp", "CannonProfessional", "CriticalShoot", "CrewDamageUp", "BasicBattleState", "AdvancedBattleState", "ShipDefenseProfessional", "FastReload", "ImmediateReload", "LongRangeShoot", "StormProfessional"] as const) {
+    for (const p of ["HullDamageUp", "CannonProfessional", "CriticalShoot", "CrewDamageUp", "BasicBattleState", "AdvancedBattleState", "ShipDefenseProfessional", "FastReload", "ImmediateReload", "LongRangeShoot", "StormProfessional", "SandbankManeuver"] as const) {
       if (on(p)) perks[p] = true;
     }
     war.perks = perks;
@@ -2109,29 +2083,28 @@ export class Game {
     return (this.perkOn("LongRangeGrappling") ? 1.15 : 1) * (this.perkOn("GrapplingProfessional") ? 1.25 : 1);
   }
 
-  /**
-   * Ship_Ship2IslandCollision for a captain's ship, looked for four times a second as the player's is. Her feelers
-   * see only what stands out of the water, so on a shoal she backs her way off by the clearer side: that is the port's.
-   */
-  private strikeShore(enemy: SeaEnemy, rudder: number, dt: number): number {
-    const { war } = enemy;
-    const h = war.helm;
-    enemy.shoreCheck = (enemy.shoreCheck ?? Math.random() * 0.25) - dt;
-    if (enemy.shoreCheck > 0) return enemy.shoreTurn ?? rudder;
-    enemy.shoreCheck = 0.25;
-    const length = war.type.length;
-    const ahead = (d: number, turn = 0) => this.isShoal(h.x + Math.sin(h.yaw + turn) * d, h.z + Math.cos(h.yaw + turn) * d);
-    const bow = ahead(length * 0.6);
-    if (bow && !h.aground) {
-      const power = Math.abs(h.speed);
-      war.hp = Math.max(0, war.hp - power * ISLAND_HIT);
-      if (war.hp <= 0) war.sinking = true;
-      h.speed = 0;
-      if (power > 1) this.sound.play("coll_ship2rock", { x: h.x, y: 0, z: h.z });
+  /** touch.dll and SHIP's strand check for one ship: the shore throws her off, and shoals grind at her keel. */
+  private minds(war: Warship, y: number, dt: number): void {
+    const { helm } = war;
+    if (war.sinking || !this.colliders.length) return;
+    const chart = this.seaChart?.mapped ? this.seaChart : null;
+    // Islands without a depth map of their own are judged by their model.
+    const touch = strikeLand(war, chart ? (x, z) => chart.depth(x, z) >= COLLISION_DEPTH : (x, z) => this.isShoal(x, z));
+    if (touch && touch.power > 1) this.sound.play("coll_ship2rock", { x: touch.x, y: 0, z: touch.z });
+    const was = helm.aground;
+    helm.aground = !!chart && onStrand(war, y, (x, z) => chart.depth(x, z));
+    if (!helm.aground) {
+      if (was) this.sound.stopLoop(war, 3);
+      return;
     }
-    h.aground = bow;
-    enemy.shoreTurn = bow ? enemy.shoreTurn ?? (ahead(length * 2, 0.6) && !ahead(length * 2, -0.6) ? -1 : 1) : undefined;
-    return enemy.shoreTurn ?? rudder;
+    if (!was) {
+      war.nextGrind = 0.1;
+      void this.sound.startLoop(war, "ship_aground", { x: helm.x, y: 0, z: helm.z });
+    }
+    war.nextGrind -= dt;
+    if (war.nextGrind > 0) return;
+    war.nextGrind = 0.1 + Math.random() * 0.1;
+    grind(war);
   }
 
   /** Every ship afloat, and who is at war with whom, for the captains. Asked of the scripts once a second. */
@@ -3296,6 +3269,7 @@ export class Game {
       if (enemy.brander) this.updateBrander(enemy, dt);
       if (war.sinking) {
         if (enemy.sunk === 0) {
+          this.sound.stopLoop(war, 3);
           this.shipSunk(enemy.captain, enemy.group);
           void this.sinkEffect(war);
           this.spillCargo(enemy);
@@ -3312,12 +3286,8 @@ export class Game {
       if (recheck && !enemy.hostile && enemy.group && this.shops?.isEnemy(enemy.captain, enemy.group)) this.turnHostile(enemy);
       const course = (enemy.master ??= new Captain(war)).steer(this.taskFor(enemy, flagship), waters, dt);
       h.sail = course.sail;
-      const before = { x: h.x, z: h.z };
-      h.step(dt, this.strikeShore(enemy, course.rudder, dt), this.wind);
-      if (h.aground) {
-        h.x = before.x;
-        h.z = before.z;
-      }
+      h.step(dt, course.rudder, this.wind);
+      this.minds(war, model.group.position.y, dt);
       this.checkSituation(enemy, dt);
       this.enemyFire(enemy, enemy.master.aim(waters, dt));
       const ride = sea ? rideWaves(sea.waves, h.x, h.z, h.yaw, war.type.length * 2, war.type.beam * 2) : { y: 0, pitch: 0, roll: 0 };
@@ -3335,7 +3305,7 @@ export class Game {
       ball.step(dt * BALL_TIME_SCALE);
       mesh.position.set(ball.x, ball.y, ball.z);
       if (trail) Object.assign(trail, { x: ball.x, y: ball.y, z: ball.z });
-      const struck = ships.find((s) => s !== ball.owner && !s.sinking && !this.sameSide(ball.owner, s) && s.contains(ball.x, ball.y, ball.z));
+      const struck = ships.find((s) => s !== ball.owner && !s.sinking && s.contains(ball.x, ball.y, ball.z));
       if (!struck && (this.ballOnFort(ball, from) || this.ballOnLand(ball, from))) {
         this.level.remove(mesh);
         return false;
@@ -3343,6 +3313,7 @@ export class Game {
       if (struck) {
         this.markHull(struck, ball);
         const { serious } = struck.hit(ball.owner.gun, ball.charge, Math.random, ball.owner.perks);
+        const ours = this.enemies.some((e) => e.war === struck && e.friend); // GetCompanionNumber, before she can turn
         this.provoked(struck, ball.owner);
         this.sound.play(ball.charge.sound, { x: ball.x, y: ball.y, z: ball.z });
         this.particles?.create("blast", ball.x, ball.y, ball.z);
@@ -3353,7 +3324,7 @@ export class Game {
           if (struck === flagship) this.showMessage("Fire aboard!");
         }
         // Ship_HullHitEvent: 20 for a hit and 150 for a serious one.
-        if (ball.owner === flagship) {
+        if (ball.owner === flagship && !ours) {
           this.shops?.addExperience(serious ? 150 : 20);
           this.levelUp();
         }
@@ -3368,7 +3339,7 @@ export class Game {
           }
         }
       } else {
-        const rig = ships.find((s) => s !== ball.owner && !s.sinking && !this.sameSide(ball.owner, s) && s !== ball.holed && s.inRigging(ball.x, ball.y, ball.z));
+        const rig = ships.find((s) => s !== ball.owner && !s.sinking && s !== ball.holed && s.inRigging(ball.x, ball.y, ball.z));
         if (rig) {
           ball.holed = rig;
           rig.sailHit(ball.charge, ball.owner.perks);
@@ -3471,6 +3442,7 @@ export class Game {
   private provoked(struck: Warship, by: Warship): void {
     const enemy = this.enemies.find((e) => e.war === struck);
     if (!enemy || by !== this.flagship) return;
+    if (enemy.friend) return this.companionHit(enemy);
     if (enemy.hostile) return this.fireAction(enemy);
     this.shops?.fireAtFriend(enemy.captain, !!this.seaIsland);
     for (const e of this.enemies) if (e === enemy || (e.group && e.group === enemy.group)) this.turnHostile(e);
@@ -3487,10 +3459,17 @@ export class Game {
     this.shops.attackGroup(group);
   }
 
-  /** The player's ship and her companions do not shoot each other. */
-  private sameSide(a: Warship, b: Warship): boolean {
-    const ours = (w: Warship) => w === this.flagship || this.enemies.some((e) => e.friend && e.war === w);
-    return ours(a) && ours(b);
+  /**
+   * Ship_FireAction for a companion the player has hit: it costs reputation, and one marked CompanionEnemyEnable
+   * (Virgile Boon, on his quest) leaves the squadron as SeaAI_SetCompanionEnemy has it, to fight the player.
+   */
+  private companionHit(enemy: SeaEnemy): void {
+    const group = this.shops?.fireAtCompanion(enemy.captain);
+    if (!group) return;
+    enemy.friend = false;
+    enemy.group = group;
+    this.turnHostile(enemy);
+    this.showMessage(`${enemy.captain.get("Ship.Name") || "She"} turns on you!`);
   }
 
   /** Ship_CheckSituation's AITASK_BRANDER, and Ship_BranderDetonate ten seconds after she comes within reach. */

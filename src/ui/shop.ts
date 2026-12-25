@@ -1015,6 +1015,18 @@ export class Shops {
     vm.call("SetCharacterRelationBoth", [mainIndex, toNumber(captain.get("index")), enemy]);
   }
 
+  /**
+   * Ship_FireAction for a companion: a point of reputation, and SeaAI_SetCompanionEnemy for one that may turn. The
+   * group she fights in from then on, or null while she stays.
+   */
+  fireAtCompanion(captain: Obj): string | null {
+    const { vm, player } = this.session;
+    vm.call("ChangeCharacterReputation", [player, -1]);
+    if (!toNumber(captain.get("CompanionEnemyEnable"))) return null;
+    vm.entry("SeaAI_SetCompanionEnemy", [captain]);
+    return `cmpenemy_${captain.get("index")}`;
+  }
+
   /** Character_SetAbordageEnable: some quest captains can't be boarded. */
   canBeBoarded(captain: Obj): boolean {
     return toNumber(this.session.vm.call("Character_IsAbordageEnable", [captain])) !== 0;

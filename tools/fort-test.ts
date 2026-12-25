@@ -81,6 +81,7 @@ const ally = await page.evaluate(() => {
   g.flagship.hp = g.flagship.type.hp;
   const step = g.helm.step;
   g.helm.step = () => {};
+  g.flagship.fires.length = 0; // lit by the hit before
   const mine = g.flagship.hp;
   const damage = () => f.battery.cannons.reduce((sum: number, c: any) => sum + c.damage, 0);
   const before = { hp: a.war.hp, damage: damage() };
@@ -109,8 +110,18 @@ const hit = await page.evaluate(async () => {
   const g = (window as any).potc;
   const f = (window as any).fort;
   g.flagship.hp = 1e7;
-  g.helm.x = f.x;
-  g.helm.z = f.z;
+  // The nearest water to the works that is deep enough for her: land pushes a ship off.
+  let best = Infinity;
+  for (let x = -f.radius; x <= f.radius; x += 10) {
+    for (let z = -f.radius; z <= f.radius; z += 10) {
+      const far = Math.hypot(x, z);
+      let deep = far < best;
+      for (let a = 0; deep && a < 8; a++) deep = g.seaChart.depth(f.x + x + 30 * Math.sin(a * 0.785), f.z + z + 30 * Math.cos(a * 0.785)) < -10;
+      if (!deep) continue;
+      best = far;
+      Object.assign(g.helm, { x: f.x + x, z: f.z + z, speed: 0, sail: 0 });
+    }
+  }
   // Round after round on the works, as broadsides would land.
   const { Ball } = { Ball: Object.getPrototypeOf(f.battery).constructor };
   const c = f.battery.cannons;

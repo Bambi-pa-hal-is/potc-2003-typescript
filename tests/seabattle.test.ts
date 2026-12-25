@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Helm, type ShipStats } from "../src/engine/sailing";
-import { aimAngle, Ball, branderDistance, detonate, rigDamageFactor, CANNON_12, CHARGE_RULES, maxRange, ramShips, reloadTime, ROUND_SHOT, Warship, type Charge, type ShipClass } from "../src/engine/seabattle";
+import { aimAngle, Ball, branderDistance, detonate, rigDamageFactor, CANNON_12, CHARGE_RULES, maxRange, reloadTime, ROUND_SHOT, Warship, type Charge, type ShipClass } from "../src/engine/seabattle";
 import * as THREE from "three";
 import { poseMapShip } from "../src/engine/mapscene";
 import { EncounterGenerator, fadeEncounter, MapDate, MapShip, rollNation, speedFromPercent, steerEncounter, type EncounterKind, type MapEncounter, type MapIsland } from "../src/engine/worldmap";
@@ -221,78 +221,6 @@ describe("the map's traffic", () => {
     expect(e.fade).toBeLessThan(1);
     fadeEncounter(e, 3, 141, false);
     expect(e.fade).toBe(0);
-  });
-});
-
-describe("ships running into each other", () => {
-  const moving = (x: number, z: number, yaw: number, speed: number, weight = 1000) => {
-    const helm = new Helm(STATS);
-    helm.x = x;
-    helm.z = z;
-    helm.yaw = yaw;
-    helm.speed = speed;
-    return new Warship(helm, { ...TYPE, weight }, 1000, CANNON_12, 1, 1);
-  };
-
-  it("leaves ships alone until the hulls meet", () => {
-    const a = moving(0, 0, 0, 10);
-    const b = moving(0, TYPE.length * 2 + 1, 0, 0);
-    expect(ramShips(a, b)).toBeNull();
-    expect(a.hp).toBe(1000);
-  });
-
-  it("charges (1 - slide) x power x 20 between them, head on", () => {
-    const a = moving(0, 0, 0, 10);
-    const b = moving(0, TYPE.length * 2 - 1, Math.PI, 10);
-    const touch = ramShips(a, b)!;
-    expect(touch.power).toBeCloseTo(20);
-    expect(touch.slide).toBeCloseTo(0);
-    expect(a.hp).toBeCloseTo(1000 - 20 * 0.5 * 20);
-    expect(b.hp).toBeCloseTo(a.hp);
-  });
-
-  it("does next to nothing on a glancing touch", () => {
-    const a = moving(0, 0, 0, 10);
-    const b = moving(TYPE.beam * 2 - 0.2, 0, 0.02, 0);
-    expect(ramShips(a, b)!.slide).toBeGreaterThan(0.9);
-    expect(a.hp).toBeGreaterThan(990);
-  });
-
-  it("hurts and moves the lighter ship more", () => {
-    const small = moving(0, 0, 0, 10, 500);
-    const large = moving(0, TYPE.length * 2 - 1, Math.PI, 0, 5000);
-    ramShips(small, large);
-    expect(1000 - small.hp).toBeGreaterThan((1000 - large.hp) * 4);
-    expect(Math.abs(small.helm.z)).toBeGreaterThan(large.helm.z - (TYPE.length * 2 - 1));
-  });
-
-  it("parts the hulls and takes the way off them, so one blow is one blow", () => {
-    const a = moving(0, 0, 0, 10);
-    const b = moving(0, TYPE.length * 2 - 1, Math.PI, 0);
-    ramShips(a, b);
-    const after = a.hp;
-    expect(a.helm.speed).toBeLessThan(10);
-    expect(b.helm.z - a.helm.z).toBeGreaterThanOrEqual(TYPE.length * 2 - 1e-6);
-    ramShips(a, b);
-    expect(after - a.hp).toBeLessThan(1000 - after);
-  });
-
-  it("sinks a ship with no hull left", () => {
-    const a = moving(0, 0, 0, 10);
-    a.hp = 5;
-    ramShips(a, moving(0, TYPE.length * 2 - 1, Math.PI, 10));
-    expect(a.hp).toBe(0);
-    expect(a.sinking).toBe(true);
-  });
-
-  it("spins a ship struck off its middle, either way by the side struck", () => {
-    const swing = (x: number) => {
-      const a = moving(0, 0, 0, 0);
-      ramShips(a, moving(x, TYPE.length * 2 - 1, Math.PI, 10));
-      return a.helm.rotate;
-    };
-    expect(swing(3)).not.toBe(0);
-    expect(Math.sign(swing(3))).toBe(-Math.sign(swing(-3)));
   });
 });
 

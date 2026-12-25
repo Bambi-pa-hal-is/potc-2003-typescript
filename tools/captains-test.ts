@@ -184,6 +184,27 @@ check("a companion keeps two hundred metres off", !!mate && mate.station === "fo
 check("told to attack she does, told to lie to she furls, told to defend she comes back", !!mate && mate.attack === "attack" && mate.shots > 0 && mate.drift === "none" && mate.sail === 0 && mate.back === "follow", mate);
 check("her orders are on the menu", !!mate && mate.companions === 1 && mate.defend >= 1 && mate.notes[0] === "Attack", mate);
 
+const turned = await page.evaluate(() => {
+  const g = (window as any).potc;
+  const w = window as any;
+  const mate = g.enemies.find((e: any) => e.friend);
+  const { player, vm } = g.session;
+  const standing = () => Number(player.get("reputation"));
+  const companions = () => Number(vm.call("GetCompanionQuantity", [player]));
+  const before = { reputation: standing(), companions: companions() };
+  g.provoked(mate.war, g.flagship);
+  const struck = { reputation: standing(), companions: companions(), friend: mate.friend };
+  mate.captain.set("CompanionEnemyEnable", "1"); // Character_SetCompanionEnemyEnable, as Virgile Boon's quest does
+  g.provoked(mate.war, g.flagship);
+  const after = { reputation: standing(), companions: companions(), friend: mate.friend, hostile: mate.hostile, group: mate.group, task: g.shops.shipTask(mate.captain).task };
+  mate.war.invulnerable = false;
+  mate.war.sinking = true; // out of the way of what follows
+  w.sea(0.2);
+  return { before, struck, after };
+});
+check("struck by the player, a companion stays, at the cost of reputation", turned.struck.reputation === turned.before.reputation - 1 && turned.struck.friend && turned.struck.companions === turned.before.companions, turned);
+check("one that may turn does, and attacks", !turned.after.friend && turned.after.hostile && turned.after.companions === turned.before.companions - 1 && turned.after.task === "attack", turned);
+
 const dry = await page.evaluate(() => {
   const g = (window as any).potc;
   const w = window as any;

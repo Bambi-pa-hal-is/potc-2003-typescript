@@ -42,7 +42,7 @@ const browser = await chromium.launch({
   // Headless draws with SwiftShader, a few frames a second; a window to watch gets the GPU and the game's real pace.
   args: args.includes("--show")
     ? ["--ignore-gpu-blocklist", "--enable-webgl", "--window-size=1296,800", "--window-position=40,40"]
-    : ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--enable-webgl"],
+    : ["--use-angle=d3d11", "--ignore-gpu-blocklist", "--enable-webgl"],
 });
 const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
 await fakePointerLock(page);

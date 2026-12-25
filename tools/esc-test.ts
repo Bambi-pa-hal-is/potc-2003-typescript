@@ -5,7 +5,7 @@ import { chromium } from "playwright-core";
 const browser = await chromium.launch({
   executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe",
   headless: false,
-  args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--window-position=0,0", "--window-size=1280,800"],
+  args: ["--use-angle=d3d11", "--ignore-gpu-blocklist", "--window-position=0,0", "--window-size=1280,800"],
 });
 const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
 await page.addInitScript(`

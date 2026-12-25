@@ -7,6 +7,7 @@ import path from "node:path";
  *
  *   npm run all-test               everything except test:input
  *   npm run all-test -- --input    test:input as well, which takes over the mouse and keyboard
+ *   npm run all-test -- --from 11  on from step 11
  *   npm run all-test -- --quick    without the sweep through every location
  */
 const root = path.resolve(import.meta.dirname, "..");
@@ -44,10 +45,17 @@ const steps: Step[] = [
   { name: "Rain stays outdoors", command: "npx tsx tools/rain-test.ts --show", browser: true },
   { name: "The command menus", command: "npx tsx tools/command-test.ts shots --show", browser: true },
   { name: "The abilities screen", command: "npx tsx tools/abilities-test.ts shots --show", browser: true },
+  { name: "How near talks begin", command: "npx tsx tools/talk-distance-test.ts --show", browser: true },
+  { name: "Side quests, step by step", command: "npx tsx tools/side-quests-test.ts --show", browser: true },
+  { name: "Side quests, played", command: "npx tsx tools/side-quest-play-test.ts --show", browser: true },
+  { name: "Massoni", command: "npx tsx tools/massoni-test.ts --show", browser: true },
   { name: "The main quest walk", command: "npx tsx tools/walkthrough-test.ts shots --show", browser: true },
 ];
 if (!args.includes("--quick")) steps.push({ name: "Every location", command: "npx tsx tools/shot.ts shots --sweep --show", browser: true });
 if (args.includes("--input")) steps.push({ name: "Real mouse and keys", command: "npx tsx tools/input-test.ts", browser: true });
+
+// --from 11: on from step 11, as the headings number them.
+const from = args.includes("--from") ? Number(args[args.indexOf("--from") + 1]) || 1 : 1;
 
 const serving = async () => {
   try {
@@ -74,6 +82,7 @@ if (steps.some((s) => s.browser) && !(await serving())) {
 
 const results: { name: string; ok: boolean; seconds: number }[] = [];
 for (const [i, step] of steps.entries()) {
+  if (i + 1 < from) continue;
   console.log(`\n=== ${i + 1}/${steps.length}  ${step.name} ===`);
   const start = performance.now();
   const code = await run(step.command);

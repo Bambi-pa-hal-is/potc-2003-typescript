@@ -6,7 +6,7 @@ import { fakePointerLock } from "./fake-lock";
 const browser = await chromium.launch({
   executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe",
   headless: true,
-  args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--enable-webgl"],
+  args: ["--use-angle=d3d11", "--ignore-gpu-blocklist", "--enable-webgl"],
 });
 const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
 await fakePointerLock(page);

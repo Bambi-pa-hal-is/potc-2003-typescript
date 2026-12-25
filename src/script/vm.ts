@@ -475,8 +475,15 @@ export class Vm {
   }
 
   private binary(e: Expr & { t: "binary" }): Value {
-    if (e.op === "&&") return truthy(this.evaluate(e.left)) && truthy(this.evaluate(e.right)) ? 1 : 0;
-    if (e.op === "||") return truthy(this.evaluate(e.left)) || truthy(this.evaluate(e.right)) ? 1 : 0;
+    if (e.op === "&&" || e.op === "||") {
+      const left = truthy(this.evaluate(e.left));
+      if (left === (e.op === "||")) return left ? 1 : 0;
+      const right = this.evaluate(e.right);
+      // ENGINE.exe (0x422444) makes only the left side a yes or no. Text on the right does not go with it, and the
+      // answer is no: `Lucas == "ransom" || "sign"` in Joaquin Da Saldanha's dialog is no more than its first half.
+      if (e.right.t === "string" || e.right.t === "attr" || e.right.t === "attrDyn") return 0;
+      return truthy(right) ? 1 : 0;
+    }
     const a = this.evaluate(e.left);
     const b = this.evaluate(e.right);
     switch (e.op) {

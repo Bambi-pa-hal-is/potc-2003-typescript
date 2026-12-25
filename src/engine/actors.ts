@@ -134,7 +134,10 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
   vm.native("LAi_ActorGoToLocation", leaving(false));
   vm.native("LAi_ActorRunToLocation", leaving(true));
   vm.native("LAi_ActorFollow", (_, [who, to, quest, timeout]) => give(who, { kind: "follow", to: obj(to), quest: toText(quest), left: seconds(timeout) }));
-  vm.native("LAi_ActorFollowEverywhere", (_, [who, quest]) => give(who, { kind: "follow", to: null, quest: toText(quest), left: Infinity }));
+  vm.native("LAi_ActorFollowEverywhere", (_, [who, quest]) => {
+    if (who instanceof Obj) who.set("location.follower", "1"); // through every door, until the scripts give them another role
+    give(who, { kind: "follow", to: null, quest: toText(quest), left: Infinity });
+  });
   vm.native("LAi_ActorAnimation", (_, [who, clip, quest, timeout]) => give(who, { kind: "animation", clip: toText(clip), quest: toText(quest), left: seconds(timeout) }));
   vm.native("LAi_ActorAttack", (_, [who, to, quest]) => give(who, { kind: "attack", quest: toText(quest), to: obj(to) }));
   vm.native("LAi_ActorAfraid", (_, [who, of, quest]) => give(who, { kind: "afraid", of: obj(of), quest: toText(quest), left: NO_TIMEOUT }));

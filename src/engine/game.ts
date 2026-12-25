@@ -5661,6 +5661,7 @@ export class Game {
       this.initGroups();
     }
     this.placeOfficers(def);
+    this.placeFollowers(def);
     this.captured = toNumber(this.session.vm.call("IsLocationCaptured", [def.id])) !== 0;
     this.session.events?.fire(LOCATION_LOAD);
     await this.shops?.openMapLocation(def.attrs.str("worldmap") ?? "");
@@ -5959,6 +5960,22 @@ export class Game {
         sheet.set("location", def.id).set("location.group", "officers").set("location.locator", `${entry}_${n}`);
         n++;
       } else sheet.set("location", "none").set("location.group", "").set("location.locator", "");
+    }
+  }
+
+  /**
+   * LAi_CharacterLogin and LAi_CharacterPostLogin: whoever was told to follow the player everywhere (Lucas Da Saldanha,
+   * Clair Larrouse) comes through the door too, at the free goto locator nearest the player.
+   */
+  private placeFollowers(def: LocationDef): void {
+    if (this.restoring) return; // the save has them where they stood
+    const { player, characters, vm } = this.session;
+    const { x, y, z } = this.player.pos;
+    for (const sheet of characters) {
+      if (!sheet?.has("location.follower") || sheet === player) continue;
+      sheet.set("location", def.id).set("location.group", player.get("location.group")).set("location.locator", player.get("location.locator"));
+      const near = toText(vm.call("LAi_FindNearestFreeLocator", ["goto", x, y, z]));
+      if (near) sheet.set("location.group", "goto").set("location.locator", near);
     }
   }
 

@@ -12,7 +12,7 @@ const browser = await chromium.launch({
   headless: !show,
   args: show
     ? ["--ignore-gpu-blocklist", "--enable-webgl", "--window-size=1296,860", "--window-position=60,40"]
-    : ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--enable-webgl"],
+    : ["--use-angle=d3d11", "--ignore-gpu-blocklist", "--enable-webgl"],
 });
 const page = await browser.newPage({ viewport: show ? { width: 1280, height: 720 } : { width: 640, height: 400 } });
 await fakePointerLock(page);

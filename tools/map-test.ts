@@ -15,7 +15,7 @@ mkdirSync(out, { recursive: true });
 const browser = await chromium.launch({
   executablePath: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
   headless: !show,
-  args: show ? ["--ignore-gpu-blocklist"] : ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--enable-webgl"],
+  args: show ? ["--ignore-gpu-blocklist"] : ["--use-angle=d3d11", "--ignore-gpu-blocklist", "--enable-webgl"],
 });
 const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
 const linger = (ms: number) => (show ? page.waitForTimeout(ms) : Promise.resolve());

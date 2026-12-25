@@ -474,6 +474,23 @@ try {
       return { there, prompt, ok, storm: G.stormy, lock: G.stormLock, rain: !!G.rain, lightning: !!G.lightning, guest: G.coop.guest, same: G.coop.place === G.coop.link.others[0].place };
     });
     check("a friend who sails in after her is in the same storm", joined.ok && joined.same && joined.guest && joined.storm && joined.lock > 40 && joined.rain && joined.lightning, joined);
+    // Side by side, to have both in sight.
+    const berth = await ann.evaluate(() => {
+      const { helm } = (window as any).G;
+      return { x: helm.x + Math.cos(helm.yaw) * 25, z: helm.z - Math.sin(helm.yaw) * 25, yaw: helm.yaw };
+    });
+    await ben.evaluate((at) => {
+      const { G } = window as any;
+      Object.assign(G.helm, at, { speed: 0, rotate: 0 });
+      G.seaYaw = at.yaw;
+    }, berth);
+    await ann.waitForTimeout(1500);
+    const gaps = await Promise.all([ann, ben].map((p) => p.evaluate(() => {
+      const { G } = window as any;
+      const friend = G.enemies.find((e: any) => e.friend).war.helm;
+      return Math.hypot(friend.x - G.helm.x, friend.z - G.helm.z);
+    })));
+    check("they ride it side by side, as near in either game", gaps.every((g) => g > 15 && g < 35) && Math.abs(gaps[0] - gaps[1]) < 3, gaps);
     await sameSkies("the storm has the same sky, wind and waves for both");
     const [seas] = await skies();
     check("and its waves are high", Math.max(...seas.waves) - Math.min(...seas.waves) > 0.3 && seas.storm, seas);

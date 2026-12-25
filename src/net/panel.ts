@@ -127,7 +127,9 @@ export class TogetherPanel {
     this.say("Getting the game ready...");
     try {
       const { game, link } = this;
-      if (story || !this.page.playing()) await game.newGame(!story);
+      const fresh = !story && !this.page.playing();
+      if (story || fresh) await game.newGame(false);
+      if (fresh || (!story && game.location?.id === "Tutorial_Deck")) await game.skipTutorial();
       this.page.begun();
       this.coop = new Together(game, link);
       this.coop.onQuit = () => this.left();

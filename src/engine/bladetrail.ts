@@ -1,13 +1,17 @@
 import * as THREE from "three";
+import { overSea, type WorldDepth } from "./oversea";
 import type { Vec3 } from "./walkmesh";
 
 /** blade.dll: the streak a swung blade leaves, a strip through where its edge has been this last moment. */
 
 const PAIRS = 64;
-const LIFE = 0.15;
-/** 0x80162ebe to 0x00ff0000: a blue glow that reddens as it goes out. */
-const FRESH = [0x16 / 255, 0x2e / 255, 0xbe / 255, 0x80 / 255];
-const OLD = [1, 0, 0, 0];
+/**
+ * What SetEquipedItemToCharacter (CharacterUtilite.c) sends with every blade, and 0x10002d2f puts in place of the DLL's own
+ * blue to red: it looks for "blade.time" and "blade.colorstart", while the items have "param.time", so all get the same.
+ */
+const LIFE = 0.1;
+const FRESH = [64 / 255, 64 / 255, 64 / 255, 64 / 255];
+const OLD = [32 / 255, 32 / 255, 32 / 255, 0];
 
 export class BladeTrail {
   readonly mesh: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
@@ -15,7 +19,7 @@ export class BladeTrail {
   private readonly colour = new THREE.BufferAttribute(new Float32Array(PAIRS * 2 * 4), 4).setUsage(THREE.DynamicDrawUsage);
   private readonly edges: { start: Vec3; end: Vec3; age: number }[] = [];
 
-  constructor() {
+  constructor(depth: WorldDepth) {
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", this.position);
     geometry.setAttribute("glow", this.colour);
@@ -35,6 +39,7 @@ export class BladeTrail {
     this.mesh.frustumCulled = false;
     this.mesh.visible = false;
     this.mesh.name = "bladetrail";
+    overSea(this.mesh, material, depth);
   }
 
   /** Where the edge is now. The edge is always followed, so that a swing's streak starts whole. */

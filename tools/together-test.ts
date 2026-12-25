@@ -68,15 +68,22 @@ try {
 
   await part("lobby", async () => {
     await ann.screenshot({ path: `${out}/together-list.png` });
+    const start = await ann.evaluate(async () => {
+      const { G, T, until, wait } = window as any;
+      T.create("Test crew"); // from the main menu: a new game
+      await until(() => G.coop && !T.busy && !G.loading, 60000);
+      await wait(1500);
+      const { player } = G.session;
+      const open = G.location.reloads.map((r: any) => r.name);
+      return { at: G.location.id, dialog: !!G.status.dialog, blade: player.get("equip.blade"), gun: player.get("equip.gun"), glass: player.get("Items.Spyglass1"), money: player.get("money"), hull: player.get("Ship.HP"), errands: ["Tut_BuySpyGlass", "Tut_RepairShip"].map((q) => !!player.path(`quest.${q}`, false)), start: !!player.path("quest.Tut_start", false), open };
+    });
+    check("a new lobby begins on Oxbay's dock, past the tutorial", start.at.toLowerCase() === "oxbay_port" && !start.dialog && !start.start && start.blade === "blade1" && !!start.gun && String(start.money) === "2000" && start.errands.every(Boolean), start);
+    await ann.screenshot({ path: `${out}/together-dock.png` });
     await ann.evaluate(async () => {
-      const { G, T, until } = window as any;
-      await G.newGame(false);
+      const { G } = window as any;
       G.shops.outfitPlayer(true);
-      T.page.begun();
       G.session.player.path("quest", false)?.children.delete("story_leavingoxbay");
       await G.enter("Oxbay_town", "reload", "reload1");
-      T.create("Test crew");
-      await until(() => G.coop && !T.busy);
     });
     await ann.screenshot({ path: `${out}/together-lobby.png` });
     const seen = await ben.evaluate(async () => {
@@ -97,6 +104,60 @@ try {
       return { ok, name: a?.def.name, pos: a && [a.pos.x, a.pos.z].map((v: number) => +v.toFixed(1)), mine: [G.player.pos.x, G.player.pos.z].map((v: number) => +v.toFixed(1)) };
     })));
     check("each sees the other", avatars[0].name === "Ben" && avatars[1].name === "Ann", avatars);
+  });
+
+  await part("mouse", async () => {
+    const seen = await ann.evaluate(async () => {
+      const { G, wait, until } = window as any;
+      const overlay = document.querySelector<HTMLElement>("#overlay")!;
+      const canvas = document.querySelector<HTMLCanvasElement>("#view")!;
+      const esc = () => dispatchEvent(new KeyboardEvent("keydown", { code: "Escape", key: "Escape", cancelable: true }));
+      const menu = () => !!G.shops.ui.open;
+      canvas.requestPointerLock();
+      await until(() => document.pointerLockElement === canvas);
+      await wait(600);
+      document.exitPointerLock(); // as the browser does for Esc or another window
+      const freed = await until(() => !overlay.hidden, 2000);
+      await wait(400);
+      const quiet = !menu();
+      overlay.click();
+      const back = await until(() => document.pointerLockElement === canvas, 4000);
+      await wait(600);
+      document.exitPointerLock();
+      await until(() => !overlay.hidden, 2000);
+      await wait(400);
+      esc();
+      const opened = await until(menu, 4000);
+      const uncovered = await until(() => overlay.hidden, 2000);
+      G.shopCommand(G.shops.ui.current, "deactivate");
+      const closed = await until(() => !menu(), 4000);
+      return { freed, quiet, back, opened, uncovered, closed };
+    });
+    check("losing the mouse in a lobby opens no menu, a click takes it back, a second Esc is the menu", Object.values(seen).every(Boolean), seen);
+  });
+
+  /** What each game shows of the sky and the sea at the same moment. */
+  const skies = () => Promise.all([ann, ben].map((p) => p.evaluate(() => {
+    const { G } = window as any;
+    const at = [0, 40, 90].map((x) => G.sea.waves.sample(x, x * 2).y);
+    return { behind: G.coop.link.clock - G.time.value, clock: performance.timeOrigin + performance.now() - G.time.value * 1000, id: G.skies.num, minutes: G.minutes, storm: G.stormy, fog: G.weather.fogColor, base: G.windBase, light: G.lightingName, harmonics: G.sea.waves.harmonics.length, waves: at };
+  })));
+  const sameSkies = async (name: string) => {
+    await ann.waitForTimeout(1500);
+    const [a, b] = await skies();
+    const same = a.id === b.id && Math.abs(a.minutes - b.minutes) <= 30 && a.storm === b.storm && a.light === b.light && JSON.stringify([a.fog, a.base]) === JSON.stringify([b.fog, b.base]);
+    check(name, same && Math.abs(a.clock - b.clock) < 60, { apartMs: Math.round(a.clock - b.clock), a, b });
+  };
+
+  await part("weather", async () => {
+    await sameSkies("the same weather, wind and waves for both in town");
+    // Each comes with a sky of their own in mind: whoever is first brings it.
+    for (const [p, w] of [[ann, 2], [ben, 5]] as const) await p.evaluate((n) => (window as any).G.session.vm.globals.set("inextweathernum", n), w);
+    await Promise.all([ann, ben].map((p) => inTown(p, "Oxbay_port", "reload1")));
+    await sameSkies("the same for two who come in together with different weather");
+    await Promise.all([ann, ben].map((p, i) => p.screenshot({ path: `${out}/together-skies-${i}.png` })));
+    await Promise.all([ann, ben].map((p) => inTown(p, "Oxbay_town", "reload1")));
+    await ann.waitForTimeout(1500);
   });
 
   await part("people", async () => {
@@ -202,6 +263,7 @@ try {
       return { ok, hp: G.fighter.hp, max: G.fighter.maxHp, respawn: G.respawn, over: G.over };
     });
     check("a fallen player lies, and the game goes on", down.down > 20 && !down.over && /down/.test(down.notice), down);
+    await ann.evaluate(() => (window as any).G.groups.restore()); // the town stays alarmed for half a minute, which is not for the next parts
     check("a friend helps them up", saw.seen && /help Ben/.test(saw.notice) && saw.up && up.ok && up.respawn === 0 && up.hp > 1, { saw, up });
   });
 
@@ -322,7 +384,7 @@ try {
       const ok = await until(() => G.coop.seated, 5000);
       await wait(900);
       const [a] = G.coop.avatars.values();
-      return { ok, clip: G.character.animator.actionName, friend: a.character.animator.actionName, apart: Math.hypot(a.pos.x - G.player.pos.x, a.pos.z - G.player.pos.z), heard: document.querySelector("#together-heard")?.textContent };
+      return { ok, alarm: G.groups.alarmActive, talk: G.status.dialog?.text, clip: G.character.animator.actionName, friend: a.character.animator.actionName, apart: Math.hypot(a.pos.x - G.player.pos.x, a.pos.z - G.player.pos.z), heard: document.querySelector("#together-heard")?.textContent };
     });
     await ben.screenshot({ path: `${out}/together-table.png` });
     check("a scene that seats one seats the friend in the room, who reads what is said", sat.ok && /^sit/i.test(sat.clip) && /^sit/i.test(sat.friend) && sat.apart > 0.4 && sat.apart < 4 && sat.heard === "Barman: Sit down, both of you.", sat);
@@ -406,7 +468,7 @@ try {
       return { ok, place: G.coop.place, guest: G.coop.guest, me: { x: G.helm?.x, z: G.helm?.z }, ships: G.enemies.map((e: any) => [e.key, e.by, !!e.friend, e.hostile, Math.round(e.war.helm.x), Math.round(e.war.helm.z)]) };
     });
     await ann.evaluate(async () => { const { G, until } = window as any; await until(() => G.enemies.length === 2, 8000); });
-    await ann.waitForTimeout(1500);
+    await sameSkies("the same sea under both ships");
     const both = await Promise.all([ann, ben].map((p) => p.evaluate(() => {
       const { G } = window as any;
       return { mine: [G.helm.x, G.helm.z], friend: G.enemies.filter((e: any) => e.friend).map((e: any) => [e.war.helm.x, e.war.helm.z])[0], foe: G.enemies.filter((e: any) => !e.friend).map((e: any) => [e.war.helm.x, e.war.helm.z, e.war.hp])[0] };

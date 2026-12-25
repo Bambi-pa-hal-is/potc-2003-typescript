@@ -3,6 +3,28 @@ import type { WorldEvents } from "./events";
 import { Obj, ScriptError, toNumber, toText, Vm, type Value } from "../script/vm";
 import { parseScript } from "../script/parser";
 
+/** The scripts' rand and frnd. With a seed, `seeded` makes what they draw the same in every game. */
+export const dice = { roll: Math.random };
+
+export function rolls(seed: number): () => number {
+  let a = seed | 0; // mulberry32
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export function seeded(seed: number, run: () => void): void {
+  dice.roll = rolls(seed);
+  try {
+    run();
+  } finally {
+    dice.roll = Math.random;
+  }
+}
+
 /** Reads a file under PROGRAM. The browser and the offline audit each supply their own. */
 export type ProgramReader = (path: string) => Promise<string | null>;
 
@@ -42,8 +64,8 @@ function installNatives(vm: Vm, session: DialogSession): void {
   vm.native("stf", (_, [v]) => toNumber(v));
   vm.native("makeint", (_, [v]) => Math.trunc(toNumber(v)));
   vm.native("makefloat", (_, [v]) => toNumber(v));
-  vm.native("rand", (_, [n]) => Math.floor(Math.random() * (toNumber(n) + 1)));
-  vm.native("frnd", () => Math.random());
+  vm.native("rand", (_, [n]) => Math.floor(dice.roll() * (toNumber(n) + 1)));
+  vm.native("frnd", () => dice.roll());
   vm.native("abs", (_, [v]) => Math.abs(toNumber(v)));
   vm.native("sqrt", (_, [v]) => Math.sqrt(toNumber(v)));
   vm.native("sin", (_, [v]) => Math.sin(toNumber(v)));

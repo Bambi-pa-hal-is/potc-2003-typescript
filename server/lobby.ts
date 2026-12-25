@@ -1,7 +1,9 @@
-import { COLOURS, questOf, type FromClient, type FromServer, type LobbyInfo, type PlayerInfo, type StoryMap } from "../src/net/protocol";
+import { COLOURS, questOf, type FromClient, type FromServer, type LobbyInfo, type PlayerInfo, type Skies, type StoryMap } from "../src/net/protocol";
 import { readRules, TOGETHER, type Rules } from "../src/net/rules";
 
 const CLAIM_MS = 5000;
+/** How long a place keeps its weather with nobody in it: long enough for those on their way in. */
+const SKIES_MS = 60000;
 const MAX_NAME = 24;
 
 interface Member {
@@ -25,6 +27,8 @@ interface Lobby {
   /** The host has sent the story. */
   ready: boolean;
   claims: Map<string, { by: number; at: number }>;
+  born: number;
+  skies: Map<string, { skies: Skies; at: number }>;
 }
 
 const plainName = (text: unknown, otherwise: string) => String(text ?? "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, MAX_NAME) || otherwise;
@@ -82,7 +86,7 @@ export class Hall {
         this.leave(member);
         const made: Lobby = {
           id: String(this.nextLobby++), name: plainName(message.name, "Lobby"), rules: readRules(message.rules, this.rules), host: member.id,
-          members: [], owners: new Map(), story: new Map(), by: new Map(), ready: false, claims: new Map(),
+          members: [], owners: new Map(), story: new Map(), by: new Map(), ready: false, claims: new Map(), born: this.now(), skies: new Map(),
         };
         this.lobbies.set(made.id, made);
         return this.join(member, made, message.player);
@@ -135,6 +139,20 @@ export class Hall {
         const ok = !held || held.by === member.id || this.now() - held.at > CLAIM_MS;
         if (ok) lobby.claims.set(key, { by: member.id, at: this.now() });
         return member.send({ t: "claimed", key: message.key, ok });
+      }
+      case "clock":
+        return member.send({ t: "clock", at: Number(message.at), now: this.now() - lobby.born });
+      case "skies": {
+        const place = String(message.place);
+        const { num, storm, seed, hour, wind } = message.skies ?? {};
+        if (![num, seed, hour].every(Number.isFinite)) return;
+        const held = lobby.skies.get(place);
+        const apart = held ? Math.abs(held.skies.hour - hour) : 0;
+        const stands = held && (lobby.members.some((m) => m !== member && m.info.place === place) || (this.now() - held.at < SKIES_MS && Math.min(apart, 24 - apart) <= 1));
+        const skies = stands ? held.skies : { num, storm: !!storm, seed, hour, wind: wind && Number.isFinite(wind.angle) && Number.isFinite(wind.speed) ? { angle: wind.angle, speed: wind.speed } : null };
+        for (const [other, { at }] of lobby.skies) if (this.now() - at > SKIES_MS && !lobby.members.some((m) => m.info.place === other)) lobby.skies.delete(other);
+        lobby.skies.set(place, { skies, at: this.now() });
+        return member.send({ t: "skies", place, skies });
       }
       case "tell": {
         const told: FromServer = { t: "told", from: member.id, kind: String(message.kind), data: message.data };

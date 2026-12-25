@@ -47,7 +47,7 @@ import { SHIRT_COLOURS, type ShirtColour } from "./shirt";
 import { rideWaves } from "./waves";
 import { DAYS_IN_MONTH, EncounterGenerator, WarSmoke, fadeEncounter, fadeLocationLabels, islandAt, TRACK_LINES, trackStrip, updateTrack, type MapLocation, MAP_TO_SEA_SCALE, MapDate, MapShip, NATION_MODELS, NATION_SAILS, PIRATE, steerEncounter, STORM_RADIUS, StormGenerator, type MapEncounter, type MapIsland, type MapStorm } from "./worldmap";
 import { config } from "./config";
-import { DialogSession, type DialogLine } from "./dialog";
+import { DialogSession, rolls, seeded, type DialogLine } from "./dialog";
 import { loadGrass } from "./grass";
 import { indoors, islandKey, landing, nearest, nextDoors, WORLD, type LandMapState, type MapDoor } from "./landmap";
 import { liveModels, loadLocationTable, type LocationDef, type ModelSetup, type ReloadLink } from "./locations";
@@ -59,6 +59,8 @@ import { schemesFor, SoundSystem, type Point } from "./sound";
 import { loadShoreMap, type ShoreMap, Sea, WEATHER_ID } from "./sea";
 import { Plasma, PLASMA_AFT, PLASMA_LIGHT, PLASMA_UP } from "./plasma";
 import { SeaMirror } from "./reflection";
+import { overSea, OVER_SEA_LAYER } from "./oversea";
+import type { Skies } from "../net/protocol";
 import { Heavens, LAST_LAYER, REFLECTED_LAYER, skySettings } from "./sky";
 import { Wakes } from "./wake";
 import {  compositeFragment, quadVertex, skyFragment, skyVertex } from "./shaders";
@@ -243,6 +245,8 @@ const SHIP_BOW_SECONDS = 1.43;
 const OPEN_SEA_HEIGHT = 1000;
 /** A quarter of the original rain vertices per block keeps the browser draw cost down. */
 const MAX_RAIN_DROPS = 2500;
+/** Seconds between bolts in a lobby: the middle of what the script waits, 0.2 to 1.4. */
+const LIGHTNING_SLOT = 0.8;
 /** The original's R key speeds time at sea. Here Shift does, as it is already the run key. */
 const SEA_TIME_SCALE = 4;
 const SAIL_NAMES: Record<number, string> = { 0: "Sails furled", 0.5: "Half sail", 1: "Full sail" };
@@ -570,6 +574,8 @@ export class Game {
   private readonly afterSeaWorld = new THREE.Group();
   private readonly afterSeaDepth: { value: THREE.Texture | null } = { value: null };
   private readonly afterSeaViewport = { value: new THREE.Vector2(1, 1) };
+  /** The depth of the world as last drawn, without the sea. */
+  readonly worldDepth = { sceneDepth: this.afterSeaDepth, viewport: this.afterSeaViewport };
   /** SEAFOAM: the foam up each side of each ship's bow. */
   private readonly foams = new Map<ShipModel, ShipFoam>();
   private readonly sprays = new Map<ShipModel, { spray: BowSpray; toLevel: THREE.Matrix4; sound: number }>();
@@ -670,6 +676,8 @@ export class Game {
   /** Weathers[n].InsideBack, the end of a window backdrop's name. */
   private insideBack = "d";
   private stormy = false;
+  /** The weather as the lobby server keeps it for those who come after. */
+  skies: Skies = { num: 0, storm: false, seed: 0, hour: 0, wind: null };
   private relationClock = 0;
   /** Who loginFantoms made for this location. */
   fantomDefs: PersonDef[] = [];
@@ -695,6 +703,8 @@ export class Game {
     scaleX: number;
     scaleY: number;
     next: number;
+    /** In a lobby, the last stretch of its clock a bolt was struck in. */
+    slot: number;
     life: number;
     flickerMask: number;
     intensity: number;
@@ -1226,13 +1236,26 @@ export class Game {
    * CreateWeatherEnvironment, which picks by the hour, SetNextWeather and whether there is a storm, then what it picked:
    * the sky, sun, sea and wind, and which of the models' lighting to load. Rain and lightning only come where there is sky: LoadLocation creates the
    * weather for environment.weather alone, so not indoors. sky is the place being entered; null is under a roof or on the map.
+   * place: what the lobby knows it by, where everyone gets the weather of whoever came first.
    */
-  private async chooseWeather(storm: boolean, sky: { sea: boolean } | null): Promise<void> {
+  private async chooseWeather(storm: boolean, sky: { sea: boolean } | null, place = ""): Promise<void> {
     const { session } = this;
     const { vm } = session;
     if (session.events) {
       (vm.globals.get("weatherparams") as Obj | undefined)?.set("Storm", storm ? 1 : 0);
       session.events.run("CreateWeatherEnvironment");
+      const drawn = vm.globals.get("weather") as Obj | undefined;
+      const wind = drawn?.has("Wind.Speed") ? { angle: toNumber(drawn.get("Wind.Angle")), speed: toNumber(drawn.get("Wind.Speed")) } : null;
+      this.skies = { num: toNumber(vm.globals.get("icurweathernum") ?? 0), storm, seed: Math.floor(Math.random() * 2 ** 31), hour: Math.floor(this.minutes / 60) % 24, wind };
+      if (this.coop && place) {
+        const skies = (this.skies = await this.coop.link.skiesFor(place, this.skies));
+        // Once more, with that weather as SetNextWeather leaves it, and what the script draws drawn alike in every game.
+        storm = skies.storm;
+        (vm.globals.get("weatherparams") as Obj | undefined)?.set("Storm", storm ? 1 : 0);
+        vm.globals.set("inextweathernum", skies.num);
+        seeded(skies.seed, () => session.events!.run("CreateWeatherEnvironment"));
+        if (skies.wind) (vm.globals.get("weather") as Obj | undefined)?.set("Wind.Angle", skies.wind.angle).set("Wind.Speed", skies.wind.speed);
+      }
     }
     const presets = vm.globals.get("weathers") as Obj[] | undefined;
     const preset = presets?.[toNumber(vm.globals.get("icurweathernum") ?? 0)];
@@ -1493,6 +1516,7 @@ export class Game {
         corona = new THREE.Sprite(
           new THREE.SpriteMaterial({ map, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, transparent: true }),
         );
+        overSea(corona, corona.material, this.worldDepth);
         corona.position.set(light.x, light.y, light.z);
         corona.visible = false;
         this.level.add(corona);
@@ -1504,7 +1528,7 @@ export class Game {
   /** Whr_OnWindChange, every frame. The rain keeps the wind it began with. */
   private updateWind(dt: number): void {
     if (!this.windBase) return;
-    this.windClock += dt;
+    this.windClock = this.coop?.link.clock != null ? this.time.value : this.windClock + dt;
     this.wind = waveringWind(this.windBase, this.windClock);
     const weather = this.session.vm.globals.get("weather") as Obj | undefined;
     weather?.set("Wind.Angle", this.wind.angle).set("Wind.Speed", this.wind.speed);
@@ -1631,7 +1655,8 @@ export class Game {
     if (quest.length) foes = [...foes.filter((f) => f.captain), ...quest];
     foes = [...foes, ...this.companionFoes(shops)];
     if (this.coop) foes = await this.coop.fleet.arriving(island?.id ?? null, { x: from?.originX ?? 0, z: from?.originZ ?? 0 }, foes, met);
-    await this.chooseWeather(storm, { sea: true });
+    await this.chooseWeather(storm, { sea: true }, this.coop?.place);
+    storm = this.stormy; // a friend's storm is there for whoever joins them
     const lighting = this.lightingName;
     const base = island ? `RESOURCE/MODELS/${island.folder}` : "";
     const [land, mirrored, seabed, locatorFile, ship, foeModels, mapIslands, shoreMap] = await Promise.all([
@@ -2785,7 +2810,7 @@ export class Game {
       if (!edge) continue;
       let trail = this.bladeTrails.get(who);
       if (!trail) {
-        trail = new BladeTrail();
+        trail = new BladeTrail(this.worldDepth);
         this.bladeTrails.set(who, trail);
         this.world.add(trail.mesh);
       }
@@ -3214,7 +3239,7 @@ export class Game {
     flash.layers.enable(REFLECTED_LAYER);
     bolt.layers.enable(REFLECTED_LAYER);
     this.scene.add(flash, bolt);
-    this.lightning = { bolt, flash, columns, rows, next: 1 + Math.random(), life: 0, intensity: 0, thunder: [],
+    this.lightning = { bolt, flash, columns, rows, next: 1 + Math.random(), life: 0, intensity: 0, thunder: [], slot: -1,
       flickerMask: toNumber(preset.get("Lightning.FlickerTime")),
       scaleX: toNumber(preset.get("Lightning.ScaleX")), scaleY: toNumber(preset.get("Lightning.ScaleY")) };
   }
@@ -3240,13 +3265,22 @@ export class Game {
     bolt.visible = flash.visible = strike.intensity > 0;
     bolt.material.color.setScalar(strike.intensity);
     flash.material.color.setScalar(strike.intensity);
-    if ((strike.next -= dt) > 0) return;
-    strike.next = 0.2 + Math.random() * 1.2;
+    // In a lobby the clock says when, and seeds the rest, so that everyone sees the same bolts.
+    let random = Math.random;
+    if (this.coop?.link.clock != null) {
+      const slot = Math.floor(this.time.value / LIGHTNING_SLOT);
+      random = rolls(slot * 7919);
+      if (slot === strike.slot || this.time.value < (slot + random() * 0.75) * LIGHTNING_SLOT) return;
+      strike.slot = slot;
+    } else {
+      if ((strike.next -= dt) > 0) return;
+      strike.next = 0.2 + Math.random() * 1.2;
+    }
     const interfaceStates = this.session.vm.globals.get("interfacestates") as Obj | undefined;
     if (toNumber(interfaceStates?.get("Launched") ?? 0)) return;
-    const near = Math.floor(Math.random() * 31) === 15;
-    const distance = near ? 20 + Math.random() * 200 : 1000 + Math.random() * 2000;
-    const angle = Math.random() * 2 * Math.PI;
+    const near = Math.floor(random() * 31) === 15;
+    const distance = near ? 20 + random() * 200 : 1000 + random() * 2000;
+    const angle = random() * 2 * Math.PI;
     const eye = this.camera.position;
     const height = near ? Math.max(25, 0.6 * distance) : 600;
     const x = eye.x + distance * Math.sin(angle);
@@ -3254,16 +3288,16 @@ export class Game {
     const z = eye.z - distance * Math.cos(angle);
     bolt.position.set(x, y, z);
     bolt.scale.set(height * strike.scaleX, height * strike.scaleY, 1);
-    const cell = Math.floor(Math.random() * strike.columns * strike.rows);
+    const cell = Math.floor(random() * strike.columns * strike.rows);
     bolt.material.map!.offset.set((cell % strike.columns) / strike.columns, 1 - (1 + Math.floor(cell / strike.columns)) / strike.rows);
     flash.position.copy(bolt.position);
     flash.scale.set(1500, 1500, 1);
-    strike.life = 0.1 + Math.random() * 0.1;
+    strike.life = 0.1 + random() * 0.1;
     strike.intensity = 1;
     bolt.material.color.setScalar(1);
     flash.material.color.setScalar(1);
     bolt.visible = flash.visible = true;
-    if (distance < 120 || Math.floor(Math.random() * 4) === 1) {
+    if (distance < 120 || Math.floor(random() * 4) === 1) {
       // The script passes this integer directly to PostEvent, whose delay is in milliseconds.
       strike.thunder.push({ delay: Math.trunc(distance / 333) / 1000, pos: { x, y, z: -z } });
     }
@@ -5025,6 +5059,7 @@ export class Game {
   /** A lobby's game, already playing, from here on: with what a captain sets out with, where the host is. */
   async joinIn(captain?: () => void): Promise<void> {
     this.shops?.outfitPlayer(true);
+    this.session.player.set("Items.Spyglass1", 1).set("Items.potion1", 2).set("equip.spyglass", "Spyglass1").set("money", 2000); // as Tut_SkipTutorialOnShip leaves the host
     captain?.(); // or with what they had the last time
     this.hullHp = Number(this.session.player.get("Ship.HP")) || null;
     void this.wearEquipment();
@@ -5034,6 +5069,21 @@ export class Game {
     const to = this.table.get(host) ?? this.table.get(this.shipAt) ?? this.table.get("oxbay_port")!;
     if (to.hasSea) this.moorShip(to.id);
     await this.enter(to.id, "reload", to.reloads[0]?.name ?? "reload1");
+  }
+
+  /** Past the tutorial and onto Oxbay's dock, by the quest that Hatcher's "let me out of here" runs, without him. */
+  async skipTutorial(): Promise<void> {
+    const { player, events } = this.session;
+    const quests = player.path("quest", false);
+    quests?.children.delete("tut_start");
+    quests?.names.delete("tut_start");
+    player.set("quest.tutorial.Spyglass", 1); // Tut_start's: the trader keeps the common spyglass until a better one is bought
+    this.closeDialog();
+    this.orders.clear();
+    events?.run("CompleteQuestName", ["Tut_SkipTutorialOnShip"]);
+    this.travel = null; // it reloads to the same place
+    this.moorShip("Oxbay_port");
+    await this.enter("Oxbay_port", "reload", "Reload2");
   }
 
   async newGame(begin = true): Promise<void> {
@@ -6432,7 +6482,7 @@ export class Game {
     this.passLocationTime();
     const locked = def.attrs.str("lockWeather");
     if (locked) this.session.vm.entry("SetNextWeather", [locked]);
-    await this.chooseWeather(false, def.outdoors ? { sea: def.hasSea } : null);
+    await this.chooseWeather(false, def.outdoors ? { sea: def.hasSea } : null, this.boarding ? `${this.boarding.battle}:${def.id.toLowerCase()}` : def.id.toLowerCase());
     this.helm = null;
     this.mapShip = null;
     this.flagship = null;
@@ -8063,6 +8113,17 @@ export class Game {
       renderer.autoClear = true;
       camera.layers.mask = layers;
     }
+    const glows = () => this.lights.some((l) => l.corona?.visible) || [...this.bladeTrails.values()].some((t) => t.mesh.visible);
+    if (!this.mapShip && (this.coop?.avatars.size || glows())) {
+      const layers = camera.layers.mask;
+      camera.layers.set(OVER_SEA_LAYER);
+      this.afterSeaDepth.value = target.depthTexture;
+      this.afterSeaViewport.value.set(target.width, target.height);
+      renderer.autoClear = false;
+      renderer.render(scene, camera);
+      renderer.autoClear = true;
+      camera.layers.mask = layers;
+    }
   }
 
   frame(dt: number): void {
@@ -8094,6 +8155,7 @@ export class Game {
     this.updateMenus();
     this.updateFade(dt);
     this.time.value += dt;
+    if (this.coop) this.time.value = this.coop.clock(this.time.value, dt);
     if (!this.loading) {
       if (!this.mapShip) this.updateWind(dt);
       this.updateGulls(dt);

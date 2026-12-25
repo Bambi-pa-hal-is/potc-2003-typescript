@@ -29,7 +29,7 @@ if (existsSync(rulesFile)) {
 
 const http = createServer();
 // No watching: a file saved while people play must not reload their game.
-const vite = await createVite({ root, configFile: path.join(root, "vite.config.ts"), appType: "spa", server: { middlewareMode: true, hmr: { server: http }, watch: null }, cacheDir: path.join(root, "node_modules/.vite-together") });
+const vite = await createVite({ root, configFile: path.join(root, "vite.config.ts"), appType: "spa", server: { middlewareMode: true, hmr: { server: http }, watch: { ignored: ["**"] } }, cacheDir: path.join(root, "node_modules/.vite-together") });
 http.on("request", vite.middlewares);
 
 const hall = new Hall(rules);

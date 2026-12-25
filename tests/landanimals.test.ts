@@ -1,3 +1,4 @@
+import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import type { PtcFile } from "../src/formats/ptc";
 import { BladeTrail } from "../src/engine/bladetrail";
@@ -148,15 +149,17 @@ describe("a body into the sea, and a blade through the air", () => {
     expect(s.sprites[0].alpha).toBeLessThan(0.02);
   });
 
-  it("the streak is the last 0.15 s of the edge's way, and only while the blade swings", () => {
-    const trail = new BladeTrail();
+  it("the streak is the last 0.1 s of the edge's way, and only while the blade swings", () => {
+    const trail = new BladeTrail({ sceneDepth: { value: null }, viewport: { value: new THREE.Vector2() } });
     const at = (x: number) => [{ x, y: 0, z: 0 }, { x, y: 1, z: 0 }] as const;
     for (let i = 0; i < 30; i++) trail.update(0.02, ...at(i), true);
     expect(trail.mesh.visible).toBe(true);
     const range = trail.mesh.geometry.drawRange.count / 6;
-    expect(range).toBeGreaterThanOrEqual(6);
-    expect(range).toBeLessThanOrEqual(8);
+    expect(range).toBeGreaterThanOrEqual(4);
+    expect(range).toBeLessThanOrEqual(5);
     expect(trail.mesh.geometry.getAttribute("position").getX(0)).toBe(29);
+    const glow = trail.mesh.geometry.getAttribute("glow");
+    expect([glow.getX(0), glow.getY(0), glow.getZ(0), glow.getW(0)].map((v) => Math.round(v * 255))).toEqual([64, 64, 64, 64]); // grey, as every blade in initItems.c
     trail.update(0.02, ...at(30), false);
     expect(trail.mesh.visible).toBe(false);
   });

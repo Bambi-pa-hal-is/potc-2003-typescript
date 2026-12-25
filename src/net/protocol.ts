@@ -32,6 +32,17 @@ export interface PlayerInfo {
   down: boolean;
 }
 
+/** The weather of a place: which of the game's, whether it is a storm, and the seed for what its script draws. */
+export interface Skies {
+  num: number;
+  storm: boolean;
+  seed: number;
+  /** The hour of the day it was picked for. */
+  hour: number;
+  /** Before it wavers. */
+  wind: { angle: number; speed: number } | null;
+}
+
 export type FromClient =
   | { t: "list" }
   | { t: "create"; name: string; player: string; rules: unknown }
@@ -45,6 +56,10 @@ export type FromClient =
   | { t: "take"; place: string }
   /** May I be the one to finish this? The first to ask is, for a few seconds. */
   | { t: "claim"; key: string }
+  /** What time is it in the lobby? `at` comes back as it was sent. */
+  | { t: "clock"; at: number }
+  /** This would be the weather of a place, if nobody has brought any yet. */
+  | { t: "skies"; place: string; skies: Skies }
   /** For the others: in the same place, everywhere, or one of them. */
   | { t: "tell"; to: "place" | "all" | number; kind: string; data: unknown };
 
@@ -59,6 +74,9 @@ export type FromServer =
   | { t: "story"; from: number; set: StoryMap; del: string[]; by: Record<string, number>; whole?: boolean }
   | { t: "taken"; place: string; ok: boolean }
   | { t: "claimed"; key: string; ok: boolean }
+  /** `now`: milliseconds since the lobby was made. */
+  | { t: "clock"; at: number; now: number }
+  | { t: "skies"; place: string; skies: Skies }
   | { t: "told"; from: number; kind: string; data: unknown };
 
 /** The quest a path belongs to, if it is a condition someone's game has set: "player.quest.X.win_condition...". */

@@ -33,6 +33,30 @@ describe("the lobby server", () => {
     expect(a.last("players").players.find((p) => p.name === "Late")?.colour).toBe("blue");
   });
 
+  it("tells everyone the same time and the same weather", () => {
+    const { guest, wait } = hall();
+    const [a, b] = [guest(), guest()];
+    wait(5000);
+    a.receive({ t: "create", name: "x", player: "A", rules: {} });
+    b.receive({ t: "join", lobby: "1", player: "B" });
+    wait(1500);
+    b.receive({ t: "clock", at: 7 });
+    expect(b.last("clock")).toMatchObject({ at: 7, now: 1500 });
+    const mine = { num: 3, storm: false, seed: 11, hour: 23, wind: { angle: 1, speed: 9 } };
+    const other = { num: 5, storm: true, seed: 22, hour: 0, wind: null };
+    a.receive({ t: "skies", place: "oxbay_town", skies: mine });
+    b.receive({ t: "skies", place: "oxbay_town", skies: other }); // both on their way in
+    expect(b.last("skies").skies).toEqual(mine);
+    a.receive({ t: "here", place: "oxbay_town" });
+    wait(600000);
+    b.receive({ t: "skies", place: "oxbay_town", skies: { ...other, hour: 12 } }); // someone is there
+    expect(b.last("skies").skies).toEqual(mine);
+    a.receive({ t: "here", place: "" });
+    wait(61000);
+    b.receive({ t: "skies", place: "oxbay_town", skies: other }); // left long ago
+    expect(b.last("skies").skies).toEqual(other);
+  });
+
   it("gives the lobby to the next when the host goes, and closes an empty one", () => {
     const { h, guest } = hall();
     const [a, b] = [guest(), guest()];

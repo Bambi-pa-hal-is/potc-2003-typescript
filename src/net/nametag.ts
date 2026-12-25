@@ -1,7 +1,8 @@
 import * as THREE from "three";
+import { overSea, type WorldDepth } from "../engine/oversea";
 
-/** A player's name over their head, in their colour. */
-export function nameTag(name: string, colour: readonly [number, number, number]): THREE.Sprite {
+/** A player's name over their head, in their colour. Walls hide it, by the depth of the world as drawn before the sea. */
+export function nameTag(name: string, colour: readonly [number, number, number], depth: WorldDepth): THREE.Sprite {
   const canvas = document.createElement("canvas");
   canvas.width = 512;
   canvas.height = 96;
@@ -15,7 +16,9 @@ export function nameTag(name: string, colour: readonly [number, number, number])
   context.strokeText(name, 256, 48, 500);
   context.fillStyle = `rgb(${colour.map((c) => Math.round(c + (255 - c) * 0.45)).join(",")})`;
   context.fillText(name, 256, 48, 500);
-  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(canvas), depthWrite: false, fog: false }));
+  const material = new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(canvas), fog: false });
+  const sprite = new THREE.Sprite(material);
+  overSea(sprite, material, depth);
   sprite.scale.set(1.6, 0.3, 1);
   return sprite;
 }

@@ -5,6 +5,7 @@ import { Character } from "./character";
 /**
  * The talking head of LegacyDialog: Heads/h_<model>.gm, animated by Heads/h_<model>.ani, in a window of
  * the dialog frame. The engine clears only depth there, so the frame's own art shows behind the head.
+ * Its texture is the character's own: DIALOG.dll sets the texture path "characters\\" for it.
  * It has a canvas of its own, over the interface canvas, so the frame cannot cover it.
  */
 
@@ -56,8 +57,8 @@ export class DialogHead {
     this.canvas.hidden = !name;
     if (!name) return;
     const head =
-      (await Character.load(name, `Heads/${name}`, this.lighting, "Heads")) ??
-      (await Character.load(FALLBACK, `Heads/${FALLBACK}`, this.lighting, "Heads"));
+      (await Character.load(name, `Heads/${name}`, this.lighting, "Heads", "Characters")) ??
+      (await Character.load(FALLBACK, `Heads/${FALLBACK}`, this.lighting, "Heads", "Characters"));
     if (!head || name !== this.name) {
       head?.dispose();
       return;

@@ -82,11 +82,11 @@ export class Character {
 
   private constructor(readonly gm: GmFile, readonly animator: Animator) {}
 
-  static async load(model: string, animation: string, lighting: Lighting, folder = "Characters"): Promise<Character | null> {
+  static async load(model: string, animation: string, lighting: Lighting, folder = "Characters", textures = folder): Promise<Character | null> {
     const [gm, clips] = await Promise.all([loadGm(model, folder), loadAnimation(animation)]);
     if (!gm || !clips) return null;
     const character = new Character(gm, new Animator(clips.an, clips.ani));
-    await character.build(lighting, folder);
+    await character.build(lighting, textures);
     return character;
   }
 

@@ -1,5 +1,8 @@
-import type { FromClient, FromServer, LobbyInfo, PlayerInfo } from "./protocol";
+import type { FromClient, FromServer, LobbyInfo, PlayerInfo, Skies } from "./protocol";
 import { TOGETHER, type Rules } from "./rules";
+
+const CLOCK_MS = 5000;
+const SKIES_WAIT_MS = 3000;
 
 type Told = Extract<FromServer, { t: "told" }>;
 
@@ -29,6 +32,46 @@ export class Link {
   private socket: WebSocket | null = null;
   private readonly asked = new Map<string, ((ok: boolean) => void)[]>();
 
+  /** What the lobby's clock is ahead of this page's, from the quickest answers of late. */
+  private heard: { trip: number; ahead: number }[] = [];
+  private asking: ReturnType<typeof setInterval> | null = null;
+  private readonly skiesAsked = new Map<string, (skies: Skies) => void>();
+
+  /** The lobby's clock in seconds, the same for everyone in it. Null until the server has told it. */
+  get clock(): number | null {
+    if (!this.lobby || !this.heard.length) return null;
+    return (performance.now() + this.heard.reduce((a, b) => (b.trip < a.trip ? b : a)).ahead) / 1000;
+  }
+
+  private startClock(): void {
+    this.stopClock();
+    const ask = () => this.say({ t: "clock", at: performance.now() });
+    ask();
+    for (const ms of [150, 400, 800]) setTimeout(ask, ms);
+    this.asking = setInterval(ask, CLOCK_MS);
+  }
+
+  private stopClock(): void {
+    if (this.asking !== null) clearInterval(this.asking);
+    this.asking = null;
+    this.heard = [];
+  }
+
+  /** The weather everyone gets in a place: what is there already, or else this. */
+  skiesFor(place: string, mine: Skies): Promise<Skies> {
+    if (!this.open || !this.lobby) return Promise.resolve(mine);
+    return new Promise((done) => {
+      const late = setTimeout(() => answer(mine), SKIES_WAIT_MS);
+      const answer = (skies: Skies) => {
+        clearTimeout(late);
+        if (this.skiesAsked.get(place) === answer) this.skiesAsked.delete(place);
+        done(skies);
+      };
+      this.skiesAsked.set(place, answer);
+      this.say({ t: "skies", place, skies: mine });
+    });
+  }
+
   connect(url = `${location.origin.replace(/^http/, "ws")}/lobby`): Promise<boolean> {
     return new Promise((done) => {
       const socket = new WebSocket(url);
@@ -43,6 +86,7 @@ export class Link {
         const was = this.open;
         this.open = false;
         this.lobby = null;
+        this.stopClock();
         for (const list of this.asked.values()) for (const answer of list) answer(false);
         this.asked.clear();
         done(false);
@@ -109,10 +153,12 @@ export class Link {
         this.owners = m.owners;
         this.questBy.clear();
         for (const [quest, by] of Object.entries(m.by)) this.questBy.set(quest, by);
+        this.startClock();
         this.onJoined?.(m);
         break;
       case "left":
         this.lobby = null;
+        this.stopClock();
         this.players = [];
         break;
       case "refused":
@@ -135,6 +181,15 @@ export class Link {
         return;
       case "claimed":
         this.answer(`claim ${m.key}`, m.ok);
+        return;
+      case "clock": {
+        const now = performance.now();
+        const trip = now - m.at;
+        if (trip >= 0) this.heard = [...this.heard.slice(-7), { trip, ahead: m.now + trip / 2 - now }];
+        return;
+      }
+      case "skies":
+        this.skiesAsked.get(m.place)?.(m.skies);
         return;
       case "told":
         this.onTold?.(m);

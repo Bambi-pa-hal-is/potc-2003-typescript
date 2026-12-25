@@ -503,6 +503,21 @@ async function main(): Promise<void> {
   });
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
+  /** In a lobby, Esc or going to another window only frees the mouse. The game goes on in sight, and a second Esc is the menu. */
+  let freedAt = 0;
+  const freeMouse = () => {
+    freedAt = performance.now();
+    overlayText.textContent = "Click to play, Esc for the menu";
+    overlay.classList.add("free");
+    overlay.hidden = false;
+  };
+  addEventListener("keydown", (e) => {
+    if (e.code !== "Escape" || e.repeat || overlay.hidden || !overlay.classList.contains("free") || busy()) return;
+    if (performance.now() - freedAt < 300) return; // still the press that freed it
+    e.stopImmediatePropagation();
+    openMenu();
+  }, true);
+
   const busy = () => !!game.status.dialog || !!screen?.open || game.shopLaunching || !!endMovie || mouseCommands || map.open || together.open;
   document.addEventListener("pointerlockchange", () => {
     if (locked()) {
@@ -515,12 +530,15 @@ async function main(): Promise<void> {
     game.block(false);
     for (const code of ["KeyW", "KeyS", "KeyA", "KeyD", "KeyE", "ShiftLeft", "Space"]) held(code, false);
     if (busy() || !overlay.hidden) return;
+    if (game.coop) return freeMouse(); // the others play on, so there is nothing to pause
     if (performance.now() > ignoreUnlockUntil) openMenu(); // Esc: the browser takes the mouse back and the menu comes up
     else mouse.ask(); // only the end of closing a screen. If the browser refuses, pointerlockerror asks for a click
   });
   // Browsers refuse the mouse without a click, and Esc does not count as one. Ask for a click.
   document.addEventListener("pointerlockerror", () => {
     if (busy()) return;
+    if (game.coop) return freeMouse();
+    overlay.classList.remove("free");
     overlayText.textContent = "Click to play";
     overlay.hidden = false;
   });
@@ -589,6 +607,7 @@ async function main(): Promise<void> {
     const open = !!screen?.open;
     if (open !== screenShown) screenChanged(open);
     finishMouseCommands();
+    if (!overlay.hidden && overlay.classList.contains("free") && busy()) overlay.hidden = true; // or it would take the clicks meant for the screen
     if (map.open) {
       // Anything that needs the screen comes first, and at sea M is the world map.
       if (open || game.status.dialog || endMovie) map.close();

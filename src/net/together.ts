@@ -134,6 +134,7 @@ export class Together {
   /** The lobby is opened with the story as it stands in this game. */
   open(): void {
     this.sync.open();
+    if (this.placeNow() !== "map") this.link.say({ t: "skies", place: this.placeNow(), skies: this.game.skies });
     this.arrive(this.placeNow());
   }
 
@@ -221,6 +222,14 @@ export class Together {
     this.place = place;
     this.sayHere({ place });
     this.guest = this.runElsewhere;
+  }
+
+  /** The game's time as the lobby's clock has it, without a jump unless it is far off: the waves and the wind go by it. */
+  clock(time: number, dt: number): number {
+    const shared = this.stopped ? null : this.link.clock;
+    if (shared === null) return time;
+    const off = shared - time;
+    return Math.abs(off) > 1 ? shared : time + off * Math.min(1, dt * 3);
   }
 
   /** On the map everyone is on their own: it has nobody for one game to run. */
@@ -580,7 +589,7 @@ export class Together {
     else character.setShirt(SHIRT_COLOURS[info.colour]);
     if (this.stopped || this.place !== place || this.avatars.has(info.id)) return;
     const [x, y, z, yaw] = state.body;
-    const tag = nameTag(info.name, SHIRT_COLOURS[info.colour]);
+    const tag = nameTag(info.name, SHIRT_COLOURS[info.colour], game.worldDepth);
     tag.position.y = 2.05;
     character.group.add(tag);
     const avatar: Avatar = {
@@ -621,12 +630,14 @@ export class Together {
     const id = leader.remote;
     const key = seat ? `${seat.group}:${seat.locator}` : "";
     if ((this.seatOf.get(id) ?? "") === key) return;
-    this.seatOf.set(id, key);
     if (!seat) {
+      this.seatOf.set(id, key);
       if (this.seated?.by === id) this.standUp();
       return;
     }
-    if (game.seat || this.seated || this.downFor > 0 || game.status.dialog || game.groups.alarmActive) return;
+    if (this.downFor > 0 || game.status.dialog || game.groups.alarmActive) return; // later, if the friend still sits then
+    this.seatOf.set(id, key);
+    if (game.seat || this.seated) return;
     if (game.player.fighting) game.toggleFight(); // blades away at the table
     const [x, y, z, yaw] = this.targets.get(leader)!;
     // Everyone takes the next one along, so that no two take the same.

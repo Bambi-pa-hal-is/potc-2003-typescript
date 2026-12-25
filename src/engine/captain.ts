@@ -23,6 +23,8 @@ export interface Waters {
   isEnemy: (a: Warship, b: Warship) => boolean;
   chart: SeaChart | null;
   random: () => number;
+  /** The forts here that can still fire: whose they are, and their cannons. */
+  forts?: { owner: Warship; cannons: { x: number; y: number; z: number; damage: number }[] }[];
 }
 
 export interface Shot {
@@ -30,6 +32,8 @@ export interface Shot {
   /** How far the battery trains off its line, and the distance it is laid for. */
   turn: number;
   distance: number;
+  /** How high the mark stands, if it is a cannon on a fort's wall. */
+  height?: number;
 }
 
 const RING_POINTS = 16;
@@ -290,29 +294,36 @@ export class Captain {
     return this.lay(waters);
   }
 
-  /** AIShip::Fire: at the nearest enemy each loaded battery bears on, ahead of her by the balls' flight. */
-  lay({ ships, isEnemy }: Waters): Shot[] {
+  /**
+   * AIShip::Fire: at the nearest enemy each loaded battery bears on, ahead of her by the balls' flight. Every cannon
+   * left on an enemy fort is a mark too, aimed at a metre low.
+   */
+  lay({ ships, isEnemy, forts = [] }: Waters): Shot[] {
     const { ship, random } = this;
     const { helm } = ship;
     const range = maxRange(ship.gun, ship.shot);
-    const targets = ships
-      .filter((s) => s !== ship && !s.sinking && isEnemy(ship, s) && far(helm, s.helm) <= range)
-      .sort((a, b) => far(helm, a.helm) - far(helm, b.helm));
+    const marks: { x: number; z: number; yaw: number; speed: number; height?: number }[] = [
+      ...ships.filter((s) => s !== ship && !s.sinking && isEnemy(ship, s)).map(({ helm: { x, z, yaw, speed } }) => ({ x, z, yaw, speed })),
+      ...forts
+        .filter((f) => isEnemy(ship, f.owner))
+        .flatMap((f) => f.cannons.filter((c) => c.damage < 100).map((c) => ({ x: c.x, z: c.z, yaw: 0, speed: 0, height: c.y - 1 }))),
+    ];
+    const targets = marks.filter((m) => far(helm, m) <= range).sort((a, b) => far(helm, a) - far(helm, b));
     const shots: Shot[] = [];
     for (const target of targets) {
-      const d = far(helm, target.helm);
-      const bearing = Math.atan2(target.helm.x - helm.x, target.helm.z - helm.z);
+      const d = far(helm, target);
+      const bearing = Math.atan2(target.x - helm.x, target.z - helm.z);
       const side = ship.bears(bearing)?.side;
       if (side === undefined || !ship.ready(side) || shots.some((s) => s.side === side)) continue;
       if (this.friendInTheWay(ships, isEnemy, bearing, d)) continue;
       const flight = d / (ship.gun.speed * ship.shot.speedV0);
-      const lead = forward(target.helm.yaw);
-      const run = target.helm.speed * KNOTS_TO_METRES * flight;
+      const lead = forward(target.yaw);
+      const run = target.speed * KNOTS_TO_METRES * flight;
       // Ship_GetBortFireDelta: a poor gun layer is out by up to 140 metres at 800.
       const wide = Math.max(0, 1 - ship.accuracy / 10) * 140 * Math.min(1, d / 800);
       const astray = forward(random() * Math.PI * 2);
-      const at = { x: target.helm.x + lead.x * run + astray.x * wide, z: target.helm.z + lead.z * run + astray.z * wide };
-      shots.push({ side, turn: wrap(Math.atan2(at.x - helm.x, at.z - helm.z) - helm.yaw - BATTERIES[side].dir), distance: far(helm, at) });
+      const at = { x: target.x + lead.x * run + astray.x * wide, z: target.z + lead.z * run + astray.z * wide };
+      shots.push({ side, turn: wrap(Math.atan2(at.x - helm.x, at.z - helm.z) - helm.yaw - BATTERIES[side].dir), distance: far(helm, at), ...(target.height !== undefined && { height: target.height }) });
     }
     return shots;
   }

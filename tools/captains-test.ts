@@ -43,6 +43,7 @@ const start = await page.evaluate(async () => {
   if (toNum(mate.get("Ship.Type")) >= 0) vm.call("SetCompanionIndex", [player, 1, Number(mate.get("index"))]);
   function toNum(v: string) { return v === "" ? -1 : Number(v); }
   await g.enterSea("Oxbay", "reload_1");
+  g.forts = []; // the fort has its own test
   // Time runs only as the test says, and nobody comes aboard or goes down.
   const frame = g.updateBattle.bind(g);
   const w = window as any;

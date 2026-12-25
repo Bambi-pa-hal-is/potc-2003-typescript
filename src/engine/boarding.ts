@@ -141,7 +141,7 @@ export function survivingEnemyCrew(baseCrew: number, random: () => number = Math
   return Math.trunc(baseCrew * (0.1 + Math.floor(random() * 21) * 0.01) + 0.5);
 }
 
-/** The state LAi_boarding.c holds in its globals. There are no officers yet, so boarding_officers is zero. */
+/** The state LAi_boarding.c holds in its globals. */
 export class Boarding {
   /** boarding_player_crew and boarding_enemy_crew: people not yet on deck. */
   ourCrew: number;
@@ -165,18 +165,20 @@ export class Boarding {
     readonly enemyRank: number,
     enemyLevel: number,
     ourLevel: number,
+    /** boarding_officers: they come over with the player, on top of the crew. */
+    readonly officers = 0,
   ) {
     this.enemyBaseCrew = enemyCrew;
     const sized = scaleCrews(ourCrew, enemyCrew, deckCapacity(decks));
     this.ourCrew = sized.ours;
     this.enemyCrew = sized.enemy;
-    this.perFighter = (ourCrew + 1) / (sized.ours + 1);
+    this.perFighter = (ourCrew + officers + 1) / (sized.ours + officers + 1);
     this.experience = boardingExperience(enemyRank, enemyCrew, enemyLevel, ourLevel);
   }
 
-  /** LAi_SetBoardingActors: up to three of the crew at loc1..3, and four of the enemy at aloc0..3. */
-  muster(): { allies: number; enemies: number } {
-    const allies = Math.min(DECK_CREW - 1, this.ourCrew);
+  /** LAi_SetBoardingActors: the crew in what is left of loc1..3 by the officers still standing, and four of the enemy at aloc0..3. */
+  muster(officers = 0): { allies: number; enemies: number } {
+    const allies = Math.max(0, Math.min(DECK_CREW - 1 - officers, this.ourCrew));
     const enemies = Math.min(DECK_CREW, this.enemyCrew);
     this.ourCrew -= allies;
     this.enemyCrew -= enemies;
@@ -187,6 +189,6 @@ export class Boarding {
 
   /** The player's crew at the end: (boarding_player_crew + officers + 1) * crew_per_chr. */
   finalCrew(): number {
-    return Math.trunc((this.ourCrew + 1) * this.perFighter + 0.5);
+    return Math.trunc((this.ourCrew + this.officers + 1) * this.perFighter + 0.5);
   }
 }

@@ -1190,6 +1190,31 @@ export class Shops {
     captain.set("Ship.Crew.Quantity", Math.max(10, Number(captain.get("Ship.Crew.Quantity")) - crew));
   }
 
+  /**
+   * Fort_CannonDamage for a fort not at war with the player: it bears with half a gun's worth from a stranger and a
+   * little less from a friend, then its whole nation is at war. True once it is.
+   */
+  fortProvoked(captain: Obj, damage: number): boolean {
+    const { vm, mainIndex } = this.session;
+    const friend = vm.call("GetRelation", [mainIndex, toNumber(captain.get("index"))]) === vm.defines.get("relation_friend");
+    const total = toNumber(captain.get("Fort.PlayerDamage")) + damage * (friend ? 0.8 : 0.5);
+    captain.set("Fort.PlayerDamage", total);
+    if (total < 100) return false;
+    this.fireAtFriend(captain, true);
+    return true;
+  }
+
+  /** A fort's gun destroyed: a thousand points, shared among the squadron. */
+  fortGunLost(by: Obj): void {
+    const { vm } = this.session;
+    vm.entry("AddCharacterExp", [by, Math.trunc(1000 / Math.max(1, toNumber(vm.call("GetCompanionQuantity", [by]))))]);
+  }
+
+  /** LAi_IsImmortal. */
+  isImmortal(captain: Obj): boolean {
+    return toNumber(this.session.vm.call("LAi_IsImmortal", [captain])) !== 0;
+  }
+
   /** LaunchFortCapture: the town's booty, on the game's own screen. */
   async openFortCapture(captain: Obj): Promise<void> {
     await this.session.loadScript("INTERFACE/fortcapture.c", true);

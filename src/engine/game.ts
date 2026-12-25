@@ -23,7 +23,7 @@ import { BodySplash, Flies } from "./landanimals";
 import { planWildlife, Wildlife } from "./wildlife";
 import { periscopeDay, SeaCreatures } from "./seacreatures";
 import { dropCargo, goodDepth, PICKUP_CHECK_SECONDS, type FloatingGood } from "./seagoods";
-import { Battery, cannonDamage, FORT_ABORDAGE, FORT_NORMAL } from "./fort";
+import { Battery, cannonDamage, FORT_ABORDAGE, FORT_NORMAL, type FortCannon } from "./fort";
 import { Captain, type Shot, type Task, type Waters } from "./captain";
 import { parseGraph, pursuitStart, SeaChart, startBerth, type SeaPoint } from "./seachart";
 import { branderDistance, BRANDER_FUSE, detonate, ramShips, rigDamageFactor, SIDES, Ball, BALL_TIME_SCALE, CANNON_12, maxRange, Warship, type SeaPerks, type ShipClass } from "./seabattle";
@@ -53,7 +53,7 @@ import { liveModels, loadLocationTable, type LocationDef, type ModelSetup, type 
 import { currentObjective, type Objective } from "./objectives";
 import { isOnDuty, loadPeople, type PersonDef } from "./people";
 import { cameraReach, followRadius, emptyInput, Player, SCENE_WALK_SPEED, START_PITCH, zoomBy, ZOOM_MIN, type PlayerInput } from "./player";
-import { schemesFor, SoundSystem } from "./sound";
+import { schemesFor, SoundSystem, type Point } from "./sound";
 import { loadShoreMap, type ShoreMap, Sea, SUN_GLOW_DISTANCE, SUN_GLOW_SIZE, WEATHER_ID } from "./sea";
 import {  compositeFragment, quadVertex, skyFragment, skyVertex } from "./shaders";
 import { groupRadii, type Order, type Stage } from "./actors";
@@ -270,6 +270,8 @@ interface SeaEnemy {
 /** A fort on this island's shore. */
 interface SeaFort {
   battery: Battery;
+  /** What balls strike. */
+  walls: THREE.Mesh | null;
   captain: Obj;
   x: number;
   z: number;
@@ -1760,13 +1762,16 @@ export class Game {
       if (!link.fort || !captain) continue;
       const [model, file] = await Promise.all([loadStaticModel(`${base}/${link.fort.model}`, lighting, "", this.lighting), gameFile(`${base}/${link.fort.locators}.gm`)]);
       if (model) this.level.add(model.group);
+      const stone = model && collisionGeometry(model.gm);
+      stone?.computeBoundsTree();
+      const walls = stone && new THREE.Mesh(stone, new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
       const spots = (file ? parseGm(file).labels : []).map((l) => ({ x: l.matrix[12], y: l.matrix[13], z: l.matrix[14] }));
       const type = shops.playerClass();
       if (!spots.length || !type) continue;
       shops.fortCreated(captain, spots.length);
       const owner = new Warship(new Helm(type.stats, 0, SEA_SKILL, 0), { ...type, hp: spots.length * 100 }, spots.length * 100, shops.gunOf(captain) ?? CANNON_12, 5, 5, shops.fit(captain));
       const reload = this.findLocator("reload", link.name);
-      this.forts.push({ battery: new Battery(spots, owner, shops.chargeOf(captain)), captain, x: reload?.matrix[12] ?? spots[0].x, z: reload?.matrix[14] ?? spots[0].z, radius: link.radius });
+      this.forts.push({ walls, battery: new Battery(spots, owner, shops.chargeOf(captain)), captain, x: reload?.matrix[12] ?? spots[0].x, z: reload?.matrix[14] ?? spots[0].z, radius: link.radius });
     }
   }
 
@@ -1774,48 +1779,80 @@ export class Game {
     return toNumber(fort.captain.get("Fort.Mode"));
   }
 
-  /** The guns of every fort at war with the player, and any that can now be stormed. */
-  private updateForts(dt: number, flagship: Warship): void {
-    const { shops } = this;
-    if (!shops) return;
-    for (const fort of this.forts) {
-      if (this.fortMode(fort) !== FORT_NORMAL || !shops.isEnemy(fort.captain, null)) continue;
-      this.launch(fort.battery.fire(dt, flagship.helm.x, flagship.helm.z));
+  /** The guns of every fort, on whoever is at war with it. */
+  private updateForts(dt: number, { ships, isEnemy }: Waters): void {
+    for (const { battery } of this.standingForts()) {
+      const balls = battery.fire(dt, ships.filter((s) => isEnemy(s, battery.owner)).map((s) => s.helm));
+      if (balls.length) this.launch(balls);
     }
   }
 
-  /** Ball_FortHit and Fort_CannonDamage. */
-  private ballOnFort(ball: Ball): boolean {
-    const { shops, flagship } = this;
+  private standingForts(): SeaFort[] {
+    return this.forts.filter((f) => this.fortMode(f) === FORT_NORMAL);
+  }
+
+  /** The balls' trace: where on its way from one step to the next a ball meets a wall, or null. */
+  private traceBall(mesh: THREE.Object3D, from: Point, to: Point): THREE.Vector3 | null {
+    const way = new THREE.Vector3(to.x - from.x, to.y - from.y, to.z - from.z);
+    const length = way.length();
+    if (length < 1e-6) return null;
+    this.raycaster.set(new THREE.Vector3(from.x, from.y, from.z), way.divideScalar(length));
+    this.raycaster.far = length;
+    return this.raycaster.intersectObject(mesh, false)[0]?.point ?? null;
+  }
+
+  /** Ball_FortHit, and Fort_CannonDamage for every cannon near enough. */
+  private ballOnFort(ball: Ball, from: Point): boolean {
+    const { shops } = this;
     for (const fort of this.forts) {
-      if (!shops || ball.owner === fort.battery.owner) continue;
-      const near = fort.battery.struck(ball);
-      if (!near) continue;
-      this.sound.play(ball.charge.sound, { x: ball.x, y: ball.y, z: ball.z });
-      this.particles?.create("blast", ball.x, ball.y, ball.z);
-      if (this.fortMode(fort) !== FORT_NORMAL) return true;
-      const before = fort.battery.destroyed;
-      const hit = cannonDamage(near.cannon, near.distance, ball.owner.gun, ball.charge);
-      shops.fortHit(fort.captain, fort.battery.destroyed, fort.battery.cannons.length, hit.crew);
-      if (ball.owner !== flagship) return true;
-      if (!shops.isEnemy(fort.captain, null)) shops.fireAtFriend(fort.captain, true);
-      if (fort.battery.destroyed > before) {
-        this.sound.play("fort_cann_explode", { x: ball.x, y: ball.y, z: ball.z });
-        // Fort_CannonDamage: the gun goes up, and burns for as long as the ship stays in these waters.
-        this.particles?.create("blast_inv", ball.x, ball.y, ball.z);
-        this.particles?.create("blast", ball.x, ball.y, ball.z);
-        this.particles?.create("fort_fire", ball.x, ball.y, ball.z);
-        this.particles?.create(Math.random() < 0.5 ? "fort_smoke" : "fort_gray_smoke", ball.x, ball.y, ball.z);
-        shops.addExperience(1000);
-        this.levelUp();
-      }
-      if (fort.battery.broken) {
-        this.session.events?.run("Fort_SetAbordageMode", [this.session.player, fort.captain]);
-        this.levelUp();
+      if (!shops || !fort.walls || ball.owner === fort.battery.owner) continue;
+      const at = this.traceBall(fort.walls, from, ball);
+      if (!at) continue;
+      this.sound.play(ball.charge.sound, at);
+      this.particles?.create("blast", at.x, at.y, at.z);
+      for (const { cannon, distance } of fort.battery.near(at)) {
+        if (this.fortMode(fort) !== FORT_NORMAL) break;
+        this.damageFort(fort, cannon, distance, ball, at);
       }
       return true;
     }
     return false;
+  }
+
+  /** Ball_IslandHit: no more than a blast. */
+  private ballOnLand(ball: Ball, from: Point): boolean {
+    for (const land of this.colliders) {
+      const at = this.traceBall(land, from, ball);
+      if (!at || at.y < (this.sea?.waves.sample(at.x, at.z).y ?? 0)) continue; // under water it splashes instead
+      this.particles?.create("blast", at.x, at.y, at.z);
+      return true;
+    }
+    return false;
+  }
+
+  private damageFort(fort: SeaFort, cannon: FortCannon, distance: number, ball: Ball, at: Point): void {
+    const { shops, flagship } = this;
+    const { battery, captain } = fort;
+    if (!shops) return;
+    const { destroyed, piece, crew } = cannonDamage(cannon, distance, ball.owner.gun, ball.charge);
+    shops.fortHit(captain, battery.destroyed, battery.cannons.length, crew);
+    const by = ball.owner === flagship ? this.session.player : this.enemies.find((e) => e.war === ball.owner)?.captain;
+    if (ball.owner === flagship && !shops.isEnemy(captain, null) && shops.fortProvoked(captain, piece)) this.relations.clear();
+    if (destroyed) {
+      this.sound.play("fort_cann_explode", at);
+      // Fort_CannonDamage: the gun goes up, and burns for as long as the ship stays in these waters.
+      this.particles?.create("blast_inv", at.x, at.y, at.z);
+      this.particles?.create("blast", at.x, at.y, at.z);
+      this.particles?.create("fort_fire", at.x, at.y, at.z);
+      this.particles?.create(Math.random() < 0.5 ? "fort_smoke" : "fort_gray_smoke", at.x, at.y, at.z);
+      if (by) shops.fortGunLost(by);
+      this.levelUp();
+      if (shops.isImmortal(captain)) cannon.damage = 0;
+    }
+    if (battery.broken) {
+      this.session.events?.run("Fort_SetAbordageMode", [by ?? this.session.player, captain]);
+      this.levelUp();
+    }
   }
 
   /** bAbordageFortCanBe: a broken fort, near enough to its landing. */
@@ -2099,6 +2136,8 @@ export class Game {
     const { flagship, shops, relations } = this;
     const ours = (e: SeaEnemy | undefined) => !e || !!e.friend;
     const isEnemy = (a: Warship, b: Warship): boolean => {
+      const works = this.forts.find((f) => f.battery.owner === a || f.battery.owner === b);
+      if (works) return this.fortAtWar(works, this.enemies.find((e) => e.war === a || e.war === b));
       const one = this.enemies.find((e) => e.war === a);
       const two = this.enemies.find((e) => e.war === b);
       if (ours(one) && ours(two)) return false;
@@ -2118,7 +2157,21 @@ export class Game {
       }
       return war;
     };
-    return { ships: [...(flagship ? [flagship] : []), ...this.enemies.map((e) => e.war)].filter((s) => !s.sinking), isEnemy, chart: this.seaChart, random: Math.random };
+    return { ships: [...(flagship ? [flagship] : []), ...this.enemies.map((e) => e.war)].filter((s) => !s.sinking), isEnemy, chart: this.seaChart, random: Math.random, forts: this.standingForts().map(({ battery: { owner, cannons } }) => ({ owner, cannons })) };
+  }
+
+  /** Whether a fort is at war with this ship: as it is with the player, for hers and her companions'. */
+  private fortAtWar(fort: SeaFort, ship: SeaEnemy | undefined): boolean {
+    const { shops, relations } = this;
+    if (!shops) return false;
+    const ours = !ship || !!ship.friend;
+    const key = `fort ${fort.captain.get("id")}|${ours ? "" : ship.captain.get("index")}`;
+    let war = relations.get(key);
+    if (war === undefined) {
+      war = ours ? shops.isEnemy(fort.captain, null) : shops.atWar(fort.captain, null, ship.captain, ship.group);
+      relations.set(key, war);
+    }
+    return war;
   }
 
   /** The task the scripts gave this captain, with its ship or place on the water. */
@@ -3202,7 +3255,6 @@ export class Game {
     if (!flagship || !helm) return;
     flagship.reloading(dt);
     if (firePressed) this.playerFire(flagship);
-    this.updateForts(dt, flagship);
     this.relationClock -= dt;
     const recheck = this.relationClock <= 0;
     if (recheck) {
@@ -3211,6 +3263,7 @@ export class Game {
     }
     this.checkGroups(dt);
     const waters = this.seaWaters();
+    this.updateForts(dt, waters);
     if (recheck) this.applySeaPerks(flagship, this.session.player); // perks learned or run out at sea
 
     for (const enemy of this.enemies) {
@@ -3254,11 +3307,12 @@ export class Game {
     this.collideShips(ships, dt);
     this.shots = this.shots.filter((shot) => {
       const { ball, mesh, trail } = shot;
+      const from = { x: ball.x, y: ball.y, z: ball.z };
       ball.step(dt * BALL_TIME_SCALE);
       mesh.position.set(ball.x, ball.y, ball.z);
       if (trail) Object.assign(trail, { x: ball.x, y: ball.y, z: ball.z });
       const struck = ships.find((s) => s !== ball.owner && !s.sinking && !this.sameSide(ball.owner, s) && s.contains(ball.x, ball.y, ball.z));
-      if (!struck && this.ballOnFort(ball)) {
+      if (!struck && (this.ballOnFort(ball, from) || this.ballOnLand(ball, from))) {
         this.level.remove(mesh);
         return false;
       }
@@ -3608,7 +3662,12 @@ export class Game {
       toNumber(captain.get("rank")),
       fightLevel(captain),
       fightLevel(player),
+      this.officerSheets().length,
     );
+    this.officersFrom = this.officerSheets().map((sheet) => {
+      sheet.set("chr_ai.hp", sheet.get("chr_ai.hp_max")); // LAi_SetCurHPMax
+      return { sheet, location: sheet.get("location"), group: sheet.get("location.group"), locator: sheet.get("location.locator") };
+    });
     this.prize = {
       fort: target.fort,
       captain,
@@ -3624,6 +3683,18 @@ export class Game {
     await this.boardDeck(deck.id);
   }
 
+  /** GetOfficersIndex, 1 to 3: who fights beside the player. */
+  private officerSheets(): Obj[] {
+    const { player, characters } = this.session;
+    return [1, 2, 3].flatMap((i) => {
+      const index = toNumber(player.get(`Fellows.Passengers.Officers.id${i}`) || -1);
+      return (index > 0 && characters[index]) || [];
+    });
+  }
+
+  /** boarding_adr: where the officers were before the fight, to go back to. */
+  private officersFrom: { sheet: Obj; location: string; group: string; locator: string }[] = [];
+
   /** LAi_LoadLocation: the player at loc0 with blade out, then LAi_SetBoardingActors. */
   private async boardDeck(deck: string): Promise<void> {
     const { boarding, shops, prize } = this;
@@ -3631,10 +3702,14 @@ export class Game {
     await this.enter(deck, "rld", "loc0");
     this.loading = true;
     if (!this.player.fighting) this.toggleFight();
-    const { allies, enemies } = boarding.muster();
+    // LAi_LoadLocation: the officers have the first of the crew's places.
+    const mates = this.people.filter((p) => p.sheet && this.officerSheets().includes(p.sheet));
+    for (const mate of mates) mate.side = CREW;
+    const officers = mates.length;
+    const { allies, enemies } = boarding.muster(officers);
     const { player } = this.session;
     const crew = Array.from({ length: allies }, (_, i) =>
-      this.boarder(CREW, player, `loc${i + 1}`, allyHp(boarding.ourHp), toNumber(player.get("rank")) - 1),
+      this.boarder(CREW, player, `loc${officers + i + 1}`, allyHp(boarding.ourHp), toNumber(player.get("rank")) - 1),
     );
     const foes = Array.from({ length: Math.min(DECK_CREW, enemies) }, (_, i) =>
       this.boarder(BOARDERS, prize.captain, `aloc${i}`, enemyHp(boarding.enemyHpBase), boarding.enemyRank),
@@ -3841,7 +3916,7 @@ export class Game {
     if (boarding.reloadIn > 0) return;
     boarding.canLeave = true;
     if (this.player.fighting) this.toggleFight();
-    boarding.ourCrew += this.people.filter((p) => p.side === CREW && !p.dead).length;
+    boarding.ourCrew += this.people.filter((p) => !p.dead && (p.side === CREW || (p.sheet && this.officerSheets().includes(p.sheet)))).length;
   }
 
   private nextDeck(location: LocationDef | null): LocationDef | undefined {
@@ -3862,6 +3937,8 @@ export class Game {
     vm.entry("SetCrewQuantity", [prize.captain, survivingEnemyCrew(boarding.enemyBaseCrew)]);
     shops.addExperience(Math.trunc(boarding.experience));
     this.levelUp();
+    for (const { sheet, location, group, locator } of this.officersFrom) sheet.set("location", location).set("location.group", group).set("location.locator", locator);
+    this.officersFrom = [];
     this.boarding = null;
     this.ransacking = true;
     this.shopOpening = true;
@@ -3987,11 +4064,11 @@ export class Game {
   /** AIShipCannonController: a battery fires if there is a ball aboard for each of its guns. */
   private enemyFire({ war, captain }: SeaEnemy, shots: Shot[]): void {
     const { shops } = this;
-    for (const { side, turn, distance } of shots) {
+    for (const { side, turn, distance, height } of shots) {
       const count = war.gunCount(side);
       if (!shops || shops.shotAboard(captain, war.charge) < count) continue;
       shops.spendShot(captain, war.charge, count);
-      this.launch(war.fire(side, distance, Math.random, turn));
+      this.launch(war.fire(side, distance, Math.random, turn, height));
     }
   }
 
@@ -4858,9 +4935,7 @@ export class Game {
   private mayEnterCaptured(def: PersonDef): boolean {
     const sheet = this.sheets.get(def);
     if (toNumber((sheet ?? def.attrs).get("location.loadcapture") ?? 0) !== 0) return true;
-    const { player, characters } = this.session;
-    if (!sheet) return false;
-    return [1, 2, 3].some((i) => characters[toNumber(player.get(`Fellows.Passengers.Officers.id${i}`) ?? -1)] === sheet);
+    return !!sheet && this.officerSheets().includes(sheet);
   }
 
   /** LAi_login_CheckTime, by GetTime: the hour with its minutes. */
@@ -6102,7 +6177,8 @@ export class Game {
       if (!sheet) continue;
       const mine = this.peopleDefs.find((d) => this.sheets.get(d) === sheet);
       if (!mine) continue;
-      if (has) {
+      if (this.boarding) sheet.set("location", def.id).set("location.group", "rld").set("location.locator", `loc${n++}`);
+      else if (has) {
         sheet.set("location", def.id).set("location.group", "officers").set("location.locator", `${entry}_${n}`);
         n++;
       } else sheet.set("location", "none").set("location.group", "").set("location.locator", "");

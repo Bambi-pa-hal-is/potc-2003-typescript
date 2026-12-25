@@ -28,7 +28,8 @@ const check = (name: string, ok: boolean, detail: unknown = "") => {
 const login = await page.evaluate(async () => {
   const g = (window as any).potc;
   g.session.player.path("quest", false).children.delete("story_leavingoxbay");
-  await g.enterSea("Redmond", "reload_1");
+  const captain = g.session.characterAt(g.session.indexOf("Remy Gatien"));
+  await g.enterSea("Redmond", "reload_1", undefined, [{ type: g.shops.classOf(captain), captain, friend: true, x: 0, z: 0, yaw: 0 }]);
   return g.forts.map((f: any) => ({ id: f.captain.get("id"), guns: f.battery.cannons.length, hp: f.captain.get("Ship.HP"), mode: f.captain.get("Fort.Mode"), nation: f.captain.get("nation"), x: Math.round(f.x), z: Math.round(f.z) }));
 });
 check("the island's fort is logged in, with its guns", login.length > 0 && login[0].guns > 0, login);
@@ -64,6 +65,46 @@ check("at war, its guns fire", fired.most > 0, fired);
 check("and can hit the ship", fired.hp < fired.start, fired);
 check("no leaving under its guns", fired.close, fired.close);
 
+// A companion a broadside off its guns, and the flagship out of reach: they fight each other.
+const ally = await page.evaluate(() => {
+  const g = (window as any).potc;
+  const f = (window as any).fort;
+  const a = g.enemies.find((e: any) => e.friend);
+  const near = f.battery.cannons.reduce((m: any, c: any) => (Math.hypot(c.x, c.z) < Math.hypot(m.x, m.z) ? c : m));
+  const h = a.war.helm;
+  Object.assign(h, { x: near.x + 110, z: near.z, yaw: 0, speed: 0 });
+  h.step = () => {};
+  a.war.hp = a.war.type.hp = 1e6;
+  g.session.vm.entry("AddCharacterGoods", [a.captain, a.war.charge.good, 5000]);
+  const home = { x: g.helm.x, z: g.helm.z };
+  g.helm.x += 20000;
+  g.flagship.hp = g.flagship.type.hp;
+  const step = g.helm.step;
+  g.helm.step = () => {};
+  const mine = g.flagship.hp;
+  const damage = () => f.battery.cannons.reduce((sum: number, c: any) => sum + c.damage, 0);
+  const before = { hp: a.war.hp, damage: damage() };
+  let volleys = 0;
+  let fortBalls = 0;
+  const seen = new Set();
+  for (let i = 0; i < 1800; i++) {
+    g.frame(0.05);
+    for (const s of g.shots) {
+      if (seen.has(s)) continue;
+      seen.add(s);
+      if (s.ball.owner === a.war) volleys++;
+      if (s.ball.owner === f.battery.owner) fortBalls++;
+    }
+  }
+  const out = { volleys, fortBalls, hurt: Math.round(before.hp - a.war.hp), damage: Math.round(damage() - before.damage), mode: f.captain.get("Fort.Mode"), mine: g.flagship.hp === mine };
+  g.helm.step = step;
+  Object.assign(g.helm, home);
+  h.x += 30000;
+  return out;
+});
+check("a companion fires on the works, and does them harm", ally.volleys > 0 && ally.damage > 0, ally);
+check("and the fort's guns answer her, not the flagship out of reach", ally.fortBalls > 0 && ally.hurt > 0 && ally.mine, ally);
+
 const hit = await page.evaluate(async () => {
   const g = (window as any).potc;
   const f = (window as any).fort;
@@ -77,8 +118,9 @@ const hit = await page.evaluate(async () => {
   for (let i = 0; i < c.length; i++) c[i].damage = i < c.length / 2 - 1 ? 100 : 0;
   const near = c[c.length - 1];
   near.damage = 99.9;
-  const ball = { x: near.x, y: near.y, z: near.z, owner: g.flagship, charge: g.flagship.charge };
-  const landed = g.ballOnFort(ball);
+  // From the sky onto the stone at its feet.
+  const ball = { x: near.x, y: near.y - 10, z: near.z, owner: g.flagship, charge: g.flagship.charge };
+  const landed = g.ballOnFort(ball, { x: near.x + 0.5, y: near.y + 20, z: near.z + 0.5 });
   return { landed, before, after: Number(f.captain.get("Ship.HP")), mode: f.captain.get("Fort.Mode"), destroyed: f.battery.destroyed, of: c.length, Ball: !!Ball };
 });
 check("a ball on the works destroys a gun", hit.landed && hit.after < hit.before, hit);

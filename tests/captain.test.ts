@@ -129,6 +129,21 @@ describe("a captain's guns", () => {
     expect(captain.lay(waters([me, ship(600, 0)], sure))).toEqual([]);
   });
 
+  it("fires on the cannons of an enemy fort, as high as they stand, and leaves the broken ones", () => {
+    const me = ship();
+    const forts = [{ owner: ship(0, 9999), cannons: [{ x: 120, y: 25, z: 0, damage: 100 }, { x: 160, y: 25, z: 0, damage: 40 }] }];
+    const [shot, ...more] = new Captain(me, () => 0.5).lay(waters([me], { forts }));
+    expect(more).toEqual([]);
+    expect(shot).toMatchObject({ side: 1, height: 24 });
+    expect(shot.distance).toBeCloseTo(160, 0);
+    const balls = me.fire(shot.side, shot.distance, () => 0.5, shot.turn, shot.height);
+    for (const ball of balls) {
+      while (Math.hypot(ball.x, ball.z) < 160 && ball.y > 0) ball.step(0.01);
+      expect(Math.abs(ball.y - 24)).toBeLessThan(4);
+    }
+    expect(new Captain(me, () => 0.5).lay(waters([me], { forts, isEnemy: () => false }))).toEqual([]);
+  });
+
   it("allow for how far she will have sailed", () => {
     const me = ship();
     const foe = ship(200, 0);

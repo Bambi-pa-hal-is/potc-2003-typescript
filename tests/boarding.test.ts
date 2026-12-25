@@ -807,4 +807,13 @@ describe("a boarding", () => {
     b.ourCrew += 2; // LAi_EnableReload counts two of the three still standing
     expect(b.finalCrew()).toBe(Math.trunc(3 * (31 / 4) + 0.5));
   });
+
+  it("gives the officers the first places, and counts them on top of the crew", () => {
+    const b = new Boarding("x", 1, 30, 40, 40, 48, 1, 0.1, 0.1, 2); // three sailors to four enemies
+    expect(b.muster(2)).toEqual({ allies: 1, enemies: 4 });
+    expect(b.ourCrew).toBe(2);
+    expect(b.perFighter).toBeCloseTo(33 / 6);
+    expect(b.finalCrew()).toBe(Math.trunc(5 * (33 / 6) + 0.5));
+    expect(new Boarding("x", 1, 30, 40, 40, 48, 1, 0.1, 0.1, 3).muster(3).allies).toBe(0);
+  });
 });

@@ -77,6 +77,16 @@ export function aimAngle(gun: Gun, distance: number, charge: Charge = ROUND_SHOT
   return Math.min(gun.maxAngle, 0.5 * Math.asin(Math.min(1, s)));
 }
 
+/**
+ * The flatter of the two arcs from a gun this far above its target. aimAngle reckons from the water, which from a wall
+ * 40 m up sends everything long. Null if the shot cannot reach.
+ */
+export function fallingAim(height: number, distance: number, speed: number): number | null {
+  const k = (GRAVITY * distance * distance) / (2 * speed * speed);
+  const root = distance * distance - 4 * k * (k - height);
+  return root < 0 ? null : Math.atan((distance - Math.sqrt(root)) / (2 * k));
+}
+
 /** Cannon_RecalculateParameters: lighter loads leave slower, so the range goes with the square. */
 export function maxRange(gun: Gun, charge: Charge = ROUND_SHOT): number {
   const speed = gun.speed * charge.speedV0;
@@ -334,8 +344,11 @@ export class Warship {
     return null;
   }
 
-  /** A whole battery, each ball with Ball_AddBall's scatter. turn trains the guns off their line, within the FireZone. */
-  fire(side: Side, distance: number, random: () => number = Math.random, turn = 0): Ball[] {
+  /**
+   * A whole battery, each ball with Ball_AddBall's scatter. turn trains the guns off their line, within the FireZone.
+   * height is that of a cannon on a fort's wall, for a shot at one.
+   */
+  fire(side: Side, distance: number, random: () => number = Math.random, turn = 0, height: number | null = null): Ball[] {
     const { helm, type, gun } = this;
     const battery = BATTERIES[side];
     const trained = Math.max(-battery.half, Math.min(battery.half, turn));
@@ -356,7 +369,8 @@ export class Warship {
       const speed = flight + fromSkill * (10 * DISPERSION_DIR) * (random() - 0.5);
       // A gun on a high deck points down by its extra height, so its ball still comes to the hull aimed at.
       const drop = Math.atan2(place.y - GUN_HEIGHT, Math.max(distance, 1));
-      const angle = aim - drop + fromSkill * DISPERSION_ANG * (random() - 0.5);
+      const up = height === null ? aim - drop : Math.min(gun.maxAngle, fallingAim(place.y - height, distance, flight) ?? gun.maxAngle);
+      const angle = up + fromSkill * DISPERSION_ANG * (random() - 0.5);
       out.push(new Ball(x, place.y, z, yaw, angle, speed, this, this.charge));
     }
     this.loaded[battery.slot] = this.reloadSeconds();

@@ -48,7 +48,7 @@ import { indoors, islandKey, landing, nearest, nextDoors, WORLD, type LandMapSta
 import { liveModels, loadLocationTable, type LocationDef, type ModelSetup, type ReloadLink } from "./locations";
 import { currentObjective, type Objective } from "./objectives";
 import { isOnDuty, loadPeople, type PersonDef } from "./people";
-import { cameraReach, followRadius, emptyInput, Player, START_PITCH, zoomBy, ZOOM_MIN, type PlayerInput } from "./player";
+import { cameraReach, followRadius, emptyInput, Player, SCENE_WALK_SPEED, START_PITCH, zoomBy, ZOOM_MIN, type PlayerInput } from "./player";
 import { schemesFor, SoundSystem } from "./sound";
 import { loadShoreMap, type ShoreMap, Sea, SUN_GLOW_DISTANCE, SUN_GLOW_SIZE, WEATHER_ID } from "./sea";
 import {  compositeFragment, quadVertex, skyFragment, skyVertex } from "./shaders";
@@ -56,7 +56,8 @@ import { groupRadii, type Order, type Stage } from "./actors";
 import { bootStory, doorOpen, LOCATION_LOAD, LOCATION_UNLOAD, location as storyLocation } from "./story";
 import { Obj, toNumber, toText, type Value } from "../script/vm";
 import { gameFile, gameText } from "./vfs";
-import { CITIZEN_PACE, PATROL_PACE, WALK_SPEED, Walker, partBodies } from "./walker";
+import { approach } from "./approach";
+import { CITIZEN_PACE, PATROL_PACE, Walker, partBodies } from "./walker";
 import { interiorAmbient, parseWeather, shadowSunDirection, sunDirection, type Weather } from "./weather";
 import { WalkMesh, type Vec3 } from "./walkmesh";
 
@@ -74,8 +75,6 @@ const EYE_HEIGHT = 1.67;
 const REACH = 2.2;
 /** Closer than this the camera would sit inside the model, so the engine fades it out. */
 const CHARACTER_FADE_DISTANCE = 0.8;
-/** How close an actor comes to start a conversation. */
-const ACTOR_TALK_DISTANCE = 1.8;
 const ABSENT_ACTOR_SECONDS = 2;
 /** How long someone whose address is this place may take to be logged in before their errand is called absent. */
 const ABSENT_ARRIVING_SECONDS = 10;
@@ -83,7 +82,7 @@ const ABSENT_ARRIVING_SECONDS = 10;
  * A quest errand's walk as Location.dll does it, measured with Frida on Massoni's walk to Oxbay_town's gate: about
  * 1.52 m a second, a turn of about 0.13 s before the first step, and there within 0.3 m (the goto's arrival radius).
  */
-const ERRAND_WALK_SPEED = 1.52;
+const ERRAND_WALK_SPEED = SCENE_WALK_SPEED;
 const ERRAND_ARRIVE = 0.3;
 const ERRAND_SET_OFF = 0.13;
 /** What actors are told and finish, beside the scripts' Trace lines, when the side-by-side test asks for it. */
@@ -130,12 +129,6 @@ export interface Status {
 }
 
 const RUN_SPEED = 3.3; // "Walk speed" of the run clip
-/**
- * Someone on their way to another runs while this far off and walks the rest: read off the original as Danielle and the
- * player meet in Douwesen_port. Once walking they run again only when left a good way behind, so nobody flickers between.
- */
-const FOLLOW_RUN_DISTANCE = 5;
-const FOLLOW_RUN_AGAIN = 7;
 const FIGHT_REACH = 1.9;
 /** How far anyone sees: LAI_GROUP_GRD_LOOK and LAI_GROUP_DEF_LOOK. */
 const LOOK_RADIUS = 15;
@@ -361,8 +354,6 @@ interface Person {
   foe: Person | null;
   /** The enemies they know of (null is the player), each with the seconds until they lose track: CharactersGroups' target list. */
   aware?: Map<Person | null, number>;
-  /** On their way to someone: running (far off) or walking the last stretch. */
-  rushing?: boolean;
   /** How close a chasing fighter was last time she made headway, and for how long she has not. */
   chaseMark?: { distance: number; time: number };
   /** Seconds since they fell. */
@@ -1228,28 +1219,6 @@ export class Game {
     const sheet = person.sheet;
     const name = sheet ? `${sheet.get("name")} ${sheet.get("lastname")}`.trim() : "";
     return name || person.def.name;
-  }
-
-  /** A walkable place a little way from the player, on the player's floor, nearest to where someone is coming from. */
-  private besidePlayer(from: Vec3): Vec3 | null {
-    return this.besidePoint(this.player.pos, from);
-  }
-
-  /** The same beside anyone: a walkable place a little way from them, on their floor, nearest to where someone is coming from. */
-  private besidePoint(pos: Vec3, from: Vec3): Vec3 | null {
-    const { mesh } = this;
-    if (!mesh) return null;
-    const toward = Math.atan2(from.x - pos.x, from.z - pos.z);
-    for (const radius of [1.2, 0.8]) {
-      for (let k = 0; k < 8; k++) {
-        const a = toward + (k % 2 ? 1 : -1) * Math.ceil(k / 2) * (Math.PI / 4);
-        const x = pos.x + Math.sin(a) * radius;
-        const z = pos.z + Math.cos(a) * radius;
-        const found = mesh.findNode({ x, y: pos.y, z });
-        if (found.node >= 0 && Math.abs(found.y - pos.y) < 1.8) return { x, y: found.y, z };
-      }
-    }
-    return null;
   }
 
   /** Up from the chair for someone who was seated: no sitting order, and a walker on the floor beside the table. */
@@ -4868,25 +4837,17 @@ export class Game {
       // A scene can hand the player the first word, as the tavern does with Massoni.
       const partner = this.people.find((p) => p.sheet === order.to);
       // LAi_ActorDialog walks them up to each other first (Rheims's house: from the door to Danielle by the bodies). Out of
-      // time on the way, LAi_tmpl_follow_Teleport puts the player beside the other. LAi_ActorDialogNow has no time at all.
-      if (partner && !order.sit && this.mesh) {
-        const { pos } = this.player;
-        const dx = partner.pos.x - pos.x;
-        const dz = partner.pos.z - pos.z;
-        if (Math.hypot(dx, dz) >= ACTOR_TALK_DISTANCE) {
-          if (order.left > 0) {
-            order.left -= dt;
-            this.player.viewYaw = Math.atan2(dx, dz);
-            this.input.forward = true;
-            return;
-          }
-          const beside = order.left < 0 ? this.besidePoint(partner.pos, pos) : null;
-          if (beside) {
-            sbsTrace(`stuck: the player's walk to a talk ran out of time ${Math.hypot(dx, dz).toFixed(1)} m short, at ${pos.x.toFixed(1)},${pos.z.toFixed(1)}`);
-            this.player.place(this.mesh, beside, Math.atan2(partner.pos.x - beside.x, partner.pos.z - beside.z));
-          }
+      // time on the way they talk from where they are (LAi_tmpl_follow_Teleport puts the player on their own spot).
+      // LAi_ActorDialogNow has no time at all.
+      if (partner && !order.sit && order.left > 0) {
+        order.left -= dt;
+        const step = approach((order.way ??= {}), this.player.pos, partner.pos);
+        if (step !== "there") {
+          this.walkPlayer(partner.pos, step === "walk");
+          return;
         }
       }
+      if (partner) this.traceTalk(me, order.to, this.player.pos, partner.pos);
       this.orders.set(me, { kind: "stand", sit: order.sit });
       if (partner) {
         this.afterTalk = order.quest;
@@ -4907,19 +4868,35 @@ export class Game {
     }
     if (order.kind !== "goto" && order.kind !== "follow") return;
     const spot = order.kind === "goto" ? this.findLocator(order.group, order.locator) : null;
-    const target = spot ? { x: spot.matrix[12], z: spot.matrix[14] } : order.kind === "follow" ? this.whereIs(order.to) : null;
+    const target: { x: number; y?: number; z: number } | null = spot ? { x: spot.matrix[12], z: spot.matrix[14] } : order.kind === "follow" ? this.whereIs(order.to) : null;
     const { pos } = this.player;
     const dx = (target?.x ?? pos.x) - pos.x;
     const dz = (target?.z ?? pos.z) - pos.z;
     order.left -= dt;
-    const there = Math.hypot(dx, dz) < (order.kind === "goto" ? 0.5 : ACTOR_TALK_DISTANCE);
+    const step = order.kind === "follow" && target ? approach((order.way ??= {}), pos, { ...target, y: target.y ?? pos.y }) : "run";
+    const there = order.kind === "goto" ? Math.hypot(dx, dz) < 0.5 : step === "there";
     if (!target || there || order.left <= 0) {
-      if (target && !there) sbsTrace(`stuck: the player's walk ran out of time ${Math.hypot(dx, dz).toFixed(1)} m short, at ${pos.x.toFixed(1)},${pos.z.toFixed(1)}`);
+      if (target && !there) {
+        sbsTrace(`stuck: the player's walk ran out of time ${Math.hypot(dx, dz).toFixed(1)} m short, at ${pos.x.toFixed(1)},${pos.z.toFixed(1)}`);
+        // LAi_tmpl_goto_Teleport: out of time on the way they are put on the locator.
+        if (spot && this.mesh) this.player.place(this.mesh, { x: spot.matrix[12], y: spot.matrix[13], z: spot.matrix[14] }, this.player.bodyYaw);
+      }
       this.orderDone(me, order);
       return;
     }
-    this.player.viewYaw = Math.atan2(dx, dz);
+    this.walkPlayer(target, order.kind === "goto" ? !order.run : step === "walk");
+  }
+
+  /** A scene moves the player a step toward this place. */
+  private walkPlayer(to: { x: number; z: number }, walk: boolean): void {
+    this.player.viewYaw = Math.atan2(to.x - this.player.pos.x, to.z - this.player.pos.z);
     this.input.forward = true;
+    this.input.walk = walk;
+  }
+
+  /** For the side-by-side test: how far apart two people are as their talk begins. */
+  private traceTalk(who: Obj, to: Obj | null, from: Vec3, at: Vec3): void {
+    sbsTrace(`talk: ${who.get("id")} to ${to?.get("id") ?? "the player"} from ${Math.hypot(at.x - from.x, at.z - from.z).toFixed(2)} m`);
   }
 
   /** LAi_ActorSetSitMode: on the chair the sit locator marks, which the walk mesh knows nothing of. */
@@ -4932,13 +4909,12 @@ export class Game {
     return true;
   }
 
-  /** One stride towards someone else: at a run from afar, walking the last stretch. */
-  private goAfter(person: Person, target: { x: number; y: number; z: number }, apart: number, dt: number): void {
+  /** One stride towards someone else, at the pace the approach has. */
+  private goAfter(person: Person, target: Vec3, run: boolean, dt: number): void {
     const walker = person.walker!;
-    person.rushing = apart > (person.rushing === false ? FOLLOW_RUN_AGAIN : FOLLOW_RUN_DISTANCE);
-    walker.chase(target, person.rushing ? RUN_SPEED : WALK_SPEED, dt);
+    walker.chase(target, run ? RUN_SPEED : ERRAND_WALK_SPEED, dt);
     person.yaw = walker.yaw;
-    person.character.animator.play(person.rushing ? "run" : "walk");
+    person.character.animator.play(run ? "run" : "walk");
   }
 
   /** What a quest has someone do, instead of their ordinary life. */
@@ -4951,18 +4927,14 @@ export class Game {
       // whole of it. There is no conversation on the screen: only the player's own have one.
       const there = this.whereIs(order.to);
       order.left -= dt;
-      const near = !!there && Math.hypot(there.x - person.pos.x, there.z - person.pos.z) < ACTOR_TALK_DISTANCE;
-      if (!near && order.left > 0 && walker && there) {
-        walker.chase(there, WALK_SPEED, dt);
-        person.yaw = walker.yaw;
-        character.animator.play("walk");
-        return;
+      if (!order.met && order.left > 0 && walker && there) {
+        const step = approach((order.way ??= {}), person.pos, there);
+        if (step !== "there") {
+          this.goAfter(person, there, step === "run", dt);
+          return;
+        }
       }
-      if (walker && there && !near) {
-        const beside = this.besidePoint(there, person.pos);
-        if (beside) walker.teleport(beside);
-        person.pos = walker.pos;
-      }
+      order.met = true; // out of time on the way, they talk from where they are
       if (walker && there) {
         walker.faceToward(there, dt);
         person.yaw = walker.yaw;
@@ -4974,22 +4946,19 @@ export class Game {
     }
     if (order.kind === "dialog") {
       order.left -= dt;
-      if (distance < ACTOR_TALK_DISTANCE || order.left <= 0 || !walker) {
+      const step = !order.met && order.left > 0 && walker ? approach((order.way ??= {}), person.pos, pos) : "there";
+      if (step === "there") {
+        order.met = true;
         if (this.status.dialog || this.shops?.ui.open || this.loading) return;
-        // Out of time on the way (held up behind a barrel): LAi_tmpl_follow_Teleport puts them beside the player first.
-        if (distance > ACTOR_TALK_DISTANCE && walker && this.mesh) {
-          const spot = this.besidePlayer(person.pos);
-          if (spot) {
-            walker.teleport(spot);
-            person.pos = walker.pos;
-          }
-        }
+        // Out of time on the way they talk from where they are: LAi_tmpl_follow_Teleport puts them on their own spot. The
+        // original's log has Leborio Drago do so in Oxbay_mine, 3.4 m from the player.
+        this.traceTalk(sheet, order.to, person.pos, pos);
         this.orders.set(sheet, { kind: "stand", sit: order.sit });
         this.afterTalk = order.quest;
         void this.talk(person);
         return;
       }
-      this.goAfter(person, pos, distance, dt);
+      this.goAfter(person, pos, step === "run", dt);
       return;
     }
     if (order.kind === "goto") {
@@ -5052,13 +5021,13 @@ export class Game {
       const target = this.whereIs(order.to);
       order.left -= dt;
       if (!target || !walker || order.left <= 0) return this.orderDone(sheet, order);
-      const apart = Math.hypot(target.x - person.pos.x, target.z - person.pos.z);
-      if (apart < ACTOR_TALK_DISTANCE) {
+      const step = approach((order.way ??= {}), person.pos, target);
+      if (step === "there") {
         if (Number.isFinite(order.left)) this.orderDone(sheet, order); // FollowEverywhere just keeps on
         else character.animator.play(person.idle);
         return;
       }
-      this.goAfter(person, target, apart, dt);
+      this.goAfter(person, target, step === "run", dt);
       return;
     }
     if (order.kind === "animation" && !order.quest && character.animator.has(order.clip)) {
@@ -6818,6 +6787,9 @@ export class Game {
           break;
         case "run":
           animator.play(fight ? "fight run" : "run", { speed: Math.max(0.6, pace) });
+          break;
+        case "walk":
+          animator.play("walk");
           break;
         case "back":
           animator.play(fight ? "fight back run" : "back run", { speed: Math.max(0.6, pace) });

@@ -35,6 +35,8 @@ export interface SbsState {
   /** The player's chr_ai.type: "actor" while a scene has taken them over (walked to someone, made to follow). */
   ptype: string;
   speaker?: string;
+  /** Where the speaker stands, while a talk is on. */
+  spos?: [number, number, number] | null;
   text?: string;
   links?: string[];
   /** id@x,z of everyone alive in the location. */
@@ -67,6 +69,8 @@ export function installSbs(g: G): void {
   const personById = (id: string) =>
     g.people.find((p: G) => lc(p.def.id) === lc(id) || lc(p.sheet?.get("id")) === lc(id));
 
+  const spot = (at?: { x: number; y: number; z: number }): [number, number, number] | null => (at ? [round(at.x), round(at.y), round(at.z)] : null);
+
   const state = (): SbsState => {
     const player = g.player;
     const dlg = g.status.dialog;
@@ -85,6 +89,7 @@ export function installSbs(g: G): void {
       dlg: !!dlg,
       ptype: String(session().player.get("chr_ai.type") ?? ""),
       speaker: dlg?.speaker,
+      spos: dlg ? spot(g.speaker?.pos ?? player?.pos) : null,
       text: dlg?.text,
       links: dlg?.links.map((l: { text: string }) => l.text),
       people,

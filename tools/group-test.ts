@@ -41,16 +41,18 @@ const picked = await page.evaluate(() => {
   vm.entry("LAi_group_FightGroups", ["TEST_FOES", "player", true]);
   return [a.def.id, b.def.id, c.def.id];
 });
-await page.waitForTimeout(600);
+// Until they have noticed the player: a hidden browser draws only a few frames a second.
+await page.waitForFunction(() => (window as any).pair.a.hostile && (window as any).pair.b.hostile, undefined, { timeout: 10000 }).catch(() => {});
 const state = () =>
   page.evaluate(() => {
     const { a, b, c } = (window as any).pair;
-    const show = (p: any) => ({ side: p.side, hostile: p.hostile, dead: p.dead });
+    const show = (p: any) => ({ side: p.side, hostile: p.hostile, dead: p.dead, foe: p.foe?.def.id ?? "" });
     return { a: show(a), b: show(b), c: show(c), alarm: (window as any).potc.alarm.active };
   });
 const fighting = await state();
 check("the enemy group turns on the player", fighting.a.hostile && fighting.b.hostile, picked);
-check("the player's group is on their side", fighting.c.side === 1 && !fighting.c.hostile, fighting.c);
+// hostile is "in a fight", whoever with: an ally who has found an enemy is too, but never without one, which is the player
+check("the player's group is on their side", fighting.c.side === 1 && (!fighting.c.hostile || picked.slice(0, 2).includes(fighting.c.foe)), fighting.c);
 check("no alarm: a quest's fight is nobody's crime", !fighting.alarm);
 
 await page.evaluate(() => {

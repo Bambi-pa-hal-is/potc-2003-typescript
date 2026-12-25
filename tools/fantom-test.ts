@@ -56,7 +56,8 @@ const seen = await page.evaluate(async () => {
 console.log(JSON.stringify(seen).slice(0, 900));
 check("an encounter happens, with the scripts' dialogs", seen.meetings.length > 0 && !!seen.meetings[0].who[0].dialog, seen.meetings[0]?.at);
 check("people of an encounter stand at real spots", seen.meetings[0]?.who.every((w: any) => w.hp > 0));
-check("monsters are enemies at once", seen.skeletons.length > 0 && seen.skeletons[0].hostile, seen.skeletons[0]);
+// side 2: the player's enemies. hostile only says that they are in a fight, once they have seen someone.
+check("monsters are enemies at once", seen.skeletons.length > 0 && seen.skeletons[0].side === 2, seen.skeletons[0]);
 const left = await page.evaluate(async () => {
   const g = (window as any).potc;
   await g.enter("Oxbay_store", "reload", "reload1");

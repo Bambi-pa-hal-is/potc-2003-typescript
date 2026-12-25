@@ -319,7 +319,14 @@ export class DialogSession {
     for (const link of node?.children.values() ?? []) {
       if (link.value) links.push({ text: lineBreaks(link.value), go: link.get("go") });
     }
-    return { text: lineBreaks(this.dialog.get("Text")), links };
+    const text = lineBreaks(this.dialog.get("Text"));
+    if (!text || !links.length) {
+      // DIALOG.dll (0x10005130): "Invalid text or links, emergency exit!", and the conversation ends by itself. The scripts
+      // lean on it where a node forgets DialogExit: Virginie d'Espivant sent away goes, and her quest with her.
+      this.exit();
+      return null;
+    }
+    return { text, links };
   }
 
   /** The line on show. */

@@ -1,3 +1,4 @@
+import type { Approach } from "./approach";
 import { Obj, toNumber, toText, type Native, type Vm } from "../script/vm";
 
 /**
@@ -6,8 +7,8 @@ import { Obj, toNumber, toText, type Native, type Vm } from "../script/vm";
  * a quest must finish, whatever happens: the story waits on it.
  */
 export type Order =
-  /** talk: the seconds a talk with another character lasts (LAi_ActorDialog's last argument); with the player it lasts as long as they like. */
-  | { kind: "dialog"; to: Obj | null; quest: string; left: number; sit?: boolean; talk?: number }
+  /** talk: the seconds a talk with another character lasts (LAi_ActorDialog's last argument); with the player it lasts as long as they like. way: how far their walk up to the other has got; met: they are talking. */
+  | { kind: "dialog"; to: Obj | null; quest: string; left: number; sit?: boolean; talk?: number; way?: Approach; met?: boolean }
   | {
       kind: "goto";
       group: string;
@@ -23,7 +24,7 @@ export type Order =
       /** Seconds spent turning toward the way before the first step. */
       turned?: number;
     }
-  | { kind: "follow"; to: Obj | null; quest: string; left: number }
+  | { kind: "follow"; to: Obj | null; quest: string; left: number; way?: Approach }
   /** With no quest it is a pose, held until something else is asked of them (LAi_type_actor_TemplateComplite resets nothing). */
   | { kind: "animation"; clip: string; quest: string; left: number; started?: boolean }
   | { kind: "attack"; quest: string; to: Obj | null }

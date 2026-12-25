@@ -23,6 +23,8 @@ export interface OrigState {
   /** The player's chr_ai.type: "actor" while a scene has taken them over. */
   ptype: string;
   speaker?: string;
+  /** Where the speaker stands, while a talk is on. */
+  spos?: [number, number, number] | null;
   node?: string;
   text?: string;
   links?: string[];
@@ -140,6 +142,7 @@ export class OriginalGame {
     const links: string[] = [];
     for (const [k, v] of kv) if (/^linkl\d+$/.test(k)) links.push(v);
     const pos = kv.get("pos")?.split(",").map(Number);
+    const spos = kv.get("spos")?.split(",").map(Number);
     this.last = {
       frame: Number(kv.get("frame")),
       phase: kv.get("phase"),
@@ -154,6 +157,7 @@ export class OriginalGame {
       dlg: kv.get("dlg") === "1",
       ptype: kv.get("ptype") ?? "",
       speaker: kv.get("speaker"),
+      spos: spos && spos.length === 3 ? [spos[0], spos[1], spos[2]] : null,
       node: kv.get("node"),
       text: kv.get("text")?.split("\\n").join("\n"), // the engine breaks lines at a literal backslash-n in the script text
       links: kv.get("dlg") === "1" ? links : undefined,

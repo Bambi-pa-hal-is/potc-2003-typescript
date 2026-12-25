@@ -134,8 +134,12 @@ try {
   const arrived = Date.now() - t0;
   check("through the gate to Oxbay_town_exit", /oxbay_town_exit/i.test(s.loc), s.loc);
 
-  // Outside: the player stays by the gate. Watch Massoni walk off to citizen018 and come back to talk (up to 5 minutes:
-  // headless Chrome draws a few frames a second, so the 30 m there and back take minutes; with --show about 40 s).
+  // Outside: the player stays by the gate. Watch Massoni walk off to citizen018 and come back to talk, up to 2 minutes of
+  // the game's time. Headless Chrome draws only a few frames a second, which looked like standing still by the real clock,
+  // so there the game is stepped by hand, a twentieth of a second at a time; with --show it runs by itself.
+  const byHand = !args.includes("--show");
+  let clock = 0;
+  let setOut = 0; // when he had been to citizen018 and was sent back to the player
   const spot = await page.evaluate(() => {
     const l = (window as any).potc.findLocator("goto", "citizen018");
     return l ? { x: l.matrix[12], z: l.matrix[14] } : null;
@@ -143,16 +147,25 @@ try {
   check("Goto:citizen018 is in Oxbay_town_exit", !!spot);
   const track: { t: number; d: number; spot: number; x: number; z: number }[] = [];
   let talk: { speaker?: string; text?: string } | null = null;
-  for (const end = Date.now() + 300000; Date.now() < end && !talk; ) {
-    const m = await page.evaluate(() => {
+  // What the test looks at is where he is, not the picture: drawing is most of a hidden frame's time.
+  if (byHand) await page.evaluate(() => void ((window as any).potc.renderer.render = () => {}));
+  const outside = Date.now();
+  while (clock < 120 && !talk) {
+    const m = await page.evaluate(async (byHand) => {
       const g = (window as any).potc;
+      for (let i = 0; byHand && i < 8 && !g.status.dialog; i++) {
+        g.frame(0.05);
+        await new Promise((r) => setTimeout(r, 0));
+      }
       const p = g.people.find((q: any) => q.sheet?.get("id") === "Valentin Massoni");
       return p ? { x: p.pos.x, z: p.pos.z, d: Math.hypot(p.pos.x - g.player.pos.x, p.pos.z - g.player.pos.z) } : null;
-    });
-    if (m) track.push({ t: Date.now() - t0 - arrived, ...m, spot: spot ? Math.hypot(m.x - spot.x, m.z - spot.z) : NaN });
+    }, byHand);
+    clock = byHand ? clock + 0.4 : (Date.now() - outside) / 1000;
+    if (!setOut && find(/Story_Massoni_go_walking$/, sent.t)) setOut = clock;
+    if (m) track.push({ t: Math.round(clock * 1000), ...m, spot: spot ? Math.hypot(m.x - spot.x, m.z - spot.z) : NaN });
     s = await state();
     if (s.dlg) talk = { speaker: s.speaker, text: s.text };
-    await wait(200);
+    if (!byHand) await wait(200);
   }
   const walkAway = find(/Story_Walk_Away_with_Massoni$/, sent.t);
   const goWalking = find(/Story_Massoni_go_walking$/, sent.t);
@@ -162,8 +175,8 @@ try {
   check("Massoni walks away from the gate to citizen018", nearest.spot < 2.5, `came within ${nearest.spot.toFixed(1)} m of it at +${nearest.t} ms`);
   check(
     "Story_Massoni_go_walking fires once he is there, not at once",
-    !!walkAway && !!goWalking && goWalking.t - walkAway.t > 3000,
-    goWalking && walkAway ? `${goWalking.t - walkAway.t} ms after Walk_Away` : "never",
+    !!walkAway && !!goWalking && setOut > 3,
+    goWalking ? `after ${setOut.toFixed(1)} s outside` : "never",
   );
   check(
     "Massoni starts the talk: \"What are you waiting for?\"",

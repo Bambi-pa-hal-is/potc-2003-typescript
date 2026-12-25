@@ -4,6 +4,23 @@ Work from the original scripts, storm-engine and REA, as everywhere else in the 
 
 **The goal is 1:1 with the real game**, apart from the on-foot controller, which differs on purpose. The original decides, not a guess or a tidier rule. Read the shipped scripts first, then the DLLs: REA with Ghidra, and where Ghidra has no function (as in `Location.dll`'s alarm code) a capstone disassembly of the DLL. If something cannot be read, say it is my guess in the notes. A bug report that the port behaves oddly may be the original's behavior: check before changing it.
 
+## What is left
+
+Brought up to date on 2026-12-25. Details are in the sections below.
+
+1. **Play the rest of the side quests from start to end.** Done: the gambled girl (home to the governor, and sent away after a fight; her refusal when France is an enemy was seen once and has no test) and the shops' trade jobs (`npm run test:side-quest-play`). To do: the escort jobs, Artois and Nigel, the animists, Lucas, the church, Ogario, Nurro, Mendes and Larrouse, the hitman, the hunted ships. O'Reily's contraband and his `first_job` cannot be had: the shipped scripts wait for values (`100000000`, `100000`) that nothing sets.
+2. **See the talk distances in the side-by-side run.** The rule is in and tested in the port (see "How near a talk begins" below). The side-by-side run now logs `talk begins:` for both games, and notes a `talk-start` difference when the port talks from another floor, farther off or sooner. It has not been run with that yet.
+3. **On land, to see**: smoke, fires, candles, torches, fountains and waterfall mist from `Locations/particles.c`; blood, blade trails and splashes; flies, rats, lizards and the eagle.
+4. **At sea**: fish and sharks; captains aiming at forts; officers in boarding fights; the ropes' sway and tearing; the bow's spray; how hard ramming hits.
+5. **Weather**: a changing sky and clouds, wind on the rain, the rainbow, the sun's glitter, land mirrored in the sea.
+6. **Story scenes**: the black bars of quest movies, and the artefact's plasma at the end.
+7. **People on land**: the guards' alarm for each group rather than one for all, and the original's own task system.
+8. **Interface**: pictures in the save list, and the patch's quest guidance.
+9. **Needs a person to judge**: how hard land fights are, how often raiders come, how dark mornings are, chests in forts, the rivers.
+10. **Multiplayer**: long term, once the rest is in.
+
+**Tests:** `test:sea-effects` needs a dev server started after the last edit to `particles.ts`, or it cannot tell the kinds of smoke apart. The earlier failures of `fantom-test`, `group-test` and `massoni-test`, and the three people missing in the story walk, were the tests' own mistakes, and are fixed.
+
 ## Missing features, short list
 
 Checked against the shipped DLLs (REA/Ghidra), `PROGRAM` scripts and the port: all 69 `CreateEntity` names, every `SendMessage` target and message, the `CreateParticleSystem` names and the `RESOURCE` folders. Not checked line by line: the interior of `XINTERFACE`, `sea_ai`, `ship` and `SoundService`, whose gaps are in the sections below. Original install: `C:\Program Files (x86)\Bethesda Softworks\Pirates of the Caribbean`.
@@ -13,19 +30,18 @@ Checked against the shipped DLLs (REA/Ghidra), `PROGRAM` scripts and the port: a
 - Particle engine (`PARTICLES.dll`, `particles.ini`): `Locations/particles.c` places smoke, fire, heaters, candles, torches, waterfog, waterfall, fountains and stars from locator groups, and the scripts call `blast` and `blast_inv` for impacts. At sea the port draws them all (`particles.ts`); on land it still draws none. The native use of `gunfire`, `blast_smoke`, `watersplash` and `whitewater` is not traced.
 - Sharks and periscope: `SeaCreatures.dll`, made in `sea.c` on every sea load (`Animals\shark`, `SharkTrack.tga`).
 - Fish schools: `animals.dll`, shown at sea by `CreateSeaAnimals`.
-- Crew on deck: done, see "The hands on deck" below.
 - Land effects from `locations_loader.c`: flies round lamps (`AddFlys`), eagle, lizards and rats (`AddEagle`, `AddLizards`, `AddRats`).
-- Quest movies: `StartQuestMovie`, `EndQuestMovie` and the `WideScreen` bars (`quests_movie.c`, 18 uses in `quests_reaction.c`).
+- Quest movies: `StartQuestMovie` and `EndQuestMovie` only lock the player and saving, and draw the `WideScreen` bars. The scripts do run; whether the lock holds is not checked, and there are no bars.
 - The artefact ending: `artifact.dll`'s plasma, made after `post_use_artefact`.
 - Fight effects in `Location.dll`: blood, fire particles, grapeshot gun, character water splashes, blade trails.
 
 **Behaviour that is simplified**
 - Land alarm: one global value; the original has a level per group pair, decays it, and friends in range join (`Location.dll` 0x1000f8c0, 0x1000fd40, 0x100101c0).
-- Land AI: the task system, 17 `LAi` types and 10 templates, lay mode, characters blocking each other.
-- Sea AI: done, see "The other captains" below. Officers.
+- Land AI: the task system, and the 17 `LAi` types and 10 templates, which the port has in its own simpler versions.
+- Sea AI: captains do not aim at forts.
 - Ship details: ropes' sway and tearing, `sail.dll`'s own hole layout, the bow's particle spray.
-- Weather: changing sky and clouds, wind on rain, rain splashes, rainbow, `WaterFlare`, land lightning, land in sea reflections, the BigIslandMultiply foam composite.
-- Interface: talking heads and voices, save screenshots, quest guidance (`gen_hints`).
+- Weather: changing sky and clouds, wind on rain, rain splashes, rainbow, `WaterFlare`, land in sea reflections, the BigIslandMultiply foam composite.
+- Interface: save screenshots, quest guidance (`gen_hints`).
 
 **Not in the shipped game, do not build:** tornadoes, the map's event window, falling masts, `CameraDialog` (no script uses it), `Teleport` (debug), `Lighter` (a baking tool).
 
@@ -131,7 +147,7 @@ Worked through overnight. Each entry says what was checked. Newest last.
 - **Late fixes.** Fort guns aimed as if from sea level, so from 40 m up everything flew long: `fallingAim` solves the real arc. A lock refused for want of a click was starting the Esc wait and delaying the first click; only a real exit does now. `npm run test:input` had a race with the opening menu and two stale assumptions, and passes again. A movie has now been watched by a test: `Idol` played at 640x384, a key skipped it, its quest ran and the mouse came back.
 - **Mistakes of mine worth knowing.** I first wrote that `selectCharacter` was dead code, then that New Game reaches it; it reaches `LaunchSelectCharacter`, which skips the screen, so it was dead after all. New tests of mine were flaky twice, because several weathers share an hour and an encounter roll can come up empty. Both are fixed.
 - **Needs a person, which no test can judge:** how hard land fights feel with the new rates and NPC pistols; how often fantom raiders appear; whether morning on land is really that dark; whether beach foam matches what you remember; the spyglass key, which is Z here. Nothing has been played start to finish by hand, and the main story past leaving Oxbay is checked by its parts only.
-- **Still not done.** Everything left below is still open, mainly: fish; officers; clouds and the sky changing; `LAi` lay mode; `StartQuestMovie` cameras; talking heads and voices. **Multiplayer is untouched.**
+- **Still not done.** Everything left below is still open, and "What is left" at the top sums it up. **Multiplayer is untouched.**
 - **Towns on the world map.** `WdmIslands` from `WorldMap.dll`: every town and shore the player has stood in is marked from then on with its `town` or `leaf` model and its reflection, as `wdmOpenLocation` does on each load, and the opened list goes in saves. Each has its label in the `normal` font with its nation's flag from `icons.tga`, animated at the scripts' 10 frames a second, and the flag follows the quests, so Oxbay shows French after the invasion. Island names now sit at the island's centre at sea level, as the original puts them, and labels are laid out by `labelPivotX/Y` and pushed off each other within an island as the engine does. Town labels fade in below `heightViewLabel`. Unit tests for the layout and fade, and `test:map` checks that Oxbay is marked. Where the flag sits beside the text is my guess: its offset is computed in code I did not trace.
 - **The calendar on the world map.** `WdmCounter`, from storm-engine's `wdm_counter.cpp`, which shares `WorldMap.dll`'s source (same models, techniques and file names): the brass dial in the top right corner with its own narrow lens, the day, month and year on drums of `numbers.tga` that roll over through the day, and a window on the sky crossfading between a day and a night texture by the hour, two new ones picked at random each day. The written date it replaces is gone. The drums follow the original's 30-day branch, as every month here has 30 days. Unit tests pin the drums and sky; `test:map` checks it is up. Compare the look with the real game: the corner place and the 4:3 lens are the original's, stretched on a wide screen as it was.
 - **Wakes on the world map.** `WdmShip::UpdateWaterMark` and its `WdmShipWaterTrack` strip, from storm-engine: eight cross-lines behind every ship, each easing after the one ahead, so the wake bends round a turn, widens with speed and dies away at rest, drawn additively in `watermark.tga` and scrolling with the distance sailed. Merchants and hunters fade theirs with their own fade. Unit tests; seen in the browser, where it is as faint as the original's numbers make it.
@@ -202,6 +218,9 @@ Worked through overnight. Each entry says what was checked. Newest last.
   - `PlayStereoSound` and `Play3DSound` from the scripts are heard: the notebook, the temple's teleporters, the shot at Artois. That shot, and the curses, make smoke on land.
   - The logbook does not repeat an entry it has, and quests can ask how alarmed the guards are.
   - Left as the original's own data has them: Danielle and the Researcher at `Muelle_tavern` officers/reload2_1 and Susannah Lazar at `Greenford_town` goto12, locators that do not exist. The port stands them at its usual fallback, which is mine.
+- **How near a talk begins (asked for).** From `Location.dll`'s follow task (0x10027010, 0x10001b00) and `LAi_follow.c`: someone told to come and talk does so at once within 2.5 m; otherwise they come to 1.5 m on the same floor, walking, and run only from beyond 10 m until within 4. The port measured over the ground only, so the officer in Oxbay's tavern talked from the floor below; it ran from 5 m, so people came too soon; and out of time it moved them beside the player, where the original has them talk from where they stand (its log has Leborio Drago 3.4 m off in Oxbay's mine). One rule now, `approach.ts`, for talks, followers and the player in scenes, who walks there as the others do. `npm run test:talk-distance`, with `-- --show` to watch.
+  - Mine, not the original's: an order with no time limit gives up after 60 seconds, so that a story cannot hang; and the pause of 1 to 4 seconds when a follower bumps into someone (`ColThreshold`) is not in.
+- **Side quests played (asked for).** `tools/side-quest-play-test.ts` plays them as a player does: talks, answers, doors, and waiting for the scenes; what a player would have by then (money, games won, friends) is given and said so. It found one fault: a line with no answers ends the conversation by itself (`DIALOG.dll` 0x10005130, "emergency exit"), and the port left it on the screen with a "Leave" of its own, so Virginie sent away never went until the player left the talk.
 - **Arriving with nowhere named to stand** (the walk's lighthouse, mine, temple, labyrinth and alcove) put the player on the first door without locking it, so they went straight through. It is locked now.
 
 ## Comments from player
@@ -232,12 +251,11 @@ longer load). `src/engine/events.ts` is the world's event queue and `src/engine/
 What the tutorial test does not cover: it sets Hatcher's hit points by hand rather than swinging a sword, and equips
 through a script call rather than the items screen. Both still want trying by hand.
 
-- **Actors left out.** The lay mode still runs its script, which moves nobody.
 - **Quest triggers.** Markers, deaths, group deaths, sunk ships, closing a screen, a new day, the map and putting to sea
   all reach `QuestsCheck`, and leaving Oxbay starts the main story. Markers are watched for the main character only.
   A sunk ship counts for the player whoever sank her, and quest ships at sea do not exist yet.
 - **Test flakes.** `test:play` exited 1 once with no failed check, and passed every run after.
-- **`StartQuestMovie`, `EndQuestMovie`, cameras** (`quests_movie.c`, `quests_scenes.c`) do nothing.
+- **`StartQuestMovie`, `EndQuestMovie`**: see the short list at the top.
 - **Other story locations.** Everyone in `Characters[]` can now appear, but `people.ts` still reads model, type and login
   times from the init files. Of the types a quest sets, only sitting is used.
 - **Go through the next quests by hand**: `Tut_BuySpyGlass`, `Tut_SellGoods`, `Tut_RepairShip`, `Tut_HireCrew`, then the
@@ -274,13 +292,13 @@ through a script call rather than the items screen. Both still want trying by ha
 - **Fleets**: done: companions, `AISeaGoods` and groups. Enemy groups start in line.
 - **Sea AI**: done, except that captains do not aim at forts.
 - **Ship details**: the ropes' sway and tearing, `sail.dll`'s own hole layout and torn edges,
-  and `PEOPLES_ON_SHIP.dll` crew on deck (done).
+  are left.
 - **Ramming balance.** A 24 knot head-on blow can cost a lugger 480 hull at once. `touch.dll`'s power was only partly
   decoded, so compare it with the original.
-- **Ships and land**: a glancing blow on a shore counts as head on, and other ships' way round islands is mine, not `AIShipMoveController`'s.
+- **Ships and land**: a glancing blow on a shore counts as head on.
 - **Sea life**: fish schools and sharks.
 - **Sea shaders**: land in reflections (`SEA::Realize`, `IslandReflModel`), and the bow's particle spray.
-- **Boarding**: officers.
+- **Boarding**: officers do not come along (`boarding.ts`). On land they follow and fight.
 
 ## 6. World map
 
@@ -292,7 +310,6 @@ through a script call rather than the items screen. Both still want trying by ha
 - **Grids in `TradeBook`** and the other lists the patch leaves alone stay as they are.
 - **Battle interface** (`battle_interface.dll`: 70 names, 34 used): the command menu is in; SailTo to locators and forts, and companions' orders, wait on companions. The spyglass is done; `ships_list` and `island_descr` are engine helpers the port covers in its own way.
 - **Save and load**: screenshots (`scrshoter`), and everything above once it holds state.
-- **Dialogs**: talking heads, voices and `CameraDialog` (`DIALOG.dll`, 19 names, 10 used).
 - **The patch's other features**: quest guidance (`tools/gen_hints.py`), `J` for the objective, the tutorial skip.
 - **Teleport** (`TMPTELEPORT`) is a debug tool: leave it.
 
@@ -300,8 +317,8 @@ through a script call rather than the items screen. Both still want trying by ha
 
 - **Lightning scheduling** follows shipped `WhrLightning.c`. An interface marked launched suppresses the next strike, and the integer thunder delay is passed to `PostEvent` in milliseconds. The storm tour checks both. REA located the native Lightning.cpp assertion path in WEATHER.dll at 0x10023424. The update at 0x100059a0 tests the remaining milliseconds against the shipped FlickerTime bitmask, then fades from full at 10 intensity units per second. The bolt and glow now share this envelope. The native glow obstruction rays at 0x10005dd0 and reflection still need porting.
 
-- **`WEATHER.dll`**: wind on the rain, `Lightning` on land, `WaterFlare`, `rainbow`, clouds and the changing `SKY`. Land has one fixed sky.
-- **Sound**: 3D music rules in `SoundService.dll` are in, but check `PlayStereoSound` and the locations' ambient lists.
+- **`WEATHER.dll`**: wind on the rain, `WaterFlare`, `rainbow`, clouds and the changing `SKY`. Land has one fixed sky.
+- **Sound**: 3D music rules in `SoundService.dll` are in, but check the locations' ambient lists.
 - **`Lighter.dll`** is a tool for baking lighting: not needed.
 - **Options**: `DX8RENDER` settings have no use here. Keys could come from `CONTROLS` (914 lines) if anyone asks.
 

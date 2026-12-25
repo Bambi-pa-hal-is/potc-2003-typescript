@@ -33,6 +33,8 @@
     "test:crew": "tsx tools/crew-test.ts shots",
     "test:captains": "tsx tools/captains-test.ts",
     "test:side-quests": "tsx tools/side-quests-test.ts",
+    "test:talk-distance": "tsx tools/talk-distance-test.ts",
+    "test:side-quest-play": "tsx tools/side-quest-play-test.ts",
     "audit:quests": "tsx tools/audit-quests.ts",
     "review": "tsx tools/review.ts",
     "walk": "tsx tools/walk.ts",

@@ -25,6 +25,7 @@ import path from "node:path";
 import { OriginalGame, ROOT } from "./sbs/original";
 import { PortGame } from "./sbs/port";
 import { seedGames } from "./sbs/seed";
+import { compareTalks, TalkTracker } from "./sbs/talks";
 import { parseGm } from "../src/formats/gm";
 import { parseLocations } from "../src/engine/locations";
 import { STEPS, landingKey, parseLandings, pickAnswer, route, type Graph, type Landings, type Step } from "./sbs/plan";
@@ -61,6 +62,20 @@ const py = (...a: string[]) => spawnSync("python", [path.join(ROOT, "tools", "sb
 
 const orig = new OriginalGame();
 const port = new PortGame();
+/** How each game's talks begin, from every state read of it (tools/sbs/talks.ts). */
+const talks = { port: new TalkTracker(), original: new TalkTracker() };
+const readPort = port.state.bind(port);
+port.state = async () => {
+  const s = await readPort();
+  talks.port.see(s);
+  return s;
+};
+const readOriginal = orig.look.bind(orig);
+orig.look = async () => {
+  const s = await readOriginal();
+  talks.original.see(s);
+  return s;
+};
 async function syncSeed(label: string, side: "original" | "port" | "both" = "both") {
   if (!seeded) return;
   const native = USE_ORIG && side !== "port" ? orig : undefined;
@@ -1008,6 +1023,12 @@ async function playDialog(step: { picks?: RegExp[] }, who: string): Promise<void
     for (let again = 0; again < 8 && p?.dlg && o?.dlg && (lineKey(p.text) !== lineKey(o.text) || (p.links ?? []).map(norm).join("|") !== (o.links ?? []).map(norm).join("|")); again++) {
       await wait(400);
       [p, o] = await Promise.all([port.state(), orig.look()]);
+    }
+    if (turn === 0 && p?.dlg && o?.dlg && talks.port.start && talks.original.start) {
+      const { line, wrong } = compareTalks(talks.port.start, talks.original.start);
+      log(`  talk begins: ${o.speaker}: ${line}`);
+      // Noted without a stop: the two are talking now, and the rest of the step can still be compared.
+      if (wrong) await differ("talk-start", `${o.speaker} talks ${wrong}: ${line}`, talks.port.start, talks.original.start, true);
     }
     if (p?.dlg && o?.dlg) {
       if (lineKey(p.text) !== lineKey(o.text)) {

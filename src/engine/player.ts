@@ -55,6 +55,9 @@ export const PITCH_MIN = -1.0;
 export const PITCH_MAX = 0.75;
 export const FP_PITCH_LIMIT = 1.5;
 
+/** The walk of someone a script moves, measured on the original (ERRAND_WALK_SPEED in game.ts). */
+export const SCENE_WALK_SPEED = 1.52;
+
 export interface PlayerInput {
   /** Mouse movement since the last frame, in pixels. */
   lookX: number;
@@ -66,6 +69,8 @@ export interface PlayerInput {
   sprint: boolean;
   jumpHeld: boolean;
   jumpPressed: boolean;
+  /** A scene walks the player: the original's walk, never set by the controls. */
+  walk?: boolean;
 }
 
 export const emptyInput = (): PlayerInput => ({
@@ -80,7 +85,7 @@ export const emptyInput = (): PlayerInput => ({
   jumpPressed: false,
 });
 
-export type Locomotion = "idle" | "run" | "back" | "air" | "swim";
+export type Locomotion = "idle" | "walk" | "run" | "back" | "air" | "swim";
 
 /** Anything the player can stand in. SeaWaves is the real one. */
 export interface WaterSurface {
@@ -241,7 +246,7 @@ export class Player {
 
     let vx: number;
     let vz: number;
-    const target = this.groundSpeed(input);
+    const target = input.walk ? SCENE_WALK_SPEED : this.groundSpeed(input);
 
     this.tryJump(input);
     if (this.air) {
@@ -304,7 +309,7 @@ export class Player {
     if (this.isSwim) this.locomotion = "swim";
     else if (this.air) this.locomotion = "air";
     else if (!moving) this.locomotion = "idle";
-    else this.locomotion = fwd < 0 ? "back" : "run";
+    else this.locomotion = fwd < 0 ? "back" : input.walk ? "walk" : "run";
   }
 
   /** Wading, being pushed by waves and swimming, with the engine's thresholds. */

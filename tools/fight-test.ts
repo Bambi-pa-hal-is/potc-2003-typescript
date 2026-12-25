@@ -70,7 +70,7 @@ const result = await page.evaluate(async () => {
 
   // An NPC block lasts as long as NPCharacter says, not one frame.
   s.hostile = true;
-  g.alarm.raise();
+  g.groups.attack(g.me, s);
   s.bladeOut = true;
   s.acting = false;
   s.cooldown = 99;
@@ -84,7 +84,7 @@ const result = await page.evaluate(async () => {
   const npcDone = s.fighter.blocking;
 
   // Talking: the speaker stops, others carry on, and the player's input is dead.
-  g.alarm.clear();
+  g.groups.restore();
   s.hostile = false;
   await wait(100);
   await g.enter("Oxbay_town", "reload", "reload1");
@@ -110,7 +110,7 @@ const result = await page.evaluate(async () => {
     playerMoved: Math.hypot(g.player.pos.x - me.x, g.player.pos.z - me.z),
   };
 
-  // Struck mid-conversation: it closes and the speaker walks on.
+  // Struck mid-conversation: only a death ends a talk (LAi_Character_Dead_Process).
   const guard = g.people.find((p: any) => !p.dead && p.armed);
   const gp = guard.pos;
   g.player.place(g.mesh, { x: gp.x + 1.2, y: gp.y, z: gp.z }, -Math.PI / 2);
@@ -140,12 +140,14 @@ const result = await page.evaluate(async () => {
   await wait(200);
   g.block(false);
   const dead = { ...corpse, dialog: !!g.status.dialog, clipAfter: clip(), fighting: g.player.fighting, wasFighting };
-  await until(() => g.respawn <= 0 && !g.loading && g.fighter.hp > 0, 8000);
+  // Here the game would end (play-test sees it do so). On with a new life instead, for what is left to try.
+  g.respawn = 0;
+  g.fighter.hp = g.fighter.maxHp;
+  g.oneShot = false;
   await wait(300);
-  const alive = { hp: g.fighter.hp, clip: clip() };
 
   // The town remembers: the alarm follows you between locations, then fades.
-  g.alarm.clear();
+  g.groups.restore();
   await wait(100);
   const quiet = g.people.find((p: any) => !p.dead && p.armed);
   const soldierId = quiet.def.id;
@@ -156,35 +158,40 @@ const result = await page.evaluate(async () => {
   quiet.fighter.hp = 30;
   g.hurt(quiet, false);
   const rep1 = Number(g.session.player.get("reputation"));
+  const meek = g.people.find((p: any) => !p.dead && p.sheet && !g.hasBlade(p));
+  g.hurt(meek, false);
+  const rep2 = Number(g.session.player.get("reputation"));
   await g.enter("Oxbay_port", "reload", "reload2_back");
-  const followed = { active: g.alarm.active, level: g.alarm.level, wound: [...g.wounds].some(([d]: any) => d.id === soldierId) };
+  await until(() => g.groups.alarmActive, 3000);
+  const followed = { active: g.groups.alarmActive, level: g.groups.playerAlarm, wound: [...g.wounds].some(([d]: any) => d.id === soldierId) };
   await g.enter("Oxbay_town", "reload", "reload1");
   const back = g.people.find((p: any) => p.def.id === soldierId);
   const remembered = { hp: back?.fighter.hp, maxHp: back?.fighter.maxHp };
   const near = g.people.find((p: any) => !p.dead && p.armed);
   const n = near.pos;
   g.player.place(g.mesh, { x: n.x + 1.5, y: n.y, z: n.z }, -Math.PI / 2);
-  await wait(800);
-  const seen = { hostile: near.hostile, talkable: !!g.nearbyPerson, active: g.alarm.active };
+  await until(() => near.hostile, 6000);
+  const seen = { hostile: near.hostile, talkable: !!g.nearbyPerson, active: g.groups.alarmActive };
 
   // Running away ends it, and nobody stays cross.
   g.player.place(g.mesh, { x: n.x + 1.5, y: n.y, z: n.z }, -Math.PI / 2);
   for (const p of g.people) p.dead = !!p.dead;
-  g.alarm.level = 0.31;
-  for (const p of g.people) p.armed = false;
-  await until(() => !g.alarm.active, 4000);
+  for (const name of new Set(g.people.map((p: any) => p.sheet?.get("chr_ai.group") ?? ""))) g.groups.setAlarm(name, "player", 0.31);
+  g.groups.watch = () => {}; // out of everyone's sight and hearing
+  await until(() => !g.groups.alarmActive, 4000);
   await wait(300);
-  const calmed = { active: g.alarm.active, hostile: g.people.filter((p: any) => p.hostile).length };
+  delete g.groups.watch;
+  const calmed = { active: g.groups.alarmActive, hostile: g.people.filter((p: any) => p.hostile).length };
 
   // Killing someone takes them away, and someone new has the post next visit.
   const victim = g.people.find((p: any) => !p.dead && p.sheet && p.def.type === "Citizen");
   const name0 = g.nameOf(victim);
-  victim.dead = true;
+  g.killPerson(victim);
   const victimId = victim.def.id;
   await g.enter("Oxbay_town", "reload", "reload1");
   const next = g.people.find((p: any) => p.def.id === victimId);
   const reborn = { dead: next?.dead, hp: next?.fighter.hp, maxHp: next?.fighter.maxHp, before: name0, after: next && g.nameOf(next) };
-  return { held, start, noSwing, released, guarded, backToBlock, npcBlock, npcDone, talk, struck, died, dead, alive, rep0, rep1, followed, remembered, seen, calmed, reborn };
+  return { held, start, noSwing, released, guarded, backToBlock, npcBlock, npcDone, talk, struck, died, dead, rep0, rep1, rep2, followed, remembered, seen, calmed, reborn };
 });
 
 const r = result;
@@ -200,14 +207,13 @@ check("the conversation stays open", r.talk.open, r.talk);
 check("the speaker stands still", r.talk.speakerMoved < 0.01, r.talk.speakerMoved);
 check("everyone else carries on", r.talk.othersMoved > 1 && r.talk.clock > 4, r.talk);
 check("the player stays put", r.talk.playerMoved < 0.3, r.talk.playerMoved);
-check("being struck ends it", !r.struck.dialog && !r.struck.speaker, r.struck);
+check("being struck does not end it", r.struck.dialog && r.struck.speaker, r.struck);
 check("the blow killed", r.died);
 check("the dead stay down", /^death/i.test(r.dead.clip) && /^death/i.test(r.dead.clipAfter), r.dead);
 check("the dead get no prompt", r.dead.prompt === null && !r.dead.nearby, r.dead);
 check("the dead cannot talk or draw", !r.dead.dialog && r.dead.fighting === r.dead.wasFighting, r.dead);
-check("back on your feet after", r.alive.hp > 0 && !/^death/i.test(r.alive.clip), r.alive);
 
-check("striking a man with no blade out costs reputation", r.rep1 === r.rep0 - 1, [r.rep0, r.rep1]);
+check("striking the armed costs no reputation, the unarmed one", r.rep1 === r.rep0 && r.rep2 === r.rep1 - 1, [r.rep0, r.rep1, r.rep2]);
 check("the alarm follows you between locations", r.followed.active, r.followed);
 check("the wound is remembered", r.followed.wound && r.remembered.hp !== undefined && r.remembered.hp < r.remembered.maxHp, r.remembered);
 check("guards in the next town turn on you", r.seen.hostile && r.seen.active, r.seen);

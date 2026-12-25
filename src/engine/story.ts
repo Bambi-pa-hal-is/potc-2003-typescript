@@ -1,5 +1,5 @@
 import { parseScript } from "../script/parser";
-import { Obj, toNumber, toText, type Value } from "../script/vm";
+import { Obj, toNumber, toText, type Value, type Vm } from "../script/vm";
 import { installActors } from "./actors";
 import type { DialogSession } from "./dialog";
 import { WorldEvents, type ScreenEvents } from "./events";
@@ -113,7 +113,7 @@ int PortLoginEncounter(int iSlot, int bFirst)
 export const LOCATION_LOAD = "EventLoadLocation";
 export const LOCATION_UNLOAD = "EventUnloadLocation";
 
-export async function bootStory(session: DialogSession, screen: ScreenEvents | null = null): Promise<void> {
+export async function bootStory(session: DialogSession, screen: ScreenEvents | null = null, install?: (vm: Vm) => void): Promise<void> {
   const { vm } = session;
   // Their "object Dialog" and the like would replace the objects the port's dialogs and screens already hold.
   const held = [...vm.globals].filter(([, value]) => value instanceof Obj);
@@ -138,6 +138,7 @@ export async function bootStory(session: DialogSession, screen: ScreenEvents | n
     events.install(screen);
     session.events = events;
     installActors(vm, () => session.stage);
+    install?.(vm);
     // Quests leave for wherever they say from wherever the player is, so these all come to one thing here.
     for (const reload of ["DoReloadCharacterToLocation", "DoReloadFromWorldMapToLocation", "DoReloadFromSeaToLocation"]) {
       vm.native(reload, (_, [where, group, locator]) => {

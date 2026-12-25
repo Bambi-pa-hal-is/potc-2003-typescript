@@ -14,12 +14,24 @@ Brought up to date on 2026-12-25. Details are in the sections below.
 4. **At sea**: in. Only `sail.dll`'s own layout of the holes in sails is left.
 5. **Weather**: in (see "The sky, the sun and the sea's mirror" below).
 6. **Story scenes**: in (`npm run test:scene`). While a scene runs (`questmovieprocess`), doors stay shut and the game cannot be saved; a shut door shows the closed icon and knocks. The artefact's plasma is in (`plasma.ts`). The black bars are never shown in the shipped game: every live `StartQuestMovie` passes false for the lock, and the only call that passes true sits in `ExecuteAfterDialogTask`, whose body is commented out.
-7. **People on land**: the guards' alarm for each group rather than one for all, and the original's own task system.
+7. **People on land**: the alarm is in, for each pair of groups as `Location.dll` keeps it (`groups.ts`, `tests/groups.test.ts`; see "The groups and their alarm" below). The original's own task system and the small habits of the `LAi` types are left.
 8. **Interface**: pictures in the save list, and the patch's quest guidance.
 9. **Needs a person to judge**: how hard land fights are, how often raiders come, how dark mornings are, chests in forts, the rivers.
 10. **Multiplayer**: long term, once the rest is in.
 
 **Tests:** The earlier failures of `fantom-test`, `group-test` and `massoni-test`, and the three people missing in the story walk, were the tests' own mistakes, and are fixed.
+
+## The groups and their alarm
+
+Read from `CharactersGroups` in `Location.dll`, whose addresses stand at the top of `groups.ts`, and wired to the messages `LAi_groups.c` sends.
+
+- Every two groups have their own alarm, relation, and what they are to each other while it is on and after. A blow or a shot raises the alarm of the struck one's group and of every group friendly to it, and of nobody else. It fades in 35 seconds, but a guard who sees the player keeps it up.
+- Everyone knows the enemies they have seen (50 degrees to each side, the port had 100) or heard, and tells friends in sight and within call. They forget one after 3 to 10 seconds. They go for the nearest armed one, unless others are at them already. Whoever is wholly above or below a slope of 45 degrees is not noticed, so nobody hears the player through a floor.
+- Guards, patrols, soldiers, officers and monkeys fight. Citizens mind only an enemy within 5 m: with a blade they fight, without they run. Merchants, barmen, priests, waitresses and beggars stay and cower. Governors, sitters and actors do nothing.
+- The battle music and the alarm in the corner are on while any armed group here is out for the player, quest enemies too.
+- Reputation falls for striking someone who **wears** no blade. The port had it for a blade not drawn: `IsSetBalde` reads whether one is worn.
+- Ashore after the sea or the map, alarms are out, and the player and the officers are whole again (`LAi_restoreStates`).
+- Not done: the player's blade passes through friends. The script has a blow at one's own group do no harm and cost 1 reputation, but whether the engine reports such a blow at all is not read.
 
 ## Missing features, short list
 
@@ -36,7 +48,7 @@ Checked against the shipped DLLs (REA/Ghidra), `PROGRAM` scripts and the port: a
 - Fight effects in `Location.dll`: blade streaks (`bladetrail.ts`) and water splashes are in. The grapeshot gun with its blood and smoke is a cheat nothing can turn on.
 
 **Behaviour that is simplified**
-- Land alarm: one global value; the original has a level per group pair, decays it, and friends in range join (`Location.dll` 0x1000f8c0, 0x1000fd40, 0x100101c0).
+- Land alarm: in, a level for each pair of groups (`groups.ts`).
 - Land AI: the task system, and the 17 `LAi` types and 10 templates, which the port has in its own simpler versions.
 - **Ships that strike: in** (`collision.ts`; `npm run test:collide`), from `touch.dll` and `ship.dll`. Every hull's waterline is traced each two metres. Ships that meet cost each other (1 - slide) x knots x their share by weight x 20 of hull, push and swing each other, and are set apart. Land begins where the island's depth map says ten metres or less: it costs knots x 3, scrapes included, since the original always sends no slide for land, and a ship is pushed off it and no longer sticks. Over a shoal she keeps going, but her keel grinds: 4 x speed / 7 of hull every 100 to 200 ms with the `ship_aground` sound, which `SandbankManeuver` spares her. It holds for every ship. Balls now also strike one's own side: hitting a companion costs reputation, and one marked `CompanionEnemyEnable` (only Virgile Boon, on his quest) turns on the player. Inferred: which way a struck side pushes, and the corners of the stand-in hull when a trace misses.
 - Ship details: `sail.dll`'s own hole layout.

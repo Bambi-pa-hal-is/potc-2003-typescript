@@ -1,5 +1,6 @@
 import { Obj } from "../script/vm";
 import type { Order } from "./actors";
+import type { SavedGroups } from "./groups";
 
 /**
  * Saved games. The original dumps the whole script state with SaveEngineState. The port keeps its world
@@ -88,7 +89,8 @@ export interface SavedGame {
     shipAt: string;
     hp: number;
     maxHp: number;
-    alarm: number;
+    /** CharactersGroups: every group's radii, and each pair's alarm and relation. Older saves have groupRelations. */
+    groups?: SavedGroups;
     date: { year: number; month: number; day: number; hour: number; minute: number };
     /** chr_ai.hp of everyone hurt, by their place in the people list. */
     wounds: [number, number][];
@@ -98,7 +100,7 @@ export interface SavedGame {
     orders?: [number, PackedOrder][];
     /** Where everyone here stands: index in Characters[], x, y, z, yaw. */
     places?: [number, number, number, number, number][];
-    /** LAi_group_SetRelation's table: who is at war with whom, which no sheet holds. Older saves have none. */
+    /** Of saves from before the groups were kept whole: who is at war with whom. */
     groupRelations?: [string, string][];
   };
   player: SavedObj;
@@ -112,8 +114,6 @@ export interface SavedGame {
     delays: SavedObj;
     /** LAi_group_SetCheck: the quests waiting for the last of a group to fall. Older saves have none. */
     groupQuests?: SavedObj;
-    /** How far each group sees, hears and calls (LAi_grp_relations.radii). */
-    groupRadii?: SavedObj;
     /** The other tables quests write to (QUEST_TABLES), by name. Older saves have none. */
     tables?: Record<string, SavedObj[]>;
     /** And the flags (QUEST_FLAGS). */

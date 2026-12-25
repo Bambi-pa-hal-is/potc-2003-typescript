@@ -46,14 +46,15 @@ await page.waitForFunction(() => (window as any).pair.a.hostile && (window as an
 const state = () =>
   page.evaluate(() => {
     const { a, b, c } = (window as any).pair;
-    const show = (p: any) => ({ side: p.side, hostile: p.hostile, dead: p.dead, foe: p.foe?.def.id ?? "" });
-    return { a: show(a), b: show(b), c: show(c), alarm: (window as any).potc.alarm.active };
+    const g = (window as any).potc;
+    const show = (p: any) => ({ enemy: g.groups.isEnemy(p, g.me), hostile: p.hostile, dead: p.dead, foe: p.foe?.def.id ?? "" });
+    return { a: show(a), b: show(b), c: show(c), alarm: (window as any).potc.groups.alarmActive };
   });
 const fighting = await state();
 check("the enemy group turns on the player", fighting.a.hostile && fighting.b.hostile, picked);
 // hostile is "in a fight", whoever with: an ally who has found an enemy is too, but never without one, which is the player
-check("the player's group is on their side", fighting.c.side === 1 && (!fighting.c.hostile || picked.slice(0, 2).includes(fighting.c.foe)), fighting.c);
-check("no alarm: a quest's fight is nobody's crime", !fighting.alarm);
+check("the player's group is on their side", !fighting.c.enemy && (!fighting.c.hostile || picked.slice(0, 2).includes(fighting.c.foe)), fighting.c);
+check("the alarm is on while they are out for the player", fighting.alarm);
 
 await page.evaluate(() => {
   const g = (window as any).potc;
@@ -81,7 +82,7 @@ await page.waitForTimeout(1000);
 const beaten = await page.evaluate(() => (window as any).beaten);
 check("the last of them runs the group's quest", beaten.some((q: string) => /test_group_beaten/i.test(q)), beaten);
 const after = await state();
-check("the fight is over for the ally", after.c.side === 0, after.c);
+check("the fight is over for the ally", !after.c.hostile, after.c);
 
 // An attack order: the quest waits for its target.
 const ordered = await page.evaluate(async () => {

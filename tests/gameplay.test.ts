@@ -2,7 +2,6 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { applySkills, ATTACK_DISTANCE, bladeHit, blockSeconds, bodyOnLine, fightLevel, gunHit, gunHitChance, gunReloadSeconds, hitExperience, inAttackArc, makeFighter, npcRates, piercingChance, reputationLoss } from "../src/engine/combat";
-import { PlayerAlarm } from "../src/engine/alarm";
 import { DialogSession } from "../src/engine/dialog";
 import { parseStrings } from "../src/engine/texts";
 import { applyPatchActions } from "../src/engine/patchActions";
@@ -265,16 +264,6 @@ describe("fight rules", () => {
 
 
 describe("the player's standing", () => {
-  it("stays on for 35 seconds after the last contact, as the group relation does", () => {
-    const alarm = new PlayerAlarm();
-    alarm.raise();
-    alarm.update(34.9);
-    expect(alarm.active).toBe(true);
-    alarm.update(0.2);
-    expect(alarm.active).toBe(false);
-    expect(alarm.level).toBeCloseTo(0.298, 3);
-  });
-
   it("costs nothing to fight someone armed, and 1 or 4 otherwise", () => {
     expect(reputationLoss(true, true)).toBe(0);
     expect(reputationLoss(false, false)).toBe(-1);

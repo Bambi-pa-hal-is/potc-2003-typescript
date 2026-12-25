@@ -2,7 +2,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { beforeAll, describe, expect, it } from "vitest";
 import { DialogSession } from "../src/engine/dialog";
-import { groupRadii, type Order } from "../src/engine/actors";
+import type { Order } from "../src/engine/actors";
+import { CharacterGroups, installGroups } from "../src/engine/groups";
 import { dumpObj, dumpTables, packOrder, QUEST_TABLES, restoreTables, unpackOrder } from "../src/engine/savegame";
 import { liveModels, parseLocations } from "../src/engine/locations";
 import { bootStory, completeQuest, doorOpen, location, questNames } from "../src/engine/story";
@@ -22,6 +23,8 @@ function find(root: string, file: string): string | null {
   return readFileSync(dir, "latin1");
 }
 
+const groups = new CharacterGroups<object>();
+
 describe("booting the real game", () => {
   let session: DialogSession;
   let shops: Shops;
@@ -31,7 +34,7 @@ describe("booting the real game", () => {
     await session.init();
     shops = new Shops(session, async (p) => find(GAME, p));
     await shops.init();
-    await bootStory(session, shops.ui);
+    await bootStory(session, shops.ui, (vm) => installGroups(vm, groups, () => null));
   }, 60000);
 
   it("builds the game's tables", () => {
@@ -212,13 +215,14 @@ describe("booting the real game", () => {
   it("knows how far each group sees, hears and calls", () => {
     const { vm } = session;
     vm.entry("LAi_group_Init"); // as every load does
-    expect(groupRadii(vm, "monsters")).toEqual({ look: 10, hear: 6, say: 15 }); // LAI_GROUP_MNS_*
-    expect(groupRadii(vm, "player")).toEqual({ look: 12, hear: 8, say: 20 }); // LAI_GROUP_PLA_*
-    expect(groupRadii(vm, "nobody set this")).toEqual({ look: 15, hear: 2.5, say: 15 });
-    vm.entry("LAi_group_SetLookRadius", ["monsters", 30]); // monster_generate_in_alcove
-    expect(groupRadii(vm, "MONSTERS").look).toBe(30);
-    vm.entry("LAi_group_FightGroups", ["test_a", "test_b", 0]); // a quest's fight reaches everyone in the place
-    expect(groupRadii(vm, "test_b").hear).toBeGreaterThan(1e6);
+    const { look, hear, say } = groups.group("monsters");
+    expect([look, hear, say]).toEqual([10, 6, 15]);
+    expect(groups.group("player")).toMatchObject({ look: 12, hear: 8, say: 20 });
+    expect(groups.group("nobody set this")).toMatchObject({ look: 15, hear: 2.5, say: 5 });
+    expect(groups.relationOf("monsters", "player")).toBe("enemy");
+    vm.entry("LAi_group_FightGroups", ["A", "player", 0]);
+    expect(groups.relationOf("a", "player")).toBe("enemy");
+    expect(groups.group("a").hear).toBeGreaterThan(1e6);
   });
 
   it("keeps the errands quests have given in a save", () => {

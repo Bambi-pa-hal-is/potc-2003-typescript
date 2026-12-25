@@ -209,7 +209,7 @@ const hurt = await page.evaluate(async () => {
   const { x, y, z } = s.pos;
   g.player.place(g.mesh, { x: x + 1.2, y, z }, -Math.PI / 2);
   s.hostile = true;
-  g.alarm.raise();
+  g.groups.attack(g.me, s);
   const start = g.fighter.hp;
   const t0 = performance.now();
   while (performance.now() - t0 < 20000 && g.fighter.hp >= start) await new Promise((r) => setTimeout(r, 100));

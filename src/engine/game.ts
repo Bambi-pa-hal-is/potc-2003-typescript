@@ -4,7 +4,7 @@ import { parsePtc } from "../formats/ptc";
 import { parseGm, type GmLabel } from "../formats/gm";
 import { applyModelSetup, collisionGeometry, getTexture, loadStaticModel, setLightmapPath, type Lighting } from "./assets";
 import { Character } from "./character";
-import { PlayerAlarm } from "./alarm";
+import { CharacterGroups, installGroups, type GroupsWorld } from "./groups";
 import { adjustedFencing, afterGrapple, allyHp, Boarding, canBoard, DECK_CREW, ENABLE_RELOAD_SECONDS, enemyHp, enemySideHp, enemyWantsBoarding, equipRank, grappleDamage, playerSideHp, survivingEnemyCrew, type HullAt } from "./boarding";
 import { coronaGlow, DAY_LIGHTS, flickerLight, makeLight, MAX_LIGHTS, nearestLights, NIGHT_LIGHTS, parseLights, type Light, type LightType } from "./lights";
 import { bodyOnLine, gunReloadSeconds, BLOCK_WEAR, bladeHit, blockSeconds, fightLevel, gunHit, hitExperience, inAttackArc, LAI_DEFAULT_HP, makeFighter, npcRates, reputationLoss, type Fighter, type HitResult } from "./combat";
@@ -61,7 +61,7 @@ import { SeaMirror } from "./reflection";
 import { Heavens, LAST_LAYER, REFLECTED_LAYER, skySettings } from "./sky";
 import { Wakes } from "./wake";
 import {  compositeFragment, quadVertex, skyFragment, skyVertex } from "./shaders";
-import { groupRadii, type Order, type Stage } from "./actors";
+import type { Order, Stage } from "./actors";
 import { bootStory, doorOpen, LOCATION_LOAD, LOCATION_UNLOAD, location as storyLocation } from "./story";
 import { Obj, toNumber, toText, type Value } from "../script/vm";
 import { gameFile, gameText } from "./vfs";
@@ -142,13 +142,6 @@ export interface Status {
 
 const RUN_SPEED = 3.3; // "Walk speed" of the run clip
 const FIGHT_REACH = 1.9;
-/** How far anyone sees: LAI_GROUP_GRD_LOOK and LAI_GROUP_DEF_LOOK. */
-const LOOK_RADIUS = 15;
-/** Heard from any side: LAI_GROUP_GRD_HEAR and LAI_GROUP_DEF_HEAR. */
-const HEAR_RADIUS_GUARD = 8;
-const HEAR_RADIUS_CITIZEN = 2.5;
-/** CGS_VIEWANGLE either side of where someone faces. */
-const VIEW_COS = Math.cos((100 * Math.PI) / 180);
 /** From LAi_afraid.c: closer than this and a frightened person runs. */
 const AFRAID_RUN_DISTANCE = 5;
 const PERSONAL_SPACE = 0.9;
@@ -348,9 +341,19 @@ const OFFICER_SEEK_RANGE = 6;
 const OFFICER_FIGHT_RANGE = 10;
 /** And breaks off one they are still running after when the player is this far away. */
 const OFFICER_LEASH = 12;
-/** AddEnemyTarget: how long an enemy out of sight and hearing is remembered. */
-const REMEMBER_SECONDS = 5;
 const BOARDERS = 2;
+/** The types that go for the enemies their group knows of. Actors, sitters and governors never do. */
+const FIGHTERS = new Set(["guardian", "patrol", "warrior", "officer", "monkey"]);
+/** The types that fear an enemy: how near one must come, and how far off they breathe again. */
+const TIMID: Record<string, { come: number; leave: number }> = {
+  citizen: { come: 5, leave: 10 },
+  merchant: { come: 4.5, leave: 5.5 },
+  priest: { come: 4.5, leave: 5.5 },
+  barman: { come: 3, leave: 4.5 },
+  waitress: { come: 5, leave: 5 },
+  poor: { come: 5, leave: 5 },
+  stay: { come: 5, leave: 5 },
+};
 /** Ship_CheckMainCharacter runs on SHIP_CHECK_RELOAD_ENABLE's second, not every frame. */
 const ABORDAGE_CHECK_SECONDS = 1;
 const MAX_DECKS = 6; // BRDLT_MAXCREW / 4
@@ -363,12 +366,14 @@ const BODY_SECONDS = 10;
 
 interface Person {
   def: PersonDef;
-  /** Which side of a boarding this person is on. Zero everywhere else. */
+  /** Which side of a boarding this person is on. Zero everywhere else, where the groups of the scripts tell friend from foe. */
   side: number;
-  /** Who a boarder is fighting. Null is the player. */
+  /** Whom they fight or fear while hostile. Null is the player. */
   foe: Person | null;
-  /** The enemies they know of (null is the player), each with the seconds until they lose track: CharactersGroups' target list. */
-  aware?: Map<Person | null, number>;
+  /** Afraid of an enemy near them, not fighting one. */
+  afraid?: boolean;
+  /** Seconds until a guard looks again for a nearer enemy than the one at hand (LAi_guardian's etime). */
+  pickIn?: number;
   /** How close a chasing fighter was last time she made headway, and for how long she has not. */
   chaseMark?: { distance: number; time: number };
   /** Seconds since they fell. */
@@ -418,8 +423,10 @@ export class Game {
   readonly sound = new SoundSystem();
   private session!: DialogSession;
   private alarmed = false;
-  /** Lasts across locations, as CharactersGroups does. Shared world state, kept apart from any one player. */
-  readonly alarm = new PlayerAlarm();
+  /** The main character, among those the groups know. */
+  private readonly me = { player: true };
+  /** CharactersGroups: friends, enemies, the alarm between each two groups, and whom everyone here knows of. */
+  readonly groups = new CharacterGroups<object>();
   /** chr_ai.hp of everyone hurt, kept while they are not loaded. Zero means dead. */
   private readonly wounds = new Map<PersonDef, number>();
   /** actLoadFlag: a saved game is being entered, not a place walked into. */
@@ -634,8 +641,6 @@ export class Game {
   private forts: SeaFort[] = [];
   private fitClock = 0;
   /** LAi_grp_relations' table, as quests have set it. */
-  private readonly groupRelations = new Map<string, string>([["monsters|player", "enemy"]]); // LAi_group_Init
-  private groupsDirty = false;
   /** Where a map load starts, taken before the sea is cleared away. */
   private mapStart: { x: number; z: number; yaw: number } | null = null;
   /** Seconds in this location: locTmpTime, which decides how much time the next load adds. */
@@ -726,6 +731,7 @@ export class Game {
 
   constructor(canvas: HTMLCanvasElement) {
     THREE.ColorManagement.enabled = false;
+    this.groups.world = this.groupsWorld;
     // The world draws into a multisampled target, so the canvas itself needs no antialiasing.
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
     this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
@@ -837,7 +843,7 @@ export class Game {
   /** InitGame: the scripts' own characters, locations and quests, from the top. */
   private async bootScripts(armed = true): Promise<void> {
     const { session } = this;
-    await bootStory(session, this.shops?.ui ?? null);
+    await bootStory(session, this.shops?.ui ?? null, (vm) => installGroups(vm, this.groups, (sheet) => this.memberOf(sheet)));
     session.onReload = (location, group, locator) => (this.travel = { location, group, locator });
     session.stage = this.stage;
     session.onMain = () => {
@@ -980,7 +986,7 @@ export class Game {
   private pay(person: Person, hit: HitResult): void {
     if (hit.critical) this.showMessage(this.convertString("Critical Hit"));
     if (!person.sheet || person.side === CREW) return; // a boarding pays by the crew it took, in leaveDeck
-    const exp = hitExperience(this.fighter, person.fighter, hit, person.bladeOut);
+    const exp = hitExperience(this.fighter, person.fighter, hit, this.hasBlade(person));
     if (exp <= 0) return;
     this.shops?.addExperience(exp);
     this.levelUp();
@@ -1008,7 +1014,7 @@ export class Game {
     const { pos } = this.player;
     const range = Math.hypot(person.pos.x - pos.x, person.pos.y - pos.y, person.pos.z - pos.z);
     const hit = gunHit(this.fighter, person.fighter, Math.max(0, 1 - range / GUN_RANGE));
-    if (hit.damage <= 0) return; // LAi_ApplyCharacterFireDamage stops here on a miss
+    if (hit.damage <= 0) return void this.groups.attack(this.me, person); // a miss is an attack all the same
     this.bladeImpact(false, person.pos, person.def.animation !== "man");
     this.pay(person, hit);
     this.hurt(person, hit.killed);
@@ -1024,17 +1030,13 @@ export class Game {
   }
 
   private hurt(person: Person, killed: boolean, by: Person | null = null): void {
-    const byPlayer = !by;
-    // A fight on a deck is war: nothing in LAi_boarding.c touches the alarm or reputation. Nor does one a quest sets two
-    // characters on, Nigel Blythe and Artois Voysey: the player did not strike.
-    if (!person.side && byPlayer) {
-      const loss = reputationLoss(person.bladeOut, killed);
+    // Only the player's reputation is anyone's business, and nobody loses any over one who cannot be hurt.
+    if (!by && !toNumber(person.sheet?.get("chr_ai.immortal") ?? 0)) {
+      const loss = reputationLoss(this.hasBlade(person), killed);
       if (loss) this.session.changeReputation(loss);
-      this.alarm.raise();
-      person.hostile = true;
     }
-    // LAi_group_Attack: whoever is struck knows by whom, for 10 to 20 s.
-    if (person.side) this.alert(person, by, 10 + Math.random() * 10);
+    this.groups.attack(by ?? this.me, person);
+    this.groups.watch(person); // LAi_group_UpdateTargets
     const animator = person.character.animator;
     person.acting = true;
     if (killed) {
@@ -1060,17 +1062,6 @@ export class Game {
     this.personDied(person);
   }
 
-  /** CharacterVisibleCheck: during an alarm, whoever sees or hears the player turns on them. */
-  private notice(person: Person, distance: number): void {
-    if (person.hostile) return;
-    const { pos } = this.player;
-    const facing = (Math.sin(person.yaw) * (pos.x - person.pos.x) + Math.cos(person.yaw) * (pos.z - person.pos.z)) / (distance || 1);
-    const hears = distance < (person.armed ? HEAR_RADIUS_GUARD : HEAR_RADIUS_CITIZEN);
-    if (hears) person.hostile = true;
-    // Rays are dear, and nobody needs to notice within one frame of the rest.
-    else if (distance < LOOK_RADIUS && facing > VIEW_COS && (this.frameIndex + person.phase) % 8 === 0 && this.sees(person)) person.hostile = true;
-  }
-
   private npcStrike(person: Person): void {
     const target = person.foe;
     if (target) {
@@ -1085,6 +1076,7 @@ export class Game {
     if (!inAttackArc(person.pos.x, person.pos.z, person.yaw, pos.x, pos.z)) return;
     const blocked = this.fighter.blocking;
     this.bladeImpact(blocked, pos, false);
+    this.groups.attack(person, this.me);
     this.playerHit(blocked, bladeHit(person.fighter, this.fighter, blocked).killed);
   }
 
@@ -1211,6 +1203,11 @@ export class Game {
     return order?.kind === "stand" && order.by === "LAi_ActorWaitDialog" && (!order.with || order.with === this.session.player);
   }
 
+  /** LAi_CanNearEnemy, in the CanDialog of citizens, guards and patrols: no word from one with an enemy within 5 m. */
+  private shunsTalk(person: Person): boolean {
+    return ["citizen", "guardian", "patrol"].includes(this.typeOf(person)) && !!this.groups.nearEnemy(person, 5);
+  }
+
   /** The original stops the world with SetTimeScale(0). Here only the person spoken to stops. */
   private async talk(person: Person): Promise<void> {
     if (!person.sheet) return;
@@ -1223,7 +1220,7 @@ export class Game {
     } finally {
       this.talkStarting--;
     }
-    if (this.respawn > 0 || person.dead || person.hostile || this.alarm.active) return;
+    if (this.respawn > 0 || person.dead || person.hostile) return;
     if (!line) {
       this.showMessage(`${person.def.name} has nothing to say.`);
       return;
@@ -1320,7 +1317,7 @@ export class Game {
         icons: [...(this.session.player.path("MessageIcons", false)?.children.values() ?? [])].map((m) => toNumber(m.get("pic"))),
         health: Math.max(0, status.hp / status.maxHp),
         gun: this.session.player.get("equip.gun") ? this.gunReady : -1,
-        alarm: this.alarm.active,
+        alarm: this.groups.alarmActive,
         action: this.helm || this.mapShip ? -1 : this.nearbyDoor || this.boarding?.canLeave ? ACTION_RELOAD : this.nearbyPerson ? ACTION_TALK : this.shutDoor ? ACTION_CLOSED : -1,
         seaAction: this.seaAction(),
         ...this.seaHud(),
@@ -1523,6 +1520,7 @@ export class Game {
     groups: string[] = [],
   ): Promise<void> {
     this.session.player.set("location.from_sea", ""); // reload.c: to the sea, the ship is no longer moored
+    this.session.vm.globals.set("lai_restorestates", 1); // LAi_SetRestoreStates
     const shops = this.shops;
     const island = islandId ? shops?.island(islandId) : null;
     const info = shops?.ship();
@@ -2026,7 +2024,6 @@ export class Game {
     const { helm, input, sea } = this;
     const ship = this.shipModel;
     if (!helm || !ship) return;
-    this.alarm.update(dt);
     if (this.status.dialog) Object.assign(input, emptyInput());
     const onDeck = !!this.deckView && !this.scope;
     if (!onDeck && input.forward && !this.wasForward) helm.sailUp();
@@ -2769,7 +2766,7 @@ export class Game {
     const fighting = this.player.fighting;
     const location = this.location ? storyLocation(this.session, this.location.id) : null;
     if (!fighting) {
-      const travel = !this.alarm.active && vm.globals.get("bdisablefastreload") !== 1 && yes("IsEnableFastTravel") && !!location?.has("fastreload");
+      const travel = !this.groups.alarmActive && vm.globals.get("bdisablefastreload") !== 1 && yes("IsEnableFastTravel") && !!location?.has("fastreload");
       if (travel) enabled.push("FastReload");
       if (this.nearbyPerson) enabled.push("DialogStart");
     }
@@ -3094,6 +3091,7 @@ export class Game {
     this.loading = true;
     if (this.scope) this.toggleSpyglass();
     this.mapStart = helm;
+    this.session.vm.globals.set("lai_restorestates", 1); // LAi_SetRestoreStates
     await this.fadeOut("loading\\sea.tga", SEA_FADE_OUT);
     await this.setLightning();
     this.mapIslands = await this.shops.mapIslands();
@@ -3784,6 +3782,7 @@ export class Game {
     // LAi_LoadLocation: the officers have the first of the crew's places.
     const mates = this.people.filter((p) => p.sheet && this.officerSheets().includes(p.sheet));
     for (const mate of mates) mate.side = CREW;
+    this.session.vm.entry("LAi_group_FightGroups", ["player", "brdenemy", 0]);
     const officers = mates.length;
     const { allies, enemies } = boarding.muster(officers);
     const { player } = this.session;
@@ -3863,84 +3862,118 @@ export class Game {
     };
   }
 
-  /** The nearest enemy, as the LAi groups hand out targets. The enemy's side can also pick the player. */
-  private pickFoe(person: Person): { at: Vec3; distance: number; person: Person | null } | null {
-    let best: { at: Vec3; distance: number; person: Person | null } | null = null;
-    const officer = this.isOfficer(person);
-    const { pos } = this.player;
-    const consider = (at: Vec3, who: Person | null) => {
-      if (!this.boarding && !person.aware?.has(who)) return;
-      if (officer && who && who !== person.foe && Math.hypot(at.x - pos.x, at.y - pos.y, at.z - pos.z) >= OFFICER_FIGHT_RANGE) return;
-      // Height counts: someone a storey up is not within reach however near they are on the plan.
-      const distance = Math.hypot(at.x - person.pos.x, at.y - person.pos.y, at.z - person.pos.z);
-      if (officer && who && who !== person.foe && distance >= OFFICER_FIGHT_RANGE) return;
-      if (!best || distance < best.distance) best = { at, distance, person: who };
-    };
-    for (const other of this.people) {
-      if (other.side && other.side !== person.side && !other.dead) consider(other.pos, other);
+  /** Someone on the scripts' sheet as the groups know them, if they are here. */
+  private memberOf(sheet: Obj): object | null {
+    return sheet === this.session.player ? this.me : (this.people.find((p) => p.sheet === sheet) ?? null);
+  }
+
+  /** IsSetBalde: wears a blade, drawn or not. Monkeys fight without. */
+  private hasBlade(person: Person): boolean {
+    return person.armed || !!person.sheet?.get("equip.blade") || this.typeOf(person) === "monkey";
+  }
+
+  /** chr_ai.type: what someone does with their day, and whether they fight. */
+  private typeOf(person: Person): string {
+    return (person.sheet?.get("chr_ai.type") || person.def.type).toLowerCase();
+  }
+
+  /** What the groups see of the place. */
+  private readonly groupsWorld: GroupsWorld<object> = {
+    all: () => [this.me, ...this.people],
+    groupOf: (who) => {
+      if (who === this.me) return "player";
+      const { side, sheet } = who as Person;
+      if (side) return side === CREW ? "player" : "brdenemy";
+      return sheet?.get("chr_ai.group") ?? "";
+    },
+    dead: (who) => (who === this.me ? this.respawn > 0 : (who as Person).dead),
+    armed: (who) => (who === this.me ? !!this.session.player.get("equip.blade") : this.hasBlade(who as Person)),
+    pos: (who) => (who === this.me ? this.player.pos : (who as Person).pos),
+    yaw: (who) => (who === this.me ? this.player.bodyYaw : (who as Person).yaw),
+    height: CHARACTER_HEIGHT,
+    sees: (who, other) => {
+      const [from, to] = [this.groupsWorld.pos(who), this.groupsWorld.pos(other)];
+      return this.clearBetween(from, to);
+    },
+    fighting: (who) => {
+      if (who === this.me) return null;
+      const { hostile, afraid, foe } = who as Person;
+      return hostile && !afraid ? (foe ?? this.me) : null;
+    },
+  };
+
+  /**
+   * LAi_type_*_CharacterUpdate: the enemy someone fights or fears now. Guards, soldiers and officers go by the enemies
+   * they know of. Townspeople mind only one who comes near: a citizen with a blade fights, the rest are afraid.
+   */
+  private enemyFor(person: Person, dt: number): object | null {
+    const { groups } = this;
+    const type = this.typeOf(person);
+    const at = person.hostile ? (person.foe ?? this.me) : null;
+    if (person.side || FIGHTERS.has(type)) {
+      person.afraid = false;
+      if (this.isOfficer(person)) return this.officerEnemy(person, at);
+      const tired = type === "guardian" && (person.pickIn = (person.pickIn ?? 0) - dt) <= 0;
+      if (at && !tired && groups.isTarget(person, at)) return at;
+      const next = groups.target(person);
+      if (next && next !== at) person.pickIn = 8 + Math.floor(Math.random() * 13);
+      return next;
     }
-    if (person.side === BOARDERS && this.respawn <= 0) consider(this.player.pos, null);
-    return best;
-  }
-
-  /** LAi_group_Init, at every load: the groups' usual radii again. What quests made of the relations is kept (LoadDataRelations). */
-  private initGroups(): void {
-    const kept = [...this.groupRelations];
-    this.session.vm.entry("LAi_group_Init");
-    for (const [key, relation] of kept) this.groupRelations.set(key, relation);
-  }
-
-  private isOfficer(person: Person): boolean {
-    return person.side === CREW && person.sheet?.get("chr_ai.type").toLowerCase() === "officer";
-  }
-
-  /** AddTarget: they know of this enemy (null: the player) for so long. */
-  private alert(person: Person, enemy: Person | null, seconds: number): void {
-    person.aware ??= new Map();
-    person.aware.set(enemy, Math.max(seconds, person.aware.get(enemy) ?? 0));
+    const reach = TIMID[type];
+    if (!reach) return null;
+    const armed = type === "citizen" && this.hasBlade(person);
+    if (armed && at && groups.isTarget(person, at)) return at;
+    if ((this.frameIndex + person.phase) % 4) return at;
+    // Once afraid they are so until the enemy is a little farther off, or in a citizen's case has let them run.
+    const near = groups.nearEnemy(person, at && !armed ? reach.leave : reach.come, !at);
+    person.afraid = !armed;
+    return near;
   }
 
   /**
-   * CharactersGroups' watch for a quest's fighters and the monsters: an enemy in sight (the group's look radius, before
-   * them and with no wall between) or within hearing (through anything) is a target, and those of the group near enough
-   * to be told have it too. A fight begun with LAi_group_FightGroups hears and tells across the whole place.
+   * LAi_type_officer: with a foe they stay until it is lost, or it runs and the player is far. Without, and near the
+   * player, they take one of their own or of the player's enemies, if it is near them both.
    */
-  private watchForEnemies(person: Person, dt: number): void {
-    for (const [enemy, left] of person.aware ?? []) {
-      if (left - dt <= 0 || enemy?.dead) person.aware!.delete(enemy);
-      else person.aware!.set(enemy, left - dt);
+  private officerEnemy(person: Person, at: object | null): object | null {
+    const { groups, groupsWorld: world } = this;
+    const gap = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+    const { pos } = this.player;
+    const away = gap(person.pos, pos);
+    if (at && !world.dead(at) && groups.isEnemy(person, at)) {
+      if (gap(person.pos, world.pos(at)) <= FIGHT_REACH || away <= OFFICER_LEASH) return at;
+      return null;
     }
-    if ((this.frameIndex + person.phase) % 8 !== 0) return;
-    const group = person.sheet?.get("chr_ai.group") ?? "";
-    const { look, hear, say } = groupRadii(this.session.vm, group);
-    const found: (Person | null)[] = [];
-    const watch = (at: Vec3, enemy: Person | null) => {
-      const [dx, dy, dz] = [at.x - person.pos.x, at.y - person.pos.y, at.z - person.pos.z];
-      const distance = Math.hypot(dx, dy, dz);
-      const before = (Math.sin(person.yaw) * dx + Math.cos(person.yaw) * dz) / (Math.hypot(dx, dz) || 1) > VIEW_COS;
-      if (distance < hear || (distance < look && before && this.sees(person, at))) found.push(enemy);
-    };
-    for (const other of this.people) if (other.side && other.side !== person.side && !other.dead) watch(other.pos, other);
-    if (person.side === BOARDERS && this.respawn <= 0) watch(this.player.pos, null);
-    if (!found.length) return;
-    for (const mate of this.people) {
-      if (mate.dead || mate.side !== person.side) continue;
-      const near = Math.hypot(mate.pos.x - person.pos.x, mate.pos.y - person.pos.y, mate.pos.z - person.pos.z) < say;
-      if (mate !== person && (!near || (mate.sheet?.get("chr_ai.group") ?? "").toLowerCase() !== group.toLowerCase())) continue;
-      for (const enemy of found) this.alert(mate, enemy, REMEMBER_SECONDS);
+    if (away >= OFFICER_SEEK_RANGE) return null;
+    for (const next of [groups.target(person), groups.target(this.me)]) {
+      if (next && gap(world.pos(next), pos) < OFFICER_FIGHT_RANGE && gap(world.pos(next), person.pos) < OFFICER_FIGHT_RANGE) return next;
     }
+    return null;
+  }
+
+  /** LAi_group_Init, at every load. What was made of the groups since is kept over it (LoadDataRelations). */
+  private initGroups(): void {
+    this.groups.renew();
+    this.session.vm.entry("LAi_group_Init");
+  }
+
+  /** LocAi_Init, the first time ashore after the sea or the map: the player and the officers are whole again. */
+  private restoreAshore(): void {
+    const { vm } = this.session;
+    if (!this.boarding && toNumber(vm.globals.get("lai_restorestates") ?? 0)) {
+      this.fighter.hp = this.fighter.maxHp;
+      for (const sheet of this.officerSheets()) sheet.set("chr_ai.hp", sheet.get("chr_ai.hp_max"));
+    }
+    vm.globals.set("lai_restorestates", 0);
+  }
+
+  private isOfficer(person: Person): boolean {
+    return this.typeOf(person) === "officer" && this.groupsWorld.groupOf(person).toLowerCase() === "player";
   }
 
   /** An officer with no fight on hand, out of reach of the player: runs to them. True when that was all this frame. */
   private followPlayer(person: Person, dt: number): boolean {
     const { pos } = this.player;
     const distance = Math.hypot(pos.x - person.pos.x, pos.y - person.pos.y, pos.z - person.pos.z);
-    // a fight already begun goes on, and one is begun only near the player
-    if (person.foe && !person.foe.dead) {
-      const { foe } = person;
-      const chasing = Math.hypot(foe.pos.x - person.pos.x, foe.pos.y - person.pos.y, foe.pos.z - person.pos.z) > FIGHT_REACH;
-      if (!chasing || distance <= OFFICER_LEASH) return false;
-    }
     if (distance < OFFICER_SEEK_RANGE) return false;
     const { walker } = person;
     if (!walker) return false;
@@ -3951,28 +3984,30 @@ export class Game {
     return true;
   }
 
-  private updateBoarder(person: Person, dt: number): void {
-    // LAi_type_officer: an officer keeps with the player, and looks for someone to fight only while within 6 m of them
-    // (LAi_type_officer_CharacterUpdate), going after the one they found until it falls.
-    if (!this.boarding) this.watchForEnemies(person, dt);
-    if (this.isOfficer(person) && this.followPlayer(person, dt)) return;
-    const foe = this.pickFoe(person);
-    person.foe = foe?.person ?? null;
+  /** At a foe: after them, and at them. */
+  private fightEnemy(person: Person, enemy: object, dt: number): void {
+    const at = this.groupsWorld.pos(enemy);
+    // Height counts: someone a storey up is not within reach however near they are on the plan.
+    const distance = Math.hypot(at.x - person.pos.x, at.y - person.pos.y, at.z - person.pos.z);
     // For the side-by-side test: where each fighter is and whom she is after, every two seconds.
     person.traceAt = (person.traceAt ?? 0) - dt;
     if (person.traceAt <= 0 && person.sheet) {
       person.traceAt = 2;
-      sbsTrace(`fight: ${person.sheet.get("id")} side ${person.side} at ${person.pos.x.toFixed(1)},${person.pos.y.toFixed(1)},${person.pos.z.toFixed(1)} -> ${foe ? `${foe.person?.sheet?.get("id") ?? "the player"} ${foe.distance.toFixed(1)} m` : "no one"}`);
+      sbsTrace(`fight: ${person.sheet.get("id")} group ${person.sheet.get("chr_ai.group")} at ${person.pos.x.toFixed(1)},${person.pos.y.toFixed(1)},${person.pos.z.toFixed(1)} -> ${person.foe?.sheet?.get("id") ?? "the player"} ${distance.toFixed(1)} m`);
     }
-    if (foe) {
-      person.hostile = true;
-      this.fightPlayer(person, foe.distance, dt, foe.at);
+    person.hostile = true;
+    this.fightPlayer(person, distance, dt, at);
+  }
+
+  private updateBoarder(person: Person, dt: number): void {
+    const enemy = this.enemyFor(person, dt);
+    if (!enemy && this.isOfficer(person) && this.followPlayer(person, dt)) return;
+    person.foe = enemy && enemy !== this.me ? (enemy as Person) : null;
+    if (enemy) {
+      this.fightEnemy(person, enemy, dt);
       return;
     }
     if (person.hostile) this.calmDown(person);
-    // A quest's fight is over, and they go back to their lives; but not while there are enemies here they have yet to notice.
-    const enemies = (!this.boarding && person.side === BOARDERS) || this.people.some((p) => p.side && p.side !== person.side && !p.dead);
-    if (person.sheet && !enemies) person.side = 0;
     const { walker } = person;
     const animator = person.character.animator;
     if (person.acting) {
@@ -4185,7 +4220,6 @@ export class Game {
   private updateMap(dt: number): void {
     const { mapShip, input } = this;
     if (!mapShip) return;
-    this.alarm.update(dt);
     const before = { x: mapShip.x, z: mapShip.z, yaw: mapShip.yaw };
     const touching = this.landInBox(mapShip);
     mapShip.step(dt, { forward: input.forward, back: input.backward, left: input.left, right: input.right });
@@ -4600,7 +4634,7 @@ export class Game {
 
   /** New Game from the menu: the start of the game, with nothing remembered. */
   async newGame(): Promise<void> {
-    this.alarm.clear();
+    this.groups.forget();
     this.wounds.clear();
     this.stayed = 0;
     this.over = false;
@@ -4785,11 +4819,6 @@ export class Game {
       if (this.player.fighting !== on) this.toggleFight();
     },
     lockFight: (locked) => (this.fightLocked = locked),
-    groupRelation: (a, b, relation) => {
-      this.groupRelations.set(this.groupKey(a, b), relation);
-      this.groupsDirty = true;
-    },
-    groupsChanged: () => (this.groupsDirty = true),
     turn: (who, to) => {
       const person = this.people.find((p) => p.sheet === who);
       const spot = to instanceof Obj ? null : this.findLocator(to.group, to.locator);
@@ -4838,40 +4867,6 @@ export class Game {
     this.questDone(order.quest);
   }
 
-  private groupKey(a: string, b: string): string {
-    return [a.toLowerCase(), b.toLowerCase()].sort().join("|");
-  }
-
-  /**
-   * What LAi_grp_relations does for fights that quests start: anyone in a group that is an enemy of the player's fights
-   * by the same rules as a boarding party, and anyone in the player's own group fights with them.
-   */
-  private updateGroups(): void {
-    if (!this.groupsDirty || this.boarding) return;
-    this.groupsDirty = false;
-    const groupOf = (p: Person) => p.sheet?.get("chr_ai.group").toLowerCase() ?? "";
-    let enemies = false;
-    for (const person of this.people) {
-      if (!person.sheet || person.dead) continue;
-      const group = groupOf(person);
-      const enemy = !!group && group !== "player" && this.groupRelations.get(this.groupKey(group, "player")) === "enemy";
-      if (enemy) {
-        enemies = true;
-        if (person.side !== BOARDERS) {
-          person.side = BOARDERS;
-          person.hostile = true;
-          person.armed = true;
-        }
-      } else if (person.side === BOARDERS) {
-        person.side = 0;
-        this.calmDown(person);
-      }
-    }
-    for (const person of this.people) {
-      if (person.sheet && !person.dead && groupOf(person) === "player") person.side = enemies ? CREW : 0;
-    }
-  }
-
   /** LAi_CheckKillCharacter's side of a death: the group's quest, then EVENT_CHARACTER_DEAD, which runs QuestsCheck. */
   private personDied(person: Person): void {
     const { sheet } = person;
@@ -4880,7 +4875,6 @@ export class Game {
     sheet.set("chr_ai.hp", 0);
     person.syncedHp = 0;
     this.orders.delete(sheet);
-    this.groupsDirty = true;
     // LAi_ActorAttack's quest, and who it was for.
     for (const [who, order] of this.orders) {
       if (order.kind !== "attack" || order.to !== sheet) continue;
@@ -4979,7 +4973,6 @@ export class Game {
     if (!location || !mesh) return;
     const id = location.id.toLowerCase();
     const here = (def: PersonDef) => this.addressOf(def).location.toLowerCase() === id;
-    this.groupsDirty = true;
     const gone = new Set(this.loggedOff);
     this.loggedOff.clear();
     this.people = this.people.filter((person) => {
@@ -5108,7 +5101,6 @@ export class Game {
       characters: {},
       delays: dumpObj(vm.globals.get("lai_questdelays") as Obj),
       groupQuests: dumpObj((vm.globals.get("lai_grp_relations") as Obj).path("quests")!),
-      groupRadii: dumpObj((vm.globals.get("lai_grp_relations") as Obj).path("radii")!),
       tables: dumpTables(vm.globals),
       flags: Object.fromEntries(QUEST_FLAGS.filter((f) => vm.globals.has(f)).map((f) => [f, vm.globals.get(f) as number | string])),
       relations: vm.globals.get("nationsrelations") as number[],
@@ -5132,8 +5124,6 @@ export class Game {
     restoreObj(vm.globals.get("lai_questdelays") as Obj, saved.delays);
     const groupQuests = (vm.globals.get("lai_grp_relations") as Obj | undefined)?.path("quests", true);
     if (groupQuests) restoreObj(groupQuests, saved.groupQuests ?? {});
-    const groupRadii = (vm.globals.get("lai_grp_relations") as Obj | undefined)?.path("radii", true);
-    if (groupRadii && saved.groupRadii) restoreObj(groupRadii, saved.groupRadii);
     restoreTables(vm.globals, saved.tables ?? {});
     for (const [f, value] of Object.entries(saved.flags ?? {})) vm.globals.set(f, value);
     vm.globals.set("nationsrelations", saved.relations);
@@ -5433,7 +5423,6 @@ export class Game {
     this.syncAllHp();
     this.updateAbsentActors(dt);
     this.updateLocators();
-    this.updateGroups();
     if (this.castChanged) {
       this.castChanged = false;
       void this.recast().catch((e) => console.warn(e));
@@ -5442,7 +5431,8 @@ export class Game {
 
   /** Posted events and scripted journeys run everywhere, at sea and on the map too. */
   private updateEvents(dt: number): void {
-    this.session.vm.globals.set("lai_grp_playeralarm", this.alarm.level); // LAi_group_UpdateAlarm
+    // LAi_group_UpdateAlarm
+    this.session.vm.globals.set("lai_grp_playeralarm", this.groups.playerAlarm).set("lai_grp_alarmactive", this.groups.alarmActive ? 1 : 0);
     this.session.events?.update(dt);
     this.session.events?.run("LAi_QuestDelayProcess", [dt]);
     const trip = this.travel;
@@ -5539,12 +5529,11 @@ export class Game {
         shipAt: this.shipAt,
         hp: this.fighter.hp,
         maxHp: this.fighter.maxHp,
-        alarm: this.alarm.level,
+        groups: this.groups.save(),
         date: { year, month, day, hour, minute },
         wounds: [...wounds],
         orders: [...this.orders].map(([who, o]) => [this.session.characters.indexOf(who), packOrder(o, this.session.characters)]),
         places: this.people.flatMap((p): [number, number, number, number, number][] => (p.sheet && p.walker && !p.dead ? [[this.session.characters.indexOf(p.sheet), p.pos.x, p.pos.y, p.pos.z, p.yaw]] : [])),
-        groupRelations: [...this.groupRelations],
       },
       player: dumpObj(this.session.player),
       sheets,
@@ -5597,20 +5586,14 @@ export class Game {
     if (saved.mapSeen) await shops.restoreMapSeen(saved.mapSeen);
     shops.restoreBoxes(Object.fromEntries(Object.entries(saved.boxes ?? {}).map(([key, s]) => [key, (place: Obj) => restoreObj(place, s)])));
     this.shipAt = world.shipAt;
-    if (world.groupRelations) {
-      this.groupRelations.clear();
-      for (const [key, relation] of world.groupRelations) this.groupRelations.set(key, relation);
-      this.groupsDirty = true;
-    }
+    if (world.groups) {
+      this.groups.forget();
+      this.groups.load(world.groups);
+    } else for (const [key, relation] of world.groupRelations ?? []) this.groups.setRelation(...(key.split("|") as [string, string]), relation);
     Object.assign(this.mapDate, world.date);
     this.pushDate();
     this.fighter.hp = world.hp;
     this.fighter.maxHp = world.maxHp;
-    this.alarm.clear();
-    if (world.alarm > 0) {
-      this.alarm.raise();
-      this.alarm.level = world.alarm;
-    }
     this.people = []; // the people on screen are about to go, and must not write their wounds back
     this.wounds.clear();
     for (const [i, hp] of world.wounds) if (this.peopleDefs[i]) this.wounds.set(this.peopleDefs[i], hp);
@@ -5736,7 +5719,7 @@ export class Game {
   }
 
   /** LAi_afraid.c: stand and cower, or run for another point when someone comes close. */
-  private cower(person: Person, distance: number, dt: number): void {
+  private cower(person: Person, distance: number, dt: number, from: Vec3 = this.player.pos, canMove = true): void {
     const { walker, character } = person;
     const animator = character.animator;
     if (person.acting) {
@@ -5750,13 +5733,13 @@ export class Game {
       animator.play("run");
       return;
     }
-    if (distance < AFRAID_RUN_DISTANCE && person.gotos.length) {
+    if (canMove && distance < AFRAID_RUN_DISTANCE && person.gotos.length) {
       const far = [...person.gotos].sort(
-        (a, b) => Math.hypot(b.x - this.player.pos.x, b.z - this.player.pos.z) - Math.hypot(a.x - this.player.pos.x, a.z - this.player.pos.z),
+        (a, b) => Math.hypot(b.x - from.x, b.z - from.z) - Math.hypot(a.x - from.x, a.z - from.z),
       );
       if (walker.goTo(far[Math.floor(Math.random() * Math.min(4, far.length))], RUN_SPEED)) return;
     }
-    walker.faceToward(this.player.pos, dt);
+    walker.faceToward(from, dt);
     person.yaw = walker.yaw;
     animator.play(animator.has("afraid") ? "afraid" : person.idle);
   }
@@ -5870,13 +5853,18 @@ export class Game {
     this.sound.play("pistol_shot", person.pos);
     const range = Math.hypot(person.pos.x - pos.x, person.pos.z - pos.z);
     if (this.respawn > 0 || range > GUN_RANGE || !this.sees(person)) return;
+    this.groups.attack(person, this.me);
     const hit = gunHit(person.fighter, this.fighter, Math.max(0, 1 - range / GUN_RANGE));
     if (hit.damage > 0) this.playerHit(false, hit.killed);
   }
 
   /** The walls between two pairs of eyes, as CharacterVisibleCheck looks. */
   private sees(person: Person, pos: Vec3 = this.player.pos): boolean {
-    const eye = new THREE.Vector3(person.pos.x, person.pos.y + EYE_HEIGHT, person.pos.z);
+    return this.clearBetween(person.pos, pos);
+  }
+
+  private clearBetween(from: Vec3, pos: Vec3): boolean {
+    const eye = new THREE.Vector3(from.x, from.y + EYE_HEIGHT, from.z);
     const to = new THREE.Vector3(pos.x, pos.y + EYE_HEIGHT, pos.z).sub(eye);
     const distance = to.length();
     if (distance < 0.01) return true;
@@ -5996,6 +5984,7 @@ export class Game {
     if (!this.restoring) {
       this.clearFantoms();
       this.initGroups();
+      this.restoreAshore();
     }
     this.placeOfficers(def);
     this.placeFollowers(def);
@@ -6040,9 +6029,9 @@ export class Game {
     }
   }
 
-  /** Sound_OnAlarm: battle music while anyone is fighting the player. */
+  /** Sound_OnAlarm: battle music while a group here is out for the player. */
   private updateAlarm(): void {
-    const alarmed = this.people.some((p) => p.hostile && p.armed && !p.dead);
+    const alarmed = this.groups.alarmActive;
     if (alarmed === this.alarmed) return;
     this.alarmed = alarmed;
     this.sound.setMusic(alarmed ? "music_bitva" : this.peacefulMusic);
@@ -6283,7 +6272,6 @@ export class Game {
     for (const person of mine) this.bindPerson(person);
     await this.loginFantoms(def);
     await this.loadLeftBehind(def);
-    this.groupsDirty = true;
   }
 
   /**
@@ -6422,7 +6410,7 @@ export class Game {
           gotos,
           idle,
           fighter,
-          armed: !!person.blade,
+          armed: !!blade,
           gunCarried: !!gun,
           hostile: false,
           dead: false,
@@ -6580,7 +6568,6 @@ export class Game {
       if (!body || this.location !== location) return;
       this.people.push(body);
       this.bindPerson(body);
-      this.groupsDirty = true;
     }).catch((e) => console.warn(e));
     return true;
   }
@@ -6726,10 +6713,10 @@ export class Game {
       }
     }
     // LAi_CanNearEnemy: nobody talks to an enemy, and LAi_LoadLocation sets dialogDisable on a deck.
-    if (this.nearbyDoor || this.alarm.active) return;
+    if (this.nearbyDoor) return;
     best = REACH * REACH;
     for (const person of this.people) {
-      if (person.dead || person.hostile || this.boarding || !this.canTalkTo(person)) continue;
+      if (person.dead || person.hostile || this.boarding || !this.canTalkTo(person) || this.shunsTalk(person)) continue;
       const d = (person.pos.x - pos.x) ** 2 + (person.pos.z - pos.z) ** 2;
       if (d < best && Math.abs(person.pos.y - pos.y) < 2) {
         best = d;
@@ -7236,23 +7223,21 @@ export class Game {
         person.hostile = true;
         person.armed = true;
       }
-      if (!person.dead && !person.side) {
-        if (order?.kind === "attack") {
-          // Sent by a quest, so nobody's alarm has to agree.
-        } else if (this.alarm.active && this.respawn <= 0) {
-          this.notice(person, distance);
-          // AddEnemyTarget: a guard with the player in sight keeps the alarm at full. Run, and it fades.
-          if (person.hostile && person.armed && distance < LOOK_RADIUS) this.alarm.raise();
-        } else if (person.hostile) {
-          this.calmDown(person);
-        }
-      }
+      // An actor has only the orders a quest gives, and a boarder's fight is updateBoarder's.
+      const enemy = person.dead || person.side || order?.kind === "attack" ? null : this.enemyFor(person, dt);
+      if (enemy) {
+        person.foe = enemy === this.me ? null : (enemy as Person);
+        person.hostile = true;
+      } else if (person.hostile && !person.dead && !person.side && order?.kind !== "attack") this.calmDown(person);
       if (person.dead) {
         // Lies where it fell; the clip holds its last frame.
-      } else if (person.side && !(person.side === CREW && order && order.kind !== "stand" && order.kind !== "attack")) {
-        // (An officer a quest has given an errand, LAi_SetActorType and then a walk or a talk, is on that errand, not
-        // keeping to the player's side.)
+      } else if (person.side) {
         this.updateBoarder(person, dt);
+      } else if (enemy) {
+        if (person.afraid) {
+          const at = this.groupsWorld.pos(enemy);
+          this.cower(person, Math.hypot(at.x - person.pos.x, at.z - person.pos.z), dt, at, this.typeOf(person) === "citizen");
+        } else this.fightEnemy(person, enemy, dt);
       } else if (person === this.speaker && !person.hostile) {
         if (walker && !isLying(person)) {
           walker.faceToward(pos, dt);
@@ -7276,9 +7261,8 @@ export class Game {
         person.armed = true;
         this.fightPlayer(person, Math.hypot(foe.pos.x - person.pos.x, foe.pos.y - person.pos.y, foe.pos.z - person.pos.z), dt, foe.pos);
       } else if (person.hostile) {
-        person.foe = null; // the player is the one fought here (a quest's fight between two others is over or never was)
-        if (person.armed) this.fightPlayer(person, distance, dt);
-        else this.cower(person, distance, dt);
+        person.foe = null; // LAi_ActorAttack at the player, or at one who is gone
+        this.fightPlayer(person, distance, dt);
       } else if (person.acting) {
         if (character.animator.finished) person.acting = false;
       } else if (walker) {
@@ -7490,7 +7474,7 @@ export class Game {
     if (this.commands.open && (this.commandsAtSea ? !this.helm : !this.mesh || !!this.helm)) this.commands.close();
     if (this.mesh && !this.loading) {
       this.stayed += dt;
-      this.alarm.update(dt);
+      this.groups.update(dt);
       this.bobMooredShip();
       if (this.respawn > 0 || this.status.dialog || ui?.open) Object.assign(this.input, emptyInput());
       else this.updatePlayerOrder(dt);

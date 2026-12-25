@@ -99,7 +99,7 @@ const later = await page.evaluate(() => {
   let more = 0, before = w.kinds().filter((k: string) => k === "blast_inv").length;
   for (let i = 0; i < 40; i++) { w.potc.frame(0.05); const n = w.kinds().filter((k: string) => k === "blast_inv").length; if (n > before) more++; before = n; }
   w.run(12);
-  return { more, exploding: w.potc.exploding.size, left: w.potc.particles.systems.length };
+  return { more, exploding: w.potc.exploding.size, left: w.kinds().filter((k: string) => !k.startsWith("seafoam")).length };
 });
 check("smaller ones follow until she is under, and it all clears", later.more > 0 && later.exploding === 0 && later.left === 0, later);
 
@@ -132,6 +132,42 @@ const taken = await page.evaluate(() => {
 });
 check("riding the swell", taken.afloat.mesh && Math.abs(taken.afloat.y - taken.afloat.swell) < 0.5, taken.afloat);
 check("sailing over them puts the rum in the hold and says so", taken.after > taken.before && taken.gone && taken.log.some((l: string) => /You've got \d+ cwt of Rum/i.test(l)), taken);
+
+// The bow's spray, in fair weather and in a storm.
+const fair = await page.evaluate(() => {
+  const w = window as any;
+  const g = w.potc;
+  g.helm.speed = 14;
+  g.seaYaw = 2.4;
+  w.run(2);
+  const own = [...g.sprays.keys()].indexOf(g.shipModel);
+  const mine = w.kinds().filter((k: string) => k.startsWith("seafoam")).sort();
+  const system = g.particles.systems.find((s: any) => s.preset === w.presets.seafoam);
+  return { own, mine, out: system.particles.length, off: Math.hypot(system.x - g.helm.x, system.z - g.helm.z), length: g.shipModel.length };
+});
+check("two puffs of spray at the bow in fair weather", fair.mine.length === 2 && fair.mine.join() === "seafoam,seafoam2", fair);
+check("drops out all the time, at the stem", fair.out >= 6 && fair.off > fair.length * 0.2 && fair.off < fair.length * 0.9, fair);
+await page.waitForTimeout(100);
+await page.screenshot({ path: `${out}/bow-spray.png` });
+const storm = await page.evaluate(async () => {
+  const w = window as any;
+  const g = w.potc;
+  await g.enterSea("", "", undefined, [], true);
+  g.helm.speed = 10;
+  const played: string[] = [];
+  const play = g.sound.play.bind(g.sound);
+  g.sound.play = (name: string, ...rest: any[]) => { played.push(name); play(name, ...rest); };
+  let most = 0, plunges = 0;
+  const front = () => g.particles.systems.find((s: any) => s.preset === w.presets.seafoam_front);
+  for (let i = 0; i < 400; i++) { g.frame(0.05); g.flagship.hp = g.flagship.type.hp; if (!front().paused) plunges++; most = Math.max(most, front().particles.length); }
+  for (let i = 0; i < 400 && front().particles.length < 20; i++) g.frame(0.05);
+  g.seaYaw = 2.4;
+  g.frame(0.01);
+  return { most, plunges, bow: played.filter((n) => n === "ship_bow").length };
+});
+check("in a storm the bow throws up spray as it goes under, and is heard", storm.most > 10 && storm.plunges > 10 && storm.plunges < 390 && storm.bow > 1, storm);
+await page.waitForTimeout(100);
+await page.screenshot({ path: `${out}/bow-spray-storm.png` });
 
 console.log("errors", errors.slice(0, 5));
 await browser.close();

@@ -24,6 +24,8 @@ export interface Look {
   inverse?: boolean;
   /** ParticlesFire: added to what is behind it. */
   additive?: boolean;
+  /** Hidden by the sea too, not only by what stands in it: spray that starts below the surface. */
+  underSea?: boolean;
   /** frames_u: pictures side by side, one of which is drawn for each particle. */
   frames?: number;
 }
@@ -34,6 +36,8 @@ export interface Preset extends Look {
   count: number;
   /** emissiontime and emitter_initime. */
   every: number;
+  /** emissiontime_rand. */
+  everyRandom?: number;
   delay: number;
   life: number;
   speed: number;
@@ -44,6 +48,10 @@ export interface Preset extends Look {
   gravity?: number;
   directionDeviation: number;
   randomDirection?: boolean;
+  /** emit_radius: how wide the place is they start from. */
+  radius?: number;
+  /** spin, in radians a millisecond. */
+  turning?: number;
   spinDeviation: number;
   /** nonstopemit: a particle that has died goes round again. */
   nonstop?: boolean;
@@ -71,7 +79,30 @@ const FORT_SMOKE: Preset = {
   spin: [[1, 0], [0.1, 8000]],
 };
 
+/** seafoam.dll's, from RESOURCE/INI/particles.ini: the puffs either side of the stem. Its loader does read emit_radius. */
+const SEAFOAM: Preset = {
+  texture: "water1.tga", underSea: true, chaos: 0, count: 20, every: 50, everyRandom: 10, delay: 0, life: 700,
+  speed: 0.0135, speedDeviation: 0.01, weight: 0.00047, gravity: 1, directionDeviation: 0.6, radius: 0.5,
+  turning: -0.015, spinDeviation: 0, nonstop: true,
+  alpha: [[0, 0], [0.45, 100], [0.3, 500], [0, 700]],
+  size: [[2, 0], [1, 4000]],
+  pace: [[0.05, 0], [0.001, 7000]],
+  spin: [[0.1, 0], [0, 5000]],
+};
+
 export const PRESETS = {
+  seafoam: SEAFOAM,
+  seafoam2: { ...SEAFOAM, radius: 0.25, directionDeviation: 0.5, turning: 0.015 },
+  /** In a storm, as the bow goes under. */
+  seafoam_front: {
+    texture: "sparcle2.tga", underSea: true, chaos: 0, count: 70, every: 25, delay: 0, life: 1500,
+    speed: 0.2, speedDeviation: 0, weight: 0.1, weightDeviation: 0.02, gravity: 0.04, directionDeviation: 0.9, radius: 0.7,
+    turning: 0.005, spinDeviation: 0, nonstop: true,
+    alpha: [[0, 0], [1, 50], [0.8, 900], [0, 1500]],
+    size: [[4.5, 0], [60, 10000]],
+    pace: [[0.05, 0], [0.04, 1000], [0.01, 1300], [0, 1500]],
+    spin: [[-0.1, 0], [0, 5000]],
+  },
   cancloud: {
     texture: "smoke9.tga", count: 4, every: 10, delay: 100, life: 4000, speed: 0.09, speedDeviation: 0.1,
     weight: -0.00025, weightDeviation: 0.0005, gravity: 1, directionDeviation: 0.1, spinDeviation: 0.0025,
@@ -200,16 +231,19 @@ export class ParticleSystem {
   private clock: number;
   private delay: number;
   private stopped = false;
+  private wait: number;
+  /** Off for a while: what is out goes on. */
+  paused = false;
 
   constructor(
     readonly preset: Preset,
     public x: number,
     public y: number,
     public z: number,
-    private readonly direction: { x: number; y: number; z: number } = { x: 0, y: 1, z: 0 },
+    public direction: { x: number; y: number; z: number } = { x: 0, y: 1, z: 0 },
     private readonly random: () => number = Math.random,
   ) {
-    this.clock = preset.every;
+    this.clock = this.wait = preset.every;
     this.delay = preset.delay;
   }
 
@@ -243,8 +277,9 @@ export class ParticleSystem {
     }
     this.clock += ms;
     const left = preset.nonstop ? particles.length < preset.count : this.emitted < preset.count;
-    if (!this.stopped && left && this.clock >= preset.every) {
+    if (!this.stopped && !this.paused && left && this.clock >= this.wait) {
       this.clock = 0;
+      this.wait = preset.every + this.random() * (preset.everyRandom ?? 0);
       this.emitted++;
       particles.push(this.emit());
     }
@@ -265,14 +300,15 @@ export class ParticleSystem {
       ? [spread(), spread(), spread()]
       : [direction.x + spread() * deviation, direction.y + spread() * deviation, direction.z + spread() * deviation];
     const length = Math.hypot(x, y, z) || 1;
+    const radius = preset.radius ?? 0;
     return {
       age: 0,
-      x: this.x, y: this.y, z: this.z,
+      x: this.x + spread() * radius, y: this.y + spread() * radius, z: this.z + spread() * radius,
       dx: x / length, dy: y / length, dz: z / length,
       cx: spread() * chaos, cy: spread() * chaos, cz: spread() * chaos,
       speed: preset.speed + spread() * preset.speedDeviation,
       weight: (preset.weight ?? 0) + spread() * (preset.weightDeviation ?? 0),
-      spin: spread() * preset.spinDeviation,
+      spin: (preset.turning ?? 0) + spread() * preset.spinDeviation,
       angle: 0, size: 0, alpha: 0, pace: 0, turn: 0,
       frame: preset.frames ? Math.floor(this.random() * preset.frames) : 0,
     };
@@ -320,7 +356,7 @@ class Batch {
   private readonly look = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY * 4), 4).setUsage(THREE.DynamicDrawUsage);
   private count = 0;
 
-  constructor({ texture, inverse = false, additive = false, frames = 1, grey = false }: Look, depth: AfterSeaDepth) {
+  constructor({ texture, inverse = false, additive = false, frames = 1, grey = false, underSea = false }: Look, depth: AfterSeaDepth) {
     const quad = new THREE.PlaneGeometry(1, 1);
     const geometry = new THREE.InstancedBufferGeometry();
     geometry.setIndex(quad.getIndex());
@@ -336,7 +372,7 @@ class Batch {
       transparent: true,
       blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
       depthWrite: false,
-      depthTest: false, // the shader hides them behind the world, as the other after-sea effects
+      depthTest: underSea, // the shader hides them behind the world, as the other after-sea effects
       side: THREE.DoubleSide,
     });
     this.mesh = new THREE.Mesh(geometry, material);
@@ -377,7 +413,7 @@ export class SeaParticles {
   }
 
   private batch(preset: Look): Batch {
-    const key = [preset.texture, !!preset.inverse, !!preset.additive, preset.frames ?? 1, !!preset.grey].join("/");
+    const key = [preset.texture, !!preset.inverse, !!preset.additive, preset.frames ?? 1, !!preset.grey, !!preset.underSea].join("/");
     let batch = this.batches.get(key);
     if (!batch) {
       batch = new Batch(preset, this.depth);

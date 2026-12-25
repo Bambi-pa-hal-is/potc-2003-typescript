@@ -1,11 +1,13 @@
 import * as THREE from "three";
+import type { ParticleSystem, PresetName } from "./particles";
 import { depthCheck } from "./splash";
 
 /**
  * seafoam.dll's SEAFOAM and TCarcass (storm-engine's sea_foam): foam pushed up along each side of the bow where the
  * hull meets the water. The hull is traced once, at five heights and thirteen places from the stem aft; each frame
  * the waterline is found at each place and a strip three points wide is laid along it, widening and fading aft, its
- * texture running back with the ship's speed. The particle sprays at the stem are not in.
+ * texture running back with the ship's speed. At the stem two puffs of spray come up all the time, and in a storm a
+ * third is thrown up as the bow goes under.
  */
 
 const TRACE_STEPS_Y = 5;
@@ -17,6 +19,57 @@ const WIDEN_K = 3;
 const U_SPEED_K = 24e-4;
 const V_SPEED_K = 10e-5;
 const START_FADE_SPEED = 5;
+/** Waterline rising up the stem, in metres a second, that throws up the storm's spray. */
+const PLUNGE = 0.0005 * 1000;
+
+type Place = { x: number; y: number; z: number };
+
+/** The particles of SEAFOAM's ship at 0x10002680. */
+export class BowSpray {
+  private readonly left: ParticleSystem;
+  private readonly right: ParticleSystem;
+  private readonly front: ParticleSystem | null;
+  private readonly at = new THREE.Vector3();
+  private last: number | null = null;
+  /** Whether the bow is throwing up spray now. */
+  plunging = false;
+
+  constructor(create: (name: PresetName, at: Place) => ParticleSystem, private readonly toLevel: () => THREE.Matrix4, storm: boolean) {
+    const start = { x: 0, y: -1000, z: 0 };
+    this.left = create("seafoam", start);
+    this.right = create("seafoam2", start);
+    this.front = storm ? create("seafoam_front", start) : null;
+    if (this.front) this.front.paused = true;
+  }
+
+  /** bow: the waterline at the stem, in the hull's frame; speed in metres a second. */
+  update(dt: number, bow: THREE.Vector3, speed: number): void {
+    const toLevel = this.toLevel();
+    const y = bow.y - (speed < START_FADE_SPEED ? 1 - speed / START_FADE_SPEED : 0);
+    const z = bow.z + speed * 0.25 + 0.1;
+    const put = (system: ParticleSystem, x: number) => {
+      this.at.set(x, y, z).applyMatrix4(toLevel);
+      system.x = this.at.x;
+      system.y = this.at.y;
+      system.z = this.at.z;
+    };
+    put(this.left, bow.x - 0.35);
+    put(this.right, bow.x + 0.35);
+    if (!this.front || dt <= 0) return;
+    this.plunging = this.last !== null && (y - this.last) / dt >= PLUNGE;
+    this.last = y;
+    this.front.paused = !this.plunging;
+    put(this.front, bow.x);
+    const m = toLevel.elements;
+    this.front.direction = { x: m[4] - m[8] * 0.15, y: m[5] - m[9] * 0.15, z: m[6] - m[10] * 0.15 };
+  }
+
+  stop(): void {
+    this.left.stop();
+    this.right.stop();
+    this.front?.stop();
+  }
+}
 
 const vertex = /* glsl */ `
   attribute float shade;
@@ -79,6 +132,8 @@ export class ShipFoam {
   private readonly box: THREE.Box3;
   private readonly local = new THREE.Vector3();
   private first = true;
+  /** The waterline at the stem, halfway between the sides, in the hull's frame. */
+  readonly bow = new THREE.Vector3();
 
   constructor(
     private readonly hull: THREE.Object3D,
@@ -201,6 +256,7 @@ export class ShipFoam {
     const ms = dt * 1000;
     const du = (ms * U_SPEED_K * speed) / size.z;
     const dv = ms * V_SPEED_K * speed;
+    this.bow.set(0, 0, 0);
     for (const side of this.sides) {
       // The waterline at each place aft: where the hull's points pass below the sea.
       const starts = side.hull.map((points) => {
@@ -226,6 +282,7 @@ export class ShipFoam {
         edge.y = there.applyMatrix4(inverse).y;
         return edge;
       });
+      this.bow.addScaledVector(starts[0], 0.5);
       const position = side.mesh.geometry.getAttribute("position") as THREE.BufferAttribute;
       const uv = side.mesh.geometry.getAttribute("uv") as THREE.BufferAttribute;
       const shade = side.mesh.geometry.getAttribute("shade") as THREE.BufferAttribute;

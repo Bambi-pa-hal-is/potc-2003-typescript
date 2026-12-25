@@ -123,3 +123,41 @@ describe("fish and the periscope", () => {
     expect(top).toBe(0);
   });
 });
+
+import * as THREE from "three";
+import { ParticleSystem, PRESETS, type PresetName } from "../src/engine/particles";
+import { BowSpray } from "../src/engine/seafoam";
+
+describe("the bow's spray, as seafoam.dll throws it up", () => {
+  const made = (storm: boolean) => {
+    const systems = new Map<PresetName, ParticleSystem>();
+    const spray = new BowSpray((name, at) => {
+      const system = new ParticleSystem(PRESETS[name], at.x, at.y, at.z);
+      systems.set(name, system);
+      return system;
+    }, () => new THREE.Matrix4(), storm);
+    return { systems, spray };
+  };
+
+  it("keeps a puff either side of the stem, lower when slow and further ahead when fast", () => {
+    const { systems, spray } = made(false);
+    spray.update(0.05, new THREE.Vector3(0, 1, 20), 0);
+    expect([systems.get("seafoam")!.x, systems.get("seafoam")!.y, systems.get("seafoam")!.z]).toEqual([-0.35, 0, 20.1]);
+    expect(systems.get("seafoam2")!.x).toBeCloseTo(0.35);
+    spray.update(0.05, new THREE.Vector3(0, 1, 20), 8);
+    expect(systems.get("seafoam")!.y).toBeCloseTo(1);
+    expect(systems.get("seafoam")!.z).toBeCloseTo(22.1);
+    expect(systems.has("seafoam_front")).toBe(false);
+  });
+
+  it("throws up more in a storm while the water climbs the stem faster than half a metre a second", () => {
+    const { systems, spray } = made(true);
+    const front = systems.get("seafoam_front")!;
+    spray.update(0.05, new THREE.Vector3(0, 0, 20), 6);
+    expect(front.paused).toBe(true);
+    spray.update(0.05, new THREE.Vector3(0, 0.03, 20), 6);
+    expect(front.paused).toBe(false);
+    spray.update(0.05, new THREE.Vector3(0, 0.05, 20), 6);
+    expect(front.paused).toBe(true);
+  });
+});

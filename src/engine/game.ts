@@ -31,7 +31,7 @@ import { MapCompass, MapCounter } from "./mapcounter";
 import { Splashes } from "./splash";
 import { Rain } from "./rain";
 import { AmbientCloudField, stormClouds, stormOpacity, STORM_CLOUD_HEIGHT, STORM_KILL_DISTANCE, type WdmCloud } from "./wdmcloud";
-import { ShipFoam } from "./seafoam";
+import { BowSpray, ShipFoam } from "./seafoam";
 import { GameLog } from "../ui/gamelog";
 import { WaterRings, type RingKind } from "./waterrings";
 import { ShipBlots, hullTriangles, rayToHull } from "./blots";
@@ -226,6 +226,8 @@ const LAND_VIEW_DISTANCE = 9000;
 const HULL_LENGTH = 11;
 const HULL_BEAM = 3;
 const STORM_LOCK_SECONDS = 60; // iStormLockSeconds
+/** How long ship_bow.wav is: it starts again when it has ended. */
+const SHIP_BOW_SECONDS = 1.43;
 /** The harbour limit does not apply out at sea, and storms use the waves' full height. */
 const OPEN_SEA_HEIGHT = 1000;
 /** A quarter of the original rain vertices per block keeps the browser draw cost down. */
@@ -520,6 +522,7 @@ export class Game {
   private readonly afterSeaViewport = { value: new THREE.Vector2(1, 1) };
   /** SEAFOAM: the foam up each side of each ship's bow. */
   private readonly foams = new Map<ShipModel, ShipFoam>();
+  private readonly sprays = new Map<ShipModel, { spray: BowSpray; toLevel: THREE.Matrix4; sound: number }>();
   /** Blot.dll: the marks balls leave on each ship's hull, and the hull points they were last weighed against. */
   private readonly blots = new Map<ShipModel, { blots: ShipBlots; hp: number }>();
   private blotTexture: THREE.Texture | null = null;
@@ -2282,6 +2285,8 @@ export class Game {
       if (afloat.has(model)) continue;
       foam.dispose();
       this.foams.delete(model);
+      this.sprays.get(model)?.spray.stop();
+      this.sprays.delete(model);
     }
     this.updateFlags(dt);
     this.updateCrews(dt);
@@ -2295,7 +2300,26 @@ export class Game {
       model.hull.updateMatrix();
       const toLevel = model.group.matrix.clone().multiply(model.hull.matrix);
       foam.update(dt, toLevel, sea, helm.speed * KNOTS_TO_METRES);
+      this.updateSpray(dt, model, foam, toLevel, helm.speed * KNOTS_TO_METRES);
     }
+  }
+
+  /** The puffs at the stem, and "ship_bow" over and over while a storm drives it under. */
+  private updateSpray(dt: number, model: ShipModel, foam: ShipFoam, toLevel: THREE.Matrix4, speed: number): void {
+    const { particles } = this;
+    if (!particles) return;
+    let entry = this.sprays.get(model);
+    if (!entry) {
+      const place = new THREE.Matrix4();
+      const spray = new BowSpray((name, at) => particles.create(name, at.x, at.y, at.z), () => place, this.stormy);
+      this.sprays.set(model, (entry = { spray, toLevel: place, sound: 0 }));
+    }
+    entry.toLevel.copy(toLevel);
+    entry.spray.update(dt, foam.bow, speed);
+    entry.sound -= dt;
+    if (!entry.spray.plunging || entry.sound > 0) return;
+    entry.sound = SHIP_BOW_SECONDS;
+    this.sound.play("ship_bow", new THREE.Vector3().copy(foam.bow).applyMatrix4(toLevel));
   }
 
   /** FLAG for every ship at sea, a sinking one's going down with her; the player's flies their nation's colours. */
@@ -6035,6 +6059,8 @@ export class Game {
     this.bladeTrails.clear();
     for (const foam of this.foams.values()) foam.dispose();
     this.foams.clear();
+    for (const { spray } of this.sprays.values()) spray.stop();
+    this.sprays.clear();
     for (const { blots } of this.blots.values()) blots.dispose();
     this.blots.clear();
     this.sinks = [];

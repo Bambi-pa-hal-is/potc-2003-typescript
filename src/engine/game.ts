@@ -17,7 +17,10 @@ import { BrowserStore, dumpObj, dumpTables, packOrder, QUEST_FLAGS, restoreObj, 
 import { ShipModel } from "./ship";
 import { Crew, SHIP_SAIL, SHIP_STORM, SHIP_WAR, ShipCrew } from "./shipcrew";
 import { FireEffects } from "./shipfire";
-import { PRESETS, SeaParticles, type ParticleSystem, type PresetName } from "./particles";
+import { PRESETS, type Look, SeaParticles, type ParticleSystem, type PresetName } from "./particles";
+import { BladeTrail } from "./bladetrail";
+import { BodySplash, Flies } from "./landanimals";
+import { planWildlife, Wildlife } from "./wildlife";
 import { dropCargo, goodDepth, PICKUP_CHECK_SECONDS, type FloatingGood } from "./seagoods";
 import { Battery, cannonDamage, FORT_ABORDAGE, FORT_NORMAL } from "./fort";
 import { Captain, type Shot, type Task, type Waters } from "./captain";
@@ -60,6 +63,9 @@ import { approach } from "./approach";
 import { CITIZEN_PACE, PATROL_PACE, Walker, partBodies } from "./walker";
 import { interiorAmbient, parseWeather, shadowSunDirection, sunDirection, type Weather } from "./weather";
 import { WalkMesh, type Vec3 } from "./walkmesh";
+
+const FIREFLY: Look = { texture: "LocEfx/firefly.tga", frames: 4, grey: true };
+const SPLASH_DROP: Look = { texture: "LocEfx/chrsplprt.tga" };
 
 THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
@@ -487,6 +493,11 @@ export class Game {
   /** Ship_Turn180's TmpPerks.Turn: what is left of the half turn. */
   private turnLeft = 0;
   /** BallSplash: where balls fall in. */
+  private wildlife: Wildlife | null = null;
+  private bodySplashes: { splash: BodySplash; drawn: { look: Look; sprites: BodySplash["sprites"] } }[] = [];
+  /** The player is over the sea in a jump or a fall. */
+  private aboveSea = false;
+  private readonly bladeTrails = new Map<Character, BladeTrail>();
   private splashes: Splashes | null = null;
   private splashesLoading = false;
   private shoreMap: ShoreMap | null = null;
@@ -2386,6 +2397,89 @@ export class Game {
       return mesh;
     });
     this.gulls = { flock, meshes };
+  }
+
+  /** LoadLocation: the eagle, lizards and rats of this kind of place in this weather, and flies round its street lamps. */
+  private async releaseWildlife(type: string): Promise<void> {
+    const { vm } = this.session;
+    const ask = (name: string) => {
+      try {
+        return toNumber(vm.call(name, []));
+      } catch {
+        return 0;
+      }
+    };
+    const plan = planWildlife(type, {
+      day: ask("IsDay") !== 0,
+      rain: ask("Whr_IsRain") !== 0,
+      storm: ask("Whr_IsStorm") !== 0 || this.stormy,
+      fog: ask("Whr_GetFogDensity"),
+      wind: ask("Whr_GetWindSpeed"),
+    });
+    const down = new THREE.Vector3(0, -1, 0);
+    const wildlife = new Wildlife(this.level, (at) => {
+      this.raycaster.set(new THREE.Vector3(at.x, at.y + 0.2, at.z), down);
+      this.raycaster.far = 0.4;
+      const hits = this.colliders.flatMap((c) => this.raycaster.intersectObject(c, false).map((h) => h.distance));
+      return (hits.length ? 0.2 - Math.min(...hits) : 0) + 0.05;
+    });
+    this.wildlife = wildlife;
+    if (this.mesh) await wildlife.release(plan, this.mesh, this.lighting);
+    const lamps = this.night ? NIGHT_LIGHTS : DAY_LIGHTS;
+    for (const l of this.locators) {
+      if (lamps[l.groupName.toLowerCase()] !== "lamp") continue;
+      const flies = new Flies(l.matrix[12], l.matrix[13], l.matrix[14]);
+      wildlife.flies.push(flies);
+      this.particles ??= this.seaParticles();
+      this.particles.others.add({ look: FIREFLY, sprites: flies.sprites });
+    }
+  }
+
+  /** "Splashes" from a character who drops into the sea (0x1000923b), once a fall. */
+  private updateBodySplash(dt: number): void {
+    const { player } = this;
+    const surface = player.water?.sample(player.pos.x, player.pos.z).y;
+    if (surface === undefined || (player.locomotion !== "air" && player.locomotion !== "swim")) this.aboveSea = false;
+    else if (player.pos.y > surface) this.aboveSea = player.locomotion === "air";
+    else if (this.aboveSea) {
+      this.aboveSea = false;
+      this.sound.play("jump_water", player.pos);
+      if (this.bodySplashes.length < 4) {
+        const splash = new BodySplash(player.pos.x, surface - 0.01, player.pos.z);
+        const drawn = { look: SPLASH_DROP, sprites: splash.sprites };
+        this.particles ??= this.seaParticles();
+        this.particles.others.add(drawn);
+        this.bodySplashes.push({ splash, drawn });
+      }
+    }
+    this.bodySplashes = this.bodySplashes.filter(({ splash, drawn }) => {
+      splash.update(dt);
+      if (splash.done) this.particles?.others.delete(drawn);
+      return !splash.done;
+    });
+  }
+
+  /** The streak behind every swung blade: Location.dll starts it with the attack and ends it 0.3 s before the clip does. */
+  private updateBladeTrails(dt: number): void {
+    const armed = new Set<Character>();
+    if (this.character && this.bladeDrawn) armed.add(this.character);
+    for (const p of this.people) if (p.bladeOut && !p.dead) armed.add(p.character);
+    for (const [who, trail] of this.bladeTrails) {
+      if (armed.has(who)) continue;
+      trail.dispose();
+      this.bladeTrails.delete(who);
+    }
+    for (const who of armed) {
+      const edge = who.bladeEdge();
+      if (!edge) continue;
+      let trail = this.bladeTrails.get(who);
+      if (!trail) {
+        trail = new BladeTrail();
+        this.bladeTrails.set(who, trail);
+        this.world.add(trail.mesh);
+      }
+      trail.update(dt, edge[0], edge[1], /^attack/i.test(who.animator.actionName) && who.animator.remaining > 0.3);
+    }
   }
 
   /** TSeagulls::Execute and Realize. */
@@ -5684,6 +5778,7 @@ export class Game {
     if (gullSpots.length && sky) await this.releaseGulls(gullSpots);
     // CreateAnimals: butterflies in the jungle, on the same days the gulls fly.
     if (storyLocation(this.session, def.id)?.get("type") === "jungle" && this.fairWeather()) await this.releaseButterflies();
+    await this.releaseWildlife(storyLocation(this.session, def.id)?.get("type") ?? "");
     await this.spawnPeople(def);
 
     const spot = this.findLocator(group, name) ?? this.findLocator("reload", def.reloads[0]?.name ?? "");
@@ -5825,6 +5920,11 @@ export class Game {
     this.ambientClouds = null;
     this.fadingItems = [];
     this.butterflies = null;
+    this.wildlife?.dispose();
+    this.wildlife = null;
+    this.bodySplashes = [];
+    for (const trail of this.bladeTrails.values()) trail.dispose();
+    this.bladeTrails.clear();
     for (const foam of this.foams.values()) foam.dispose();
     this.foams.clear();
     for (const { blots } of this.blots.values()) blots.dispose();
@@ -7075,7 +7175,7 @@ export class Game {
       this.afterSeaViewport.value.set(target.width, target.height);
       if (this.afterSeaWorld.children.length || this.rain?.group.parent === this.afterSea) renderer.render(this.afterSea, camera);
       renderer.autoClear = true;
-    } else if (this.particles?.systems.length) {
+    } else if (this.particles?.systems.length || this.particles?.others.size) {
       // A place without the sea: its fires and candles, and a quest's smoke, are all there is to add.
       renderer.autoClear = false;
       this.afterSeaDepth.value = target.depthTexture;
@@ -7116,7 +7216,12 @@ export class Game {
     if (!this.loading) {
       this.updateGulls(dt);
       this.updateButterflies(dt);
-      if (!this.helm) this.particles?.update(dt);
+      if (!this.helm) {
+        const eye = this.camera.position;
+        this.wildlife?.update(dt, this.player.pos, { x: eye.x, y: eye.y, z: -eye.z });
+        this.updateBodySplash(dt);
+        this.particles?.update(dt);
+      }
       this.rain?.update(dt, this.camera.position);
       this.updateLightning(dt);
       const waves = this.sea?.waves;
@@ -7166,6 +7271,7 @@ export class Game {
       this.updateAnimation(dt);
       if (seated && this.character?.animator.has("Sit_Look_Around")) this.character.animator.play("Sit_Look_Around");
       this.updatePeople(dt);
+      this.updateBladeTrails(dt);
       this.spreadCrowd(dt);
       this.updateCamera(dt);
       this.updateLights(dt);

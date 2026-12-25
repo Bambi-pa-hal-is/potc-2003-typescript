@@ -15,14 +15,20 @@ import { depthCheck } from "./splash";
  */
 type Keys = [number, number][];
 
-export interface Preset {
+/** How a batch of sprites is drawn. */
+export interface Look {
   texture: string;
+  /** LocFly: the picture gives only the shape, and the colour is as grey as the sprite is faint. */
+  grey?: boolean;
   /** Particles_Inv: the picture's colours the other way round, which makes dark smoke. */
   inverse?: boolean;
   /** ParticlesFire: added to what is behind it. */
   additive?: boolean;
   /** frames_u: pictures side by side, one of which is drawn for each particle. */
   frames?: number;
+}
+
+export interface Preset extends Look {
   /** chaosval, where the file sets it. */
   chaos?: number;
   count: number;
@@ -290,7 +296,7 @@ const vertex = /* glsl */ `
   }
 `;
 
-const fragment = (inverse: boolean) => /* glsl */ `
+const fragment = (inverse: boolean, grey: boolean) => /* glsl */ `
   ${depthCheck}
   uniform sampler2D map;
   varying vec2 vUv;
@@ -298,11 +304,14 @@ const fragment = (inverse: boolean) => /* glsl */ `
   void main() {
     hideBehindWorld();
     vec4 t = texture2D(map, vUv);
-    gl_FragColor = vec4(${inverse ? "vec3(1.0) - t.rgb" : "t.rgb"}, t.a * vAlpha);
+    gl_FragColor = vec4(${grey ? "vec3(vAlpha)" : inverse ? "vec3(1.0) - t.rgb" : "t.rgb"}, t.a * vAlpha);
   }
 `;
 
 const CAPACITY = 4000;
+
+/** One picture to draw, wherever it comes from. */
+export type Sprite = Pick<Particle, "x" | "y" | "z" | "size" | "angle" | "alpha" | "frame">;
 
 /** Every system of one picture and blend, drawn in one call: a fleet's broadsides are hundreds of puffs. */
 class Batch {
@@ -311,7 +320,7 @@ class Batch {
   private readonly look = new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY * 4), 4).setUsage(THREE.DynamicDrawUsage);
   private count = 0;
 
-  constructor({ texture, inverse = false, additive = false, frames = 1 }: Preset, depth: AfterSeaDepth) {
+  constructor({ texture, inverse = false, additive = false, frames = 1, grey = false }: Look, depth: AfterSeaDepth) {
     const quad = new THREE.PlaneGeometry(1, 1);
     const geometry = new THREE.InstancedBufferGeometry();
     geometry.setIndex(quad.getIndex());
@@ -322,7 +331,7 @@ class Batch {
     geometry.instanceCount = 0;
     const material = new THREE.ShaderMaterial({
       vertexShader: vertex,
-      fragmentShader: fragment(inverse),
+      fragmentShader: fragment(inverse, grey),
       uniforms: { map: { value: null }, frames: { value: frames }, sceneDepth: depth.sceneDepth, viewport: depth.viewport },
       transparent: true,
       blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
@@ -342,7 +351,7 @@ class Batch {
     this.count = 0;
   }
 
-  add(p: Particle): void {
+  add(p: Sprite): void {
     if (this.count >= CAPACITY) return;
     this.place.setXYZ(this.count, p.x, p.y, p.z);
     this.look.setXYZW(this.count, p.size, p.angle, p.alpha, p.frame);
@@ -359,14 +368,16 @@ class Batch {
 
 export class SeaParticles {
   readonly systems: ParticleSystem[] = [];
+  /** Sprites that something else moves, drawn with the rest. */
+  readonly others = new Set<{ look: Look; sprites: Sprite[] }>();
   private readonly batches = new Map<string, Batch>();
 
   constructor(private readonly parent: THREE.Object3D, private readonly depth: AfterSeaDepth) {
     for (const preset of Object.values(PRESETS)) this.batch(preset); // so that the first shot has its picture ready
   }
 
-  private batch(preset: Preset): Batch {
-    const key = [preset.texture, !!preset.inverse, !!preset.additive, preset.frames ?? 1].join("/");
+  private batch(preset: Look): Batch {
+    const key = [preset.texture, !!preset.inverse, !!preset.additive, preset.frames ?? 1, !!preset.grey].join("/");
     let batch = this.batches.get(key);
     if (!batch) {
       batch = new Batch(preset, this.depth);
@@ -394,6 +405,10 @@ export class SeaParticles {
       const batch = this.batch(system.preset);
       for (const p of system.particles) batch.add(p);
     }
+    for (const { look, sprites } of this.others) {
+      const batch = this.batch(look);
+      for (const p of sprites) batch.add(p);
+    }
     for (const batch of this.batches.values()) batch.end();
   }
 
@@ -404,6 +419,7 @@ export class SeaParticles {
       mesh.material.dispose();
     }
     this.batches.clear();
+    this.others.clear();
     this.systems.length = 0;
   }
 }

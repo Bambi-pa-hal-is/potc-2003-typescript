@@ -99,7 +99,11 @@ export class WalkMesh {
   /** The middle of the walkable triangle nearest this point: a place to stand for someone whose spot is inside furniture. */
   nearestPoint(pos: Vec3): Vec3 {
     const { node } = this.findNearest(pos);
-    if (node < 0) return { ...pos };
+    return node < 0 ? { ...pos } : this.centre(node);
+  }
+
+  /** The middle of a triangle. */
+  centre(node: number): Vec3 {
     const p = this.ptc;
     let x = 0;
     let y = 0;

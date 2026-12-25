@@ -43,7 +43,13 @@ function loadWeapon(item: string, lighting: Lighting): Promise<THREE.Group | nul
   const key = item.toLowerCase();
   let hit = weapons.get(key);
   if (!hit) {
-    hit = loadStaticModel(`RESOURCE/MODELS/Ammo/${item}`, "", "Ammo", lighting, "ammo").then((m) => m?.group ?? null);
+    hit = loadStaticModel(`RESOURCE/MODELS/Ammo/${item}`, "", "Ammo", lighting, "ammo").then((m) => {
+      if (!m) return null;
+      const point = (name: string) => m.gm.labels.find((l) => l.name.toLowerCase() === name)?.matrix.slice(12, 15);
+      const [start, end] = [point("start"), point("end")];
+      if (start && end) m.group.userData.edge = [...start, ...end]; // blade.dll's two ends of the edge
+      return m.group;
+    });
     weapons.set(key, hit);
   }
   return hit;
@@ -80,11 +86,11 @@ export class Character {
     const [gm, clips] = await Promise.all([loadGm(model, folder), loadAnimation(animation)]);
     if (!gm || !clips) return null;
     const character = new Character(gm, new Animator(clips.an, clips.ani));
-    await character.build(lighting);
+    await character.build(lighting, folder);
     return character;
   }
 
-  private async build(lighting: Lighting): Promise<void> {
+  private async build(lighting: Lighting, folder: string): Promise<void> {
     const { gm } = this;
     for (let v = 0; v < gm.vertexBuffers.length; v++) {
       const vb = gm.vertexBuffers[v];
@@ -124,7 +130,7 @@ export class Character {
           indices[out++] = gm.indices[i] + o.vertexStart;
         }
         geometry.addGroup(start, out - start, materials.length);
-        materials.push(await makeMaterial(gm, o.material, "Characters", "lit", false, lighting));
+        materials.push(await makeMaterial(gm, o.material, folder, "lit", false, lighting));
       }
       geometry.setIndex(new THREE.BufferAttribute(indices, 1));
       const mesh = new THREE.Mesh(geometry, materials);
@@ -208,6 +214,16 @@ export class Character {
   setVisible(body: boolean, weapons: boolean): void {
     for (const mesh of this.body) mesh.visible = body;
     for (const a of this.attachments.values()) a.object.visible = weapons && !!a.label;
+  }
+
+  /** Both ends of the drawn blade's edge, where the character stands. */
+  bladeEdge(): [THREE.Vector3, THREE.Vector3] | null {
+    const blade = this.attachments.get("blade");
+    const edge = blade?.object.userData.edge as number[] | undefined;
+    if (!blade?.label || !edge) return null;
+    this.group.updateMatrix();
+    const place = (i: number) => new THREE.Vector3(edge[i], edge[i + 1], edge[i + 2]).applyMatrix4(blade.object.matrix).applyMatrix4(this.group.matrix);
+    return [place(0), place(3)];
   }
 
   private placeAttachments(): void {

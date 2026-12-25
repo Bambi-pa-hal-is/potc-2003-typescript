@@ -522,6 +522,8 @@ play("hitman", async (p) => {
   await paid(3000, "geffrey");
   await p.go("Hit_house1");
   const met = await p.spokenTo(20, []); // and Bucho's word straight after
+  // Until he has had it he cannot be hurt, and at times he is a moment late with it.
+  if (!met?.went.includes("exit_kill")) await p.spokenTo(20, []);
   await p.wait(1);
   const guard = await p.fell("Bucho");
   const plea = await p.spokenTo(20, ["exit_kill"]);

@@ -43,6 +43,7 @@ const steps: Step[] = [
   { name: "The sea abilities", command: "npx tsx tools/sea-abilities-test.ts shots --show", browser: true },
   { name: "Smoke, explosions and cargo", command: "npx tsx tools/sea-effects-test.ts shots --show", browser: true },
   { name: "Fires, candles and smoke on land", command: "npx tsx tools/land-effects-test.ts shots --show", browser: true },
+  { name: "Lizards, rats, flies, splashes and blade streaks", command: "npx tsx tools/land-animals-test.ts shots --show", browser: true },
   { name: "The sails", command: "npx tsx tools/sails-test.ts shots --show", browser: true },
   { name: "Rain stays outdoors", command: "npx tsx tools/rain-test.ts --show", browser: true },
   { name: "The command menus", command: "npx tsx tools/command-test.ts shots --show", browser: true },

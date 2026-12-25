@@ -157,6 +157,11 @@ export class Animator {
     return this.current?.action.name ?? "";
   }
 
+  /** Seconds of the clip still to come, at the fifteen frames a second Location.dll reckons with (0x1000e720). */
+  get remaining(): number {
+    return this.current ? Math.abs(this.current.action.end - this.current.time) / 15 : 0;
+  }
+
   get finished(): boolean {
     return !!this.current?.done;
   }

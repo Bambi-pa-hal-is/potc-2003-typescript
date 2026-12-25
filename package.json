@@ -30,6 +30,7 @@
     "test:sea-abilities": "tsx tools/sea-abilities-test.ts shots",
     "test:sea-effects": "tsx tools/sea-effects-test.ts shots",
     "test:land-effects": "tsx tools/land-effects-test.ts shots",
+    "test:land-animals": "tsx tools/land-animals-test.ts shots",
     "test:sails": "tsx tools/sails-test.ts shots",
     "test:guns": "tsx tools/guns-test.ts shots",
     "test:crew": "tsx tools/crew-test.ts shots",

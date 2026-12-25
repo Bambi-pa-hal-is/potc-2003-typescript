@@ -285,6 +285,15 @@ describe("booting the real game", () => {
     items[index].set("shown", 0).set("startLocator", "");
   });
 
+  it("writes an entry in the logbook once", () => {
+    const { vm, player } = session;
+    vm.entry("AddQuestRecord", ["chest", "1"]);
+    vm.entry("AddQuestRecord", ["chest", "2"]);
+    vm.entry("AddQuestRecord", ["chest", "1"]);
+    expect(player.get("QuestInfo.chest.Text")).toBe("2,1");
+    vm.entry("DeleteQuestHeader", ["chest"]);
+  });
+
   it("offers a private box only once a quest has opened it", () => {
     shops.loadBoxes("Oxbay_town", ["box1", "private1"]);
     expect(shops.boxOffered("Oxbay_town", "box1")).toBe(true);
@@ -331,6 +340,34 @@ describe("booting the real game", () => {
       expect(shops.questGroups(null, [squad]).some((g) => g.id === squad)).toBe(true);
     });
 
+    it("starts a group in pursuit beside the group it is after, not at a locator that is not there", () => {
+      const { vm } = session;
+      const chaser = "Test_Pursuit";
+      vm.entry("Group_CreateGroup", [chaser]);
+      vm.entry("Group_AddCharacter", [chaser, "Virgile Boon"]);
+      vm.entry("Group_SetPursuitGroup", [chaser, vm.defines.get("player_group")!]);
+      vm.entry("Group_SetAddress", [chaser, "Redmond", "", ""]);
+      const group = shops.questGroups("Redmond").find((g) => g.id === chaser)!;
+      expect(group.near).toBe(vm.defines.get("player_group"));
+      expect(group.locator).toBeNull();
+      vm.entry("Group_SetAddress", [chaser, "none", "", ""]);
+    });
+
+    it("tells a captured ship from a sunk one, as quests that want her taken ask", () => {
+      const { vm, mainIndex } = session;
+      const captured = (id: string) => {
+        const condition = new Obj();
+        condition.value = "Character_Capture";
+        condition.set("character", id);
+        return toNumber(vm.entry("ProcessCondition", [condition]));
+      };
+      expect(captured("Pirate Captain 04")).toBe(0);
+      vm.call("ShipDead", [session.indexOf("Pirate Captain 04"), vm.defines.get("kill_by_abordage")!, mainIndex]);
+      expect(captured("Pirate Captain 04")).toBe(1);
+      shops.sank(session.characterAt(session.indexOf("Pirate Captain 05")));
+      expect(captured("Pirate Captain 05")).toBe(0);
+    });
+
     it("takes friend and foe from the relations, and a quest's order to attack", () => {
       const { vm, mainIndex } = session;
       const captain = session.characterAt(session.indexOf(captains[0]));
@@ -373,7 +410,7 @@ describe("booting the real game", () => {
         expect(toNumber(c.get("nation"))).toBe(nation);
         expect(shops.classOf(c)).not.toBeNull();
         expect(Number(c.get("Ship.HP"))).toBeGreaterThan(0);
-        expect(c.get("Ship.Mode")).toBe("Trade");
+        expect(["Trade", "War"]).toContain(c.get("Ship.Mode")); // a convoy may have an escort
         expect(toNumber(session.vm.call("LAi_IsDead", [c]))).toBe(0);
       }
       shops.releaseEncounter(slot);

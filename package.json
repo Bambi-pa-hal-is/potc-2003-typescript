@@ -32,6 +32,8 @@
     "test:guns": "tsx tools/guns-test.ts shots",
     "test:crew": "tsx tools/crew-test.ts shots",
     "test:captains": "tsx tools/captains-test.ts",
+    "test:side-quests": "tsx tools/side-quests-test.ts",
+    "audit:quests": "tsx tools/audit-quests.ts",
     "review": "tsx tools/review.ts",
     "walk": "tsx tools/walk.ts",
     "test:tour": "tsx tools/tour-test.ts",

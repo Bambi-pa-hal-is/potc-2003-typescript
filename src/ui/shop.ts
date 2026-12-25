@@ -106,6 +106,8 @@ export interface QuestGroup {
   id: string;
   ships: Obj[];
   locator: { group: string; name: string } | null;
+  /** Group_SetPursuitGroup: the group it starts beside, wherever else it was put. */
+  near: string;
   x: number;
   z: number;
   yaw: number;
@@ -184,7 +186,7 @@ export class Shops {
     vm.native("IsEntity", (_, [o]) => (o instanceof Obj ? 1 : 0));
     // Battle interface and sea AI calls in the capture screens. Sea state lives in the game, not in these.
     vm.native("RefreshBattleInterface", () => {});
-    vm.native("ShipDead", (_, [dead, , killer]) => this.shipDead(toNumber(dead), toNumber(killer)));
+    vm.native("ShipDead", (_, [dead, how, killer]) => this.shipDead(toNumber(dead), toNumber(killer), toNumber(how)));
     vm.native("LAi_GetCharacterMaxHP", (_, [c]) => (c instanceof Obj ? Number(c.get("chr_ai.hp_max")) || 40 : 40));
     vm.native("LAi_SetHP", (_, [c, hp, max]) => {
       if (c instanceof Obj) c.set("chr_ai.hp", toNumber(hp)).set("chr_ai.hp_max", toNumber(max));
@@ -248,7 +250,18 @@ export class Shops {
     vm.entry("InitTownTable");
 
     this.outfitPlayer();
-    vm.native("FindLocator", (_, [, name]) => (this.boxLocators.includes(String(name).toLowerCase()) ? 1 : 0));
+    // A box is all the scripts ask to know of; of any other they want the locator itself, from the place that is loaded.
+    vm.native("FindLocator", (v, [where, name]) => {
+      if (this.boxLocators.includes(toText(name).toLowerCase())) return 1;
+      const groups = this.place(toText(where))?.path("locators", false)?.children.values() ?? [];
+      for (const group of groups) {
+        const found = toText(name) && group.path(toText(name), false);
+        if (!found) continue;
+        v.writeRef(2, found);
+        return 1;
+      }
+      return 0;
+    });
     vm.native("LaunchSalayScreen", () => void (this.nextMenu = "i_salary")); // the script's spelling
     vm.native("LaunchStore", (_, [n]) => this.pending.push(() => this.openStore(toNumber(n))));
     vm.native("LaunchItemsTrade", (_, [c]) => this.pending.push(() => this.openItems(c as Obj)));
@@ -319,6 +332,10 @@ export class Shops {
     const plain = (v: Value | undefined) => toText(v ?? "");
     const fileName = (v: Value | undefined) => plain(v).split(/[\\/]/).pop() ?? "";
     this.ui.onMessage = (id, args) => {
+      // Whether the logbook has this entry: a quest's Text is the ids of its entries, newest first.
+      if (id === vm.defines.get("msg_interface_check_qrecord") && args[3] instanceof Obj) {
+        return args[3].get("Text").toLowerCase().split(",").includes(toText(args[4]).toLowerCase()) ? 1 : 0;
+      }
       if (id === code("msg_interface_save_file_find")) {
         const entry = this.saves[toNumber(args[3])];
         if (!entry) return 0;
@@ -805,11 +822,15 @@ export class Shops {
     return c;
   }
 
-  /** ShipDead's experience: twice the sunk hull, weighted by the two ships' classes. */
-  private shipDead(dead: number, killer: number): void {
+  /**
+   * ShipDead: how she was lost and to whom, which the Character_Capture quest condition reads, and the experience: twice
+   * the sunk hull, weighted by the two ships' classes.
+   */
+  private shipDead(dead: number, killer: number, how: number): void {
     const { vm } = this.session;
     const ship = this.session.characterAt(dead);
     ship.set("Ship.HP", 0);
+    ship.set("Killer.Status", how).set("Killer.Index", killer);
     if (killer < 0) return;
     const by = this.session.characterAt(killer);
     const lost = this.classOf(ship);
@@ -853,7 +874,7 @@ export class Shops {
 
   /** The player sank `dead`. */
   sank(dead: Obj): void {
-    this.shipDead(toNumber(dead.get("index")), 0);
+    this.shipDead(toNumber(dead.get("index")), 0, toNumber(this.session.vm.defines.get("kill_by_ball") ?? 1));
   }
 
   addExperience(amount: number): void {
@@ -970,8 +991,8 @@ export class Shops {
         .filter((c) => !toNumber(vm.call("LAi_IsDead", [c])));
       if (!ships.length) continue;
       for (const c of ships) vm.call("CharacterUpdateShipFromBaseShip", [toNumber(c.get("index"))]);
-      const locator = group.has("location.group") && group.get("location") !== "none" ? { group: group.get("location.group"), name: group.get("location.locator") } : null;
-      out.push({ id, ships, locator, x: Number(group.get("Pos.x")) || 0, z: Number(group.get("Pos.z")) || 0, yaw: Number(group.get("Pos.ay")) || 0 });
+      const locator = group.get("location.group") && group.get("location") !== "none" ? { group: group.get("location.group"), name: group.get("location.locator") } : null;
+      out.push({ id, ships, locator, near: group.get("location.neargroup"), x: Number(group.get("Pos.x")) || 0, z: Number(group.get("Pos.z")) || 0, yaw: Number(group.get("Pos.ay")) || 0 });
     }
     return out;
   }

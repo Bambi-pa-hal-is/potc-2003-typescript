@@ -71,6 +71,10 @@ export interface Stage {
   walkable(x: number, y: number, z: number): boolean;
   /** LAi_SetCitizenType: they take up a citizen's wandering between the place's goto points, wherever they stand. */
   citizen(who: Obj): void;
+  /** PlayStereoSound, and Play3DSound at a place. */
+  sound(name: string, at: { x: number; y: number; z: number } | null): void;
+  /** CreateParticleSystem and CreateParticleSystemX, in a place on land. */
+  particles(name: string, at: { x: number; y: number; z: number }, direction?: { x: number; y: number; z: number }): void;
   /** QuestToSeaLogin_Launch: to sea at a spot of a quest's choosing, with the groups it names. */
   toSea(login: Obj): void;
 }
@@ -188,6 +192,22 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
   // A locator under a table or in a wall is no place to put anyone: LAi_FindNearestFreeLocator skips it.
   vm.native("CheckLocationPosition", (_, [, x, y, z]) => (stage()?.walkable(toNumber(x), toNumber(y), toNumber(z)) ?? true ? 1 : 0));
   vm.native("StartVideo", (_, [name]) => stage()?.video(toText(name)));
+  vm.native("PlayStereoSound", (_, [name]) => {
+    stage()?.sound(toText(name), null);
+    return 1;
+  });
+  vm.native("Play3DSound", (_, [name, x, y, z]) => {
+    stage()?.sound(toText(name), { x: toNumber(x), y: toNumber(y), z: toNumber(z) });
+    return 1;
+  });
+  vm.native("CreateParticleSystem", (_, [name, x, y, z]) => {
+    stage()?.particles(toText(name), { x: toNumber(x), y: toNumber(y), z: toNumber(z) });
+    return 1;
+  });
+  vm.native("CreateParticleSystemX", (_, [name, x, y, z, ax, ay, az]) => {
+    stage()?.particles(toText(name), { x: toNumber(x), y: toNumber(y), z: toNumber(z) }, { x: toNumber(ax), y: toNumber(ay), z: toNumber(az) });
+    return 1;
+  });
   vm.native("LaunchMainMenu", () => stage()?.mainMenu());
   vm.native("GameOver", (_, [kind]) => stage()?.gameOver(toText(kind)));
   vm.native("Sea_MapLoad", () => {
@@ -209,10 +229,10 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
   also(vm, "ChangeCharacterAddressGroup", (_, [who]) => {
     if (who instanceof Obj) stage()?.moved(who);
   });
-  for (const free of ["LAi_SetPlayerType", "LAi_SetWarriorTypeNoGroup", "LAi_SetWarriorType", "LAi_SetCitizenType", "LAi_SetCitizenTypeNoGroup"]) {
+  for (const free of ["LAi_SetPlayerType", "LAi_SetWarriorTypeNoGroup", "LAi_SetWarriorType", "LAi_SetCitizenType", "LAi_SetCitizenTypeNoGroup", "LAi_SetPatrolType", "LAi_SetPatrolTypeNoGroup"]) {
     also(vm, free, (_, [who]) => give(who, null));
   }
-  for (const wanders of ["LAi_SetCitizenType", "LAi_SetCitizenTypeNoGroup"]) {
+  for (const wanders of ["LAi_SetCitizenType", "LAi_SetCitizenTypeNoGroup", "LAi_SetPatrolType", "LAi_SetPatrolTypeNoGroup"]) {
     also(vm, wanders, (_, [who]) => {
       if (who instanceof Obj) stage()?.citizen(who);
     });
@@ -221,6 +241,10 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
     also(vm, held, (_, [who]) => {
       if (who instanceof Obj) stage()?.hold(who);
     });
+  }
+  // The posts: each _Init drops whatever the actor was doing (LAi_tmpl_stay_InitTemplate) and stands them where they are.
+  for (const post of ["LAi_SetGuardianType", "LAi_SetGuardianTypeNoGroup", "LAi_SetMerchantType", "LAi_SetMerchantTypeNoGroup", "LAi_SetHuberStayType", "LAi_SetHuberStayTypeNoGroup"]) {
+    also(vm, post, (_, [who]) => give(who, { kind: "stand", by: post }));
   }
   for (const seated of ["LAi_SetSitType", "LAi_SetSitTypeNoGroup"]) also(vm, seated, (_, [who]) => give(who, { kind: "stand", sit: true }));
   for (const stood of ["LAi_SetStayType", "LAi_SetStayTypeNoGroup"]) also(vm, stood, (_, [who]) => give(who, { kind: "stand", by: stood }));

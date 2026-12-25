@@ -17,11 +17,11 @@ import { BrowserStore, dumpObj, dumpTables, packOrder, QUEST_FLAGS, restoreObj, 
 import { ShipModel } from "./ship";
 import { Crew, SHIP_SAIL, SHIP_STORM, SHIP_WAR, ShipCrew } from "./shipcrew";
 import { FireEffects } from "./shipfire";
-import { SeaParticles, type ParticleSystem } from "./particles";
+import { PRESETS, SeaParticles, type ParticleSystem, type PresetName } from "./particles";
 import { dropCargo, goodDepth, PICKUP_CHECK_SECONDS, type FloatingGood } from "./seagoods";
 import { Battery, cannonDamage, FORT_ABORDAGE, FORT_NORMAL } from "./fort";
 import { Captain, type Shot, type Task, type Waters } from "./captain";
-import { parseGraph, SeaChart } from "./seachart";
+import { parseGraph, pursuitStart, SeaChart, startBerth, type SeaPoint } from "./seachart";
 import { branderDistance, BRANDER_FUSE, detonate, ramShips, rigDamageFactor, SIDES, Ball, BALL_TIME_SCALE, CANNON_12, maxRange, Warship, type SeaPerks, type ShipClass } from "./seabattle";
 import { MapCompass, MapCounter } from "./mapcounter";
 import { Splashes } from "./splash";
@@ -242,6 +242,8 @@ interface SeaEnemy {
   captain: Obj;
   /** Ship.BoxSize.x. */
   width: number;
+  /** Her whole length, as width is. */
+  length: number;
   /** Stormed, not grappled: she is a fort. */
   fort?: boolean;
   /** Fighting the player. Others lie where they are until something changes that. */
@@ -299,6 +301,8 @@ interface SeaFoe {
   /** Where a quest group waits in the island's locators, and her place in its line. */
   locator?: { group: string; name: string };
   line?: number;
+  /** She belongs to a group in pursuit of the player's: she starts beside it. */
+  pursues?: boolean;
   /** One of the player's companions: put by the flagship. */
   friend?: boolean;
 }
@@ -1586,6 +1590,7 @@ export class Game {
     this.deckView = null;
     this.deckWalk = 0;
     this.flagWidth = ship.width;
+    const flagLength = ship.length;
     this.seaIsland = island?.id ?? null;
     this.boardable = null;
     this.hullHp ??= flagClass.hp;
@@ -1607,7 +1612,7 @@ export class Game {
     this.fireEffects?.dispose();
     this.fireEffects = new FireEffects(this.afterSeaWorld, { sceneDepth: this.afterSeaDepth, viewport: this.afterSeaViewport });
     this.particles?.dispose();
-    this.particles = new SeaParticles(this.afterSeaWorld, { sceneDepth: this.afterSeaDepth, viewport: this.afterSeaViewport });
+    this.particles = this.seaParticles();
     await this.loginForts(island, base, lighting);
     this.shots = [];
     this.enemies = [];
@@ -1617,6 +1622,7 @@ export class Game {
       const model = foeModels[i];
       if (!model) return;
       const width = model.width;
+      const length = model.length;
       const rigHeight = model.height;
       const captain = foe.captain ?? shops.fantom(foe.type);
       const h = new Helm(foe.type.stats, 0, SEA_SKILL, model.squareShare);
@@ -1645,8 +1651,9 @@ export class Game {
       war.sinking = !!foe.sinking; // ShipDead with KILL_BY_ABORDAGE: she goes down once the prize is left
       const fights = !foe.friend && (!foe.group || shops.isEnemy(captain, foe.group));
       h.sail = foe.friend ? 1 : foe.sinking || !fights ? 0 : 1;
-      this.enemies.push({ war, model, sunk: 0, captain, width, hostile: fights && !foe.sinking, group: foe.group ?? null, friend: foe.friend, slot: foe.line });
+      this.enemies.push({ war, model, sunk: 0, captain, width, length, hostile: fights && !foe.sinking, group: foe.group ?? null, friend: foe.friend, slot: foe.line });
     });
+    this.startPursuit(foes, helm, flagLength);
     this.loginGroups(shops);
     const hostile = this.enemies.some((e) => e.hostile);
     this.seaYaw = helm.yaw;
@@ -1665,6 +1672,30 @@ export class Game {
     await this.releaseGulls([{ x: 0, z: 0 }]);
     this.loading = false;
     this.fadeIn(SEA_FADE_IN);
+  }
+
+  private seaParticles(): SeaParticles {
+    if (!this.afterSeaWorld.parent) {
+      this.afterSeaWorld.scale.z = -1;
+      this.afterSea.add(this.afterSeaWorld);
+    }
+    return new SeaParticles(this.afterSeaWorld, { sceneDepth: this.afterSeaDepth, viewport: this.afterSeaViewport });
+  }
+
+  /** AI_MESSAGE_GROUP_SET_LOCATION_OTHER_GROUP: groups in pursuit start beside the player's, clear of land and each other. */
+  private startPursuit(foes: SeaFoe[], helm: Helm, length: number): void {
+    const starts = new Map<string, SeaPoint>();
+    for (const enemy of this.enemies) {
+      const foe = foes.find((f) => f.pursues && f.captain === enemy.captain);
+      if (!foe?.group) continue;
+      const start = starts.get(foe.group) ?? pursuitStart(helm);
+      starts.set(foe.group, start);
+      const others = this.enemies.filter((e) => e !== enemy).map((e) => ({ x: e.war.helm.x, z: e.war.helm.z, length: e.length }));
+      const berth = startBerth(start, { length: enemy.length, width: enemy.width }, [{ x: helm.x, z: helm.z, length }, ...others], (x, z) => this.seaChart?.depth(x, z) ?? -Infinity);
+      enemy.war.helm.x = berth.x;
+      enemy.war.helm.z = berth.z;
+      enemy.model.group.position.set(berth.x, 0, berth.z);
+    }
   }
 
   /** The groups on the water, told to the scripts with their tasks. */
@@ -1821,6 +1852,7 @@ export class Game {
           yaw: group.yaw,
           line,
           locator: group.locator ?? undefined,
+          pursues: group.near !== "" && group.near === vm.defines.get("player_group"),
           sails: NATION_SAILS[toNumber(captain.get("nation"))],
         });
       });
@@ -2637,7 +2669,7 @@ export class Game {
         }
         if (order.id === "LandTroops") {
           const fort = this.fortToStorm();
-          if (fort) await this.startBoarding({ war: fort.battery.owner, model: this.shipModel!, sunk: 0, captain: fort.captain, width: 0, hostile: true, group: null, fort: true }, true);
+          if (fort) await this.startBoarding({ war: fort.battery.owner, model: this.shipModel!, sunk: 0, captain: fort.captain, width: 0, length: 0, hostile: true, group: null, fort: true }, true);
           return;
         }
         if (!this.mayLeaveSea()) return;
@@ -4481,6 +4513,12 @@ export class Game {
       if (person.walker) person.walker.yaw = person.yaw;
     },
     gameOver: (kind) => this.endGame(kind),
+    sound: (name, at) => this.sound.play(name, at),
+    particles: (name, at, direction) => {
+      if (this.helm || !(name in PRESETS)) return; // at sea the battle makes its own
+      this.particles ??= this.seaParticles();
+      this.particles.create(name as PresetName, at.x, at.y, at.z, direction && Math.hypot(direction.x, direction.y, direction.z) > 0 ? direction : undefined);
+    },
     mainMenu: () => {
       this.over = true;
       this.onGameOver?.();
@@ -5113,6 +5151,7 @@ export class Game {
 
   /** Posted events and scripted journeys run everywhere, at sea and on the map too. */
   private updateEvents(dt: number): void {
+    this.session.vm.globals.set("lai_grp_playeralarm", this.alarm.level); // LAi_group_UpdateAlarm
     this.session.events?.update(dt);
     this.session.events?.run("LAi_QuestDelayProcess", [dt]);
     const trip = this.travel;
@@ -5642,6 +5681,8 @@ export class Game {
       this.publishLocators(loadPlace);
       this.session.vm.globals.set("loadedlocation", loadPlace);
     }
+    // Nowhere named to stand is the first entrance, and that door is the one to lock, or the player walks straight out of it.
+    if (!this.findLocator(group, name)) this.reloadLock = def.reloads[0]?.name.toLowerCase() ?? "";
     const entry = this.findLocator(group, name) ?? this.findLocator("reload", def.reloads[0]?.name ?? "");
     if (entry) this.player.place(this.mesh, { x: entry.matrix[12], y: entry.matrix[13], z: entry.matrix[14] }, Math.atan2(entry.matrix[8], entry.matrix[10]));
     // LoadLocation has the officers in the new place (LocAi_Init) before it posts the load event, whose QuestsCheck can wait
@@ -6087,11 +6128,15 @@ export class Game {
     });
   }
 
-  /** The goto points too: LAi_FindNearestFreeLocator reads them from the loaded location (PlaceCharacter, an officer joining). */
+  /**
+   * The goto points too: LAi_FindNearestFreeLocator reads them from the loaded location (PlaceCharacter, an officer
+   * joining). And the doors, which quests send people out by (a dismissed officer) or in by (the gunman after Artois).
+   */
   private publishLocators(place: Obj): void {
-    const near = this.locators.filter((l) => !/^(reload|sit|item|randitem|box|characters?|sound|rld)$/i.test(l.groupName));
+    const near = this.locators.filter((l) => !/^(sit|item|randitem|box|characters?|sound|rld)$/i.test(l.groupName));
     for (const l of near) {
       place.set(`locators.${l.groupName}.${l.name}.x`, l.matrix[12]).set(`locators.${l.groupName}.${l.name}.y`, l.matrix[13]).set(`locators.${l.groupName}.${l.name}.z`, l.matrix[14]);
+      place.set(`locators.${l.groupName}.${l.name}.vz.x`, l.matrix[8]).set(`locators.${l.groupName}.${l.name}.vz.y`, l.matrix[9]).set(`locators.${l.groupName}.${l.name}.vz.z`, l.matrix[10]);
     }
   }
 
@@ -6555,7 +6600,7 @@ export class Game {
       }
       const fort = this.fortToStorm();
       if (fort) {
-        await this.startBoarding({ war: fort.battery.owner, model: this.shipModel!, sunk: 0, captain: fort.captain, width: 0, hostile: true, group: null, fort: true }, true);
+        await this.startBoarding({ war: fort.battery.owner, model: this.shipModel!, sunk: 0, captain: fort.captain, width: 0, length: 0, hostile: true, group: null, fort: true }, true);
         return;
       }
       if (!this.mayLeaveSea()) return;
@@ -7028,6 +7073,13 @@ export class Game {
       this.afterSeaViewport.value.set(target.width, target.height);
       if (this.afterSeaWorld.children.length || this.rain?.group.parent === this.afterSea) renderer.render(this.afterSea, camera);
       renderer.autoClear = true;
+    } else if (this.particles?.systems.length) {
+      // A place without the sea: a quest's smoke is all there is to add.
+      renderer.autoClear = false;
+      this.afterSeaDepth.value = target.depthTexture;
+      this.afterSeaViewport.value.set(target.width, target.height);
+      renderer.render(this.afterSea, camera);
+      renderer.autoClear = true;
     }
   }
 
@@ -7061,6 +7113,7 @@ export class Game {
     if (!this.loading) {
       this.updateGulls(dt);
       this.updateButterflies(dt);
+      if (!this.helm) this.particles?.update(dt);
       this.rain?.update(dt, this.camera.position);
       this.updateLightning(dt);
       const waves = this.sea?.waves;

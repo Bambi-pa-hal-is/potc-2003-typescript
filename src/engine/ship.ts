@@ -254,6 +254,12 @@ export class ShipModel {
     return box.max.x - box.min.x;
   }
 
+  /** The same box's z: her whole length. */
+  get length(): number {
+    const box = new THREE.Box3().setFromObject(this.group);
+    return box.max.z - box.min.z;
+  }
+
   /** The top of the masts. */
   get height(): number {
     return new THREE.Box3().setFromObject(this.group).max.y;

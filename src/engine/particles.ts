@@ -56,6 +56,15 @@ export const PRESETS = {
     pace: [[0.25, 0], [0.01, 150], [0, 1000]],
     spin: [[1, 0], [0.1, 10000]],
   },
+  /** A pistol's, on land. */
+  gunfire: {
+    texture: "smoke9.tga", count: 8, every: 10, delay: 100, life: 4000, speed: 0.01, speedDeviation: 0.02,
+    weight: -0.00005, weightDeviation: 0.0005, gravity: 1, directionDeviation: 0.1, spinDeviation: 0.0025,
+    alpha: [[1, 0], [0, 4000]],
+    size: [[0.25, 0], [0.6, 250], [1, 2000]],
+    pace: [[2, 0], [0.1, 10], [0.01, 250], [0.001, 2000]],
+    spin: [[1, 0], [0.2, 10000]],
+  },
   blast: {
     texture: "smoke8.tga", count: 1, every: 0, delay: 0, life: 2000, speed: 0, speedDeviation: 0,
     directionDeviation: 0.1, randomDirection: true, spinDeviation: 0.0025,

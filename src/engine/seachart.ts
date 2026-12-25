@@ -57,6 +57,48 @@ export function parseGraph(ini: string): GraphPoint[] {
   return points;
 }
 
+/** AIGroup's first Execute: how far from where the other group logged in a pursuing group starts, at a random angle. */
+const PURSUIT_DISTANCE = 100;
+
+export function pursuitStart(near: SeaPoint, random = Math.random): SeaPoint {
+  const angle = random() * Math.PI * 2;
+  return { x: near.x + Math.sin(angle) * PURSUIT_DISTANCE, z: near.z + Math.cos(angle) * PURSUIT_DISTANCE };
+}
+
+/** AIShip::CheckStartPosition's margin to a ship's box, and the depth it wants under all of it. */
+const BERTH_MARGIN = 30;
+const BERTH_DEPTH = -14;
+
+/**
+ * Where a ship meant for this spot is put: there, or on the first free place of rings round it, sixteen to a ring and
+ * each a ship's length farther out. Free is clear of the others by half of both lengths, and deep enough under her.
+ */
+export function startBerth(
+  at: SeaPoint,
+  ship: { length: number; width: number },
+  others: readonly (SeaPoint & { length: number })[],
+  depth: (x: number, z: number) => number,
+): SeaPoint {
+  const free = (p: SeaPoint): boolean => {
+    if (others.some((o) => apart(p, o) < (ship.length + BERTH_MARGIN + o.length) / 2)) return false;
+    const x = (ship.width + BERTH_MARGIN) / 2;
+    const z = (ship.length + BERTH_MARGIN) / 2;
+    for (let i = -1; i <= 1; i += 0.25) {
+      for (let j = -1; j <= 1; j += 0.25) if (depth(p.x + x * i, p.z + z * j) > BERTH_DEPTH) return false;
+    }
+    return true;
+  };
+  if (free(at)) return at;
+  for (let ring = 1; ring <= 200; ring++) {
+    for (let step = 0; step < 16; step++) {
+      const angle = (step * Math.PI) / 8;
+      const p = { x: at.x + Math.sin(angle) * ring * ship.length, z: at.z + Math.cos(angle) * ring * ship.length };
+      if (free(p)) return p;
+    }
+  }
+  return at;
+}
+
 const apart = (a: SeaPoint, b: SeaPoint) => Math.hypot(a.x - b.x, a.z - b.z);
 
 export class SeaChart {

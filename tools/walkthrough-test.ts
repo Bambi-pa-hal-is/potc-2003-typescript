@@ -2,17 +2,20 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { chromium } from "playwright-core";
-import { WALK_STOPS } from "../src/dev/walkthrough-data";
+import { WALK_STOPS as ALL_STOPS } from "../src/dev/walkthrough-data";
 import { fakePointerLock } from "./fake-lock";
 
 /**
  * Checks the main-quest walk (src/dev/walkthrough-data.ts) against the game's scripts, then plays each stop in the
  * browser: sets the story up as the scripts hold it, arrives, and talks to whoever the walkthrough says to meet.
- * Needs a running dev server. Pass --show to watch.
+ * Needs a running dev server. Pass --show to watch, or --part=1/2 and --part=2/2 to share the stops between two runs.
  */
 const GAME = process.env.POTC_GAME_DIR ?? "C:\\Program Files (x86)\\Bethesda Softworks\\Pirates of the Caribbean";
 const out = process.argv.slice(2).find((a) => !a.startsWith("--")) ?? "shots";
 mkdirSync(out, { recursive: true });
+
+const [part, parts] = (process.argv.find((x) => x.startsWith("--part="))?.slice(7) ?? "1/1").split("/").map(Number);
+const WALK_STOPS = ALL_STOPS.slice(Math.floor(((part - 1) * ALL_STOPS.length) / parts), Math.floor((part * ALL_STOPS.length) / parts));
 
 let failures = 0;
 let warnings = 0;
@@ -151,7 +154,7 @@ for (let i = 0; i < WALK_STOPS.length; i++) {
       }
       return { ...r, talk, story, without, people: g.people.length };
     },
-    [i, stop.npc ?? "", stop.node ?? ""] as const,
+    [ALL_STOPS.indexOf(stop), stop.npc ?? "", stop.node ?? ""] as const,
   );
   check(`${tag} arrives at ${stop.location}`, lc(result.location) === lc(stop.location), result.location);
   if (stop.npc) {

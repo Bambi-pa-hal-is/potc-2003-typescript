@@ -90,6 +90,7 @@ const ordered = await page.evaluate(async () => {
   const { c } = (window as any).pair;
   const victim = g.people.find((p: any) => p.sheet && !p.dead && p !== c);
   (window as any).beaten.length = 0;
+  vm.entry("LAi_SetActorType", [c.sheet]); // orders are for actors (LAi_type_actor_Error)
   vm.entry("LAi_ActorAttack", [c.sheet, victim.sheet, "Test_attack_done", -1]);
   victim.fighter.hp = 0;
   g.killPerson(victim);

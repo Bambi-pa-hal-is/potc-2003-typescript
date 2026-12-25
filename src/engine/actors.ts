@@ -105,8 +105,13 @@ export function groupRadii(vm: Vm, group: string): { look: number; hear: number;
 }
 
 export function installActors(vm: Vm, stage: () => Stage | null): void {
-  const give = (who: unknown, order: Order | null) => {
+  const send = (who: unknown, order: Order | null) => {
     if (who instanceof Obj) stage()?.order(who, order);
+  };
+  // LAi_type_actor_Error: whoever has another role by now takes no orders. Conceicao's governor is told twice to close
+  // Hawk's trial, by the witness and by the guard, and is back at his desk the second time.
+  const give = (who: unknown, order: Order | null) => {
+    if (who instanceof Obj && who.get("chr_ai.type").toLowerCase() === "actor") send(who, order);
   };
   const seconds = (value: unknown) => {
     const n = toNumber(value as never);
@@ -234,7 +239,7 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
     if (who instanceof Obj) stage()?.moved(who);
   });
   for (const free of ["LAi_SetPlayerType", "LAi_SetWarriorTypeNoGroup", "LAi_SetWarriorType", "LAi_SetCitizenType", "LAi_SetCitizenTypeNoGroup", "LAi_SetPatrolType", "LAi_SetPatrolTypeNoGroup"]) {
-    also(vm, free, (_, [who]) => give(who, null));
+    also(vm, free, (_, [who]) => send(who, null));
   }
   for (const wanders of ["LAi_SetCitizenType", "LAi_SetCitizenTypeNoGroup", "LAi_SetPatrolType", "LAi_SetPatrolTypeNoGroup"]) {
     also(vm, wanders, (_, [who]) => {
@@ -248,8 +253,8 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
   }
   // The posts: each _Init drops whatever the actor was doing (LAi_tmpl_stay_InitTemplate) and stands them where they are.
   for (const post of ["LAi_SetGuardianType", "LAi_SetGuardianTypeNoGroup", "LAi_SetMerchantType", "LAi_SetMerchantTypeNoGroup", "LAi_SetHuberStayType", "LAi_SetHuberStayTypeNoGroup"]) {
-    also(vm, post, (_, [who]) => give(who, { kind: "stand", by: post }));
+    also(vm, post, (_, [who]) => send(who, { kind: "stand", by: post }));
   }
-  for (const seated of ["LAi_SetSitType", "LAi_SetSitTypeNoGroup"]) also(vm, seated, (_, [who]) => give(who, { kind: "stand", sit: true }));
-  for (const stood of ["LAi_SetStayType", "LAi_SetStayTypeNoGroup"]) also(vm, stood, (_, [who]) => give(who, { kind: "stand", by: stood }));
+  for (const seated of ["LAi_SetSitType", "LAi_SetSitTypeNoGroup"]) also(vm, seated, (_, [who]) => send(who, { kind: "stand", sit: true }));
+  for (const stood of ["LAi_SetStayType", "LAi_SetStayTypeNoGroup"]) also(vm, stood, (_, [who]) => send(who, { kind: "stand", by: stood }));
 }

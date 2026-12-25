@@ -440,7 +440,7 @@ export class Vm {
       }
       case "unary": {
         const v = this.evaluate(e.expr);
-        if (e.op === "-") return -toNumber(v);
+        if (e.op === "-") return typeof v === "string" && !/^\s*[-+]?[.\d]/.test(v) ? v : -toNumber(v); // -name + " smash you!" is Bucho's line
         if (e.op === "!") return truthy(v) ? 0 : 1;
         return v; // unary + and &
       }

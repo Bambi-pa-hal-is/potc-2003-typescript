@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { chromium } from "playwright-core";
 import { fakePointerLock } from "./fake-lock";
 
@@ -6,7 +7,7 @@ import { fakePointerLock } from "./fake-lock";
  * through to the next place, and wait for whatever the scenes do by themselves. Nothing is completed by hand. What is
  * given beforehand is what a player would have by then (money, games won), and says so.
  *
- * usage: npx tsx tools/side-quest-play-test.ts [girl|duel|trade|escort|lost|church|lucas] [--show]
+ * usage: npx tsx tools/side-quest-play-test.ts [girl|duel|trade|escort|lost|church|lucas|hitman|animists|artois|nigel|church-bad|lucas-refused|lucas-killed|ogario] [--show]
  */
 const args = process.argv.slice(2);
 const show = args.includes("--show");
@@ -17,25 +18,36 @@ const browser = await chromium.launch({
   args: show ? ["--ignore-gpu-blocklist", "--enable-webgl", "--window-size=1296,860"] : ["--use-angle=d3d11", "--ignore-gpu-blocklist", "--enable-webgl"],
 });
 
+/** Quests are played three at a time, each in its own page; what one has to say is printed when it is done. */
+const LANES = show ? 1 : 3;
+const now = new AsyncLocalStorage<{ lines: string[]; failures: number }>();
 let failures = 0;
+const say = (line: string) => void now.getStore()!.lines.push(line);
 const check = (name: string, ok: boolean, detail: unknown = "") => {
-  if (!ok) failures++;
-  console.log(`${ok ? "pass" : "FAIL"}  ${name}  ${detail === "" ? "" : JSON.stringify(detail)}`);
+  if (!ok) now.getStore()!.failures++;
+  say(`${ok ? "pass" : "FAIL"}  ${name}  ${detail === "" ? "" : JSON.stringify(detail)}`);
 };
 
 /** A new game in its own page, with the helpers a player's hands would be. */
-async function play(name: string, quest: (p: Hands) => Promise<void>): Promise<void> {
+const quests: (() => Promise<void>)[] = [];
+function play(name: string, quest: (p: Hands) => Promise<void>): void {
   if (only && only !== name) return;
-  const before = failures;
-  const h = await hands();
-  try {
-    await quest(h);
-  } catch (e) {
-    check(`${name} goes on to the end`, false, String(e).split("\n")[0]);
-  }
-  check(`${name}: no script errors`, h.errors.length === 0, h.errors.slice(0, 4));
-  if (failures > before) console.log((await h.said()).map((l) => `      ${l}`).join("\n"));
-  await h.page.close();
+  const report = { lines: [`-- ${name}`], failures: 0 };
+  quests.push(() =>
+    now.run(report, async () => {
+      const h = await hands();
+      try {
+        await quest(h);
+      } catch (e) {
+        check(`${name} goes on to the end`, false, String(e).split("\n")[0]);
+      }
+      check(`${name}: no script errors`, h.errors.length === 0, h.errors.slice(0, 4));
+      if (report.failures) for (const l of await h.said()) say(`      ${l}`);
+      await h.page.close();
+      failures += report.failures;
+      console.log(report.lines.join("\n"));
+    }),
+  );
 }
 
 async function hands() {
@@ -97,6 +109,20 @@ async function hands() {
       await page.evaluate(([p, gr, l]) => (window as any).potc.enter(p, gr, l), [place, group, locator] as const);
       await page.evaluate(() => (window as any).pass(20, () => !(window as any).busy()));
     },
+    /** Out on an island's sea. Whatever is there stays its distance: what happens is the scripts' to say. */
+    sail: async (island: string) => {
+      await page.evaluate((i) => void (window as any).potc.enterSea(i, "reload_1"), island);
+      await page.evaluate(() => (window as any).pass(20, () => !(window as any).busy()));
+    },
+    /** These captains' ships go down, by whoever's guns. */
+    sunk: (...ids: string[]) =>
+      page.evaluate(async (ids) => {
+        const w = window as any;
+        const here = w.potc.enemies.filter((e: any) => ids.some((id) => id.toLowerCase() === String(e.captain.get("id")).toLowerCase()));
+        for (const e of here) e.war.sinking = true;
+        await w.pass(1);
+        return here.length;
+      }, ids),
     /** Up to someone, says hello, and picks these answers. */
     talk: (id: string, want: string[]) =>
       page.evaluate(
@@ -144,6 +170,36 @@ async function hands() {
         const { vm } = (window as any).potc.session;
         for (const n of names) vm.entry("SetNationRelation2MainCharacter", [vm.defines.get(n), vm.defines.get("relation_friend")]);
       }, nations),
+    /**
+     * The last blow lands on him: his health goes, and the game does the rest, or gives it back if a script made him
+     * immortal. The fights themselves are the boarding and battle tests' business. Says whether he was fighting.
+     */
+    fell: (id: string) =>
+      page.evaluate(async (id) => {
+        const w = window as any;
+        const g = w.potc;
+        const him = g.people.find((x: any) => String(x.sheet?.get("id")).toLowerCase() === id.toLowerCase() && !x.dead);
+        if (!him) return `${id} is not here`;
+        const kind = g.orders.get(him.sheet)?.kind ?? "";
+        const fights = him.hostile || kind === "attack";
+        him.fighter.hp = 0;
+        await w.pass(0.5);
+        return him.dead ? (fights ? "fought" : "did not fight") : "did not fall";
+      }, id),
+    /** Hurt to this much health, by whoever's blade. */
+    wounded: (id: string, hp: number) =>
+      page.evaluate(async ([id, hp]) => {
+        const w = window as any;
+        const him = w.potc.people.find((x: any) => String(x.sheet?.get("id")).toLowerCase() === String(id).toLowerCase() && !x.dead);
+        if (him) him.fighter.hp = hp;
+        await w.pass(0.5);
+      }, [id, hp] as const),
+    nation: (name: string) =>
+      page.evaluate((n) => {
+        const { vm } = (window as any).potc.session;
+        const r = Number(vm.call("GetNationRelation2MainCharacter", [vm.defines.get(n)]));
+        return ["friend", "neutral", "enemy"].find((x) => Number(vm.defines.get(`relation_${x}`)) === r) ?? String(r);
+      }, name),
     wait: (seconds: number) => page.evaluate((s) => (window as any).pass(s), seconds),
     /** The player's own sheet, or anyone's. */
     get: (path: string, id = "") => page.evaluate(([p, who]) => String((who ? (window as any).potc.session.characterAt((window as any).potc.session.indexOf(who)) : (window as any).potc.session.player).get(p) ?? ""), [path, id] as const),
@@ -168,7 +224,12 @@ async function stakes(p: Hands): Promise<void> {
   await p.go("Redmond_tavern");
   const player = await p.page.evaluate(() => (window as any).potc.people.map((x: any) => x.sheet).filter((s: any) => /habitue/i.test(s?.get("Dialog.Filename") ?? "")).map((s: any) => s.get("id")));
   check("a card player sits in the tavern", player.length > 0, player);
-  // He is after rum or dice as the scripts roll it: a player has another word, with him or the next one.
+  // Rum or dice is the toss of a coin per man and day (last_theme): given, it is dice today.
+  await p.page.evaluate((ids) => {
+    const { session } = (window as any).potc;
+    const day = `${session.vm.globals.get("environment").get("date.day")} ${session.vm.globals.get("environment").get("date.month")}`;
+    for (const id of ids) session.characterAt(session.indexOf(id)).set("quest.Meeting", day).set("quest.last_theme", 1).set("money", 500);
+  }, player);
   let deal: string[] | string = [];
   for (let i = 0; i < 12 && !deal.includes("gambling_with_girl_4"); i++) {
     deal = await p.talk(player[i % player.length], ["gambling_with_girl_1", "gambling_with_girl_2", "gambling_with_girl_3", "gambling_with_girl_4", "talk_with_alchogol"]);
@@ -177,7 +238,7 @@ async function stakes(p: Hands): Promise<void> {
   check("he stakes his sister", Array.isArray(deal) && deal.includes("gambling_with_girl_4"), deal);
 }
 
-await play("girl", async (p) => {
+play("girl", async (p) => {
   await p.friends("france"); // she gives up on a player at war with France, and the quest ends with that
   await stakes(p);
   const room = await p.spokenTo(30, ["speak_in_room_while_see_girl_3", "speak_in_room_while_see_girl_4", "speak_in_room_while_see_girl_5"]);
@@ -209,7 +270,7 @@ await play("girl", async (p) => {
   check("and he pays 4000", Number(await p.get("money")) === money + 4000 && (await p.get("quest.gambling_with_girl")) === "done", [money, await p.get("money"), await p.get("quest.gambling_with_girl")]);
 });
 
-await play("duel", async (p) => {
+play("duel", async (p) => {
   await stakes(p);
   const room = await p.spokenTo(30, ["speak_in_room_while_see_girl_6", "speak_in_room_while_see_girl_7"]);
   check("upstairs the player will not gamble for her", !!room && room.went.includes("speak_in_room_while_see_girl_7"), room);
@@ -233,7 +294,7 @@ await play("duel", async (p) => {
   check("she goes her own way", (await p.get("quest.gambling_with_girl")) === "done", await p.get("quest.gambling_with_girl"));
 });
 
-await play("trade", async (p) => {
+play("trade", async (p) => {
   await p.friends("england", "france", "spain", "holland", "portugal");
   // A hold with room in it: the ship of a new game is full of her stores.
   await p.page.evaluate(() => {
@@ -309,7 +370,7 @@ const books = (p: Hands) =>
     return [...(q?.children.entries() ?? [])].filter(([k]: any) => /^convoy_/i.test(k)).map(([k, v]: any) => [k, Number(v.get("Complete") || 0)]);
   }) as Promise<[string, number][]>;
 
-await play("escort", async (p) => {
+play("escort", async (p) => {
   const job = await escort(p);
   const open = await books(p);
   check("the logbook opens a page", open.length === 1 && open[0][1] === 0, open);
@@ -331,7 +392,7 @@ await play("escort", async (p) => {
   check("his ship has left the squadron", !after.some((s: any) => /quest trader/i.test(s.id)), after);
 });
 
-await play("lost", async (p) => {
+play("lost", async (p) => {
   await escort(p);
   await atSea(p);
   const name = Number(await p.get("reputation"));
@@ -346,7 +407,7 @@ await play("lost", async (p) => {
   check("and it costs the player's name", Number(await p.get("reputation")) === name - 5, [name, await p.get("reputation")]);
 });
 
-await play("church", async (p) => {
+play("church", async (p) => {
   // Given: a good name, and the purse and the tongue (leadership over 3) to buy the Dutchman off.
   await p.set("skill.Leadership", 5);
   await p.set("reputation", 65);
@@ -373,7 +434,7 @@ await play("church", async (p) => {
   check("the logbook closes the page", (await p.book("Church_help"))?.complete === 1, await p.book("Church_help"));
 });
 
-await play("lucas", async (p) => {
+play("lucas", async (p) => {
   // Given: rank 4 and a fair name; the ransom itself is the governor's.
   await p.set("rank", 4);
   await p.set("reputation", 60);
@@ -424,6 +485,366 @@ await play("lucas", async (p) => {
   check("the player has their legs back", (await p.at()).type !== "actor", await p.at());
 });
 
+play("hitman", async (p) => {
+  // Every mark killed, to the last page: the longest way through.
+  await p.friends("portugal", "spain", "england", "france");
+  const state = () => p.get("quest.Hitman");
+  const is = async (what: string, want: string, detail: unknown) => {
+    const right = (await state()).toLowerCase() === want;
+    check(what, right, { state: await state(), detail, at: await p.at() });
+    if (!right) throw new Error("stopped there");
+  };
+  await p.set("rank", 5); // Hit_start_check offers it from there
+  await p.go("Oxbay_port");
+  await p.wait(1);
+  await p.go("Conceicao_tavern");
+  const offer = await p.spokenTo(25, ["wetjob1", "wetjob2", "wetjob3", "exit_hit_start"]);
+  await p.wait(8);
+  await is("a stranger in Conceicao's tavern has work", "goto_mateus", offer);
+  await p.go("Hit_house");
+  const terms = await p.spokenTo(20, []);
+  await p.wait(1);
+  await is("Mateus Santos names the stranger as the first mark", "mark_ambroz", terms);
+  await p.go("Conceicao_shore_02");
+  const pleads = await p.talk("Ambroz Bricenos", ["pity", "kill", "exit_kill"]);
+  await p.wait(2);
+  const first = await p.fell("Ambroz Bricenos");
+  await is("Ambroz falls on the shore", "hit_ambroz", { pleads, first });
+  /** Back to Mateus for the pay and the next name. */
+  const paid = async (sum: number, next: string) => {
+    const money = Number(await p.get("money"));
+    await p.go("Hit_house");
+    const word = await p.talk("Mateus Santos", ["hit1", "hit2", "hit3", "hit4"]);
+    await p.wait(1);
+    check(`Mateus pays ${sum}`, Number(await p.get("money")) === money + sum, [money, await p.get("money")]);
+    await is(`and sends the player after ${next}`, `mark_${next}`, word);
+  };
+  await paid(3000, "geffrey");
+  await p.go("Hit_house1");
+  const met = await p.spokenTo(20, []); // and Bucho's word straight after
+  await p.wait(1);
+  const guard = await p.fell("Bucho");
+  const plea = await p.spokenTo(20, ["exit_kill"]);
+  await p.wait(1);
+  const second = await p.fell("Geffrey Bampfylde");
+  await is("Bucho and then Geffrey fall in Greenford", "hit_geffrey", { met, guard, plea, second });
+  await paid(4500, "pepin");
+  await p.go("QC_port");
+  const thought = await p.spokenTo(15, ["hit_qc_exit"]);
+  await p.wait(1);
+  const pepin = await p.talk("Pepin Bertillon", ["exit_kill"]);
+  await p.wait(1);
+  const third = [await p.fell("Bertillon's guard1"), await p.fell("Bertillon's guard2"), await p.fell("Pepin Bertillon")];
+  await p.wait(2);
+  await is("Pepin and his guards fall in Quebradas Costillas", "hit_pepin", { thought, pepin, third });
+  await paid(7000, "amerigo");
+  await p.go("Hit_house2");
+  const mark = await p.spokenTo(20, ["exit_kill"]);
+  await p.wait(1);
+  const fourth = await p.fell("Amerigo Vieira");
+  await is("Amerigo falls", "hit_amerigo", { mark, fourth });
+  await paid(10000, "vito");
+  await p.go("Conceicao_church");
+  const turn = await p.talk("Vito Leone", ["9", "10", "exit_hit"]);
+  await p.wait(1);
+  await is("Vito turns the player on Mateus", "mark_mateus", turn);
+  await p.go("Muelle_tavern_upstairs");
+  const last = await p.spokenTo(20, []);
+  await p.wait(1);
+  const fifth = await p.fell("Mateus Santos");
+  await is("Mateus falls upstairs in Isla Muelle's tavern", "hit_mateus", { last, fifth });
+  const money = Number(await p.get("money"));
+  await p.go("Muelle_tavern", "goto", "goto7");
+  const thanks = await p.spokenTo(20, []);
+  await p.wait(6);
+  check("Vito pays 10000", Number(await p.get("money")) === money + 10000, { thanks, money: [money, await p.get("money")] });
+  check("the page closes", (await state()) === "end" && (await p.book("Hitman"))?.complete === 1, { state: await state(), book: await p.book("Hitman") });
+  check("the player has their legs back", (await p.at()).type !== "actor", await p.at());
+});
+
+play("animists", async (p) => {
+  // Given: Father Bernard's own errand done and a good name. The letters go sealed to those they are for, the bark is
+  // saved, and the teacher talks because de Masse is along.
+  await p.friends("england", "france", "spain", "holland", "portugal", "pirate");
+  await p.set("reputation", 70);
+  await p.set("skill.Leadership", 8);
+  await p.set("quest.Story_LeavingOxbay.over", "yes"); // the invasion is long past
+  await p.page.evaluate(() => (window as any).potc.session.characterAt((window as any).potc.session.indexOf("Father Bernard")).set("quest.church_help", "done"));
+  const state = () => p.get("quest.ANIMISTS");
+  const is = async (what: string, want: string, detail: unknown) => {
+    const right = (await state()).toLowerCase() === want;
+    check(what, right, { state: await state(), detail, at: await p.at() });
+    if (!right) throw new Error("stopped there");
+  };
+  await p.go("Douwesen_town");
+  await is("a mother in Douwesen has lost her child", "begin", await p.talk("Lisebet Schefold", ["talk_1"]));
+  await p.go("Douwesen_townhall");
+  await is("the governor asks the player to look into it", "to_douwesen_tavern", await p.talk("Reynard Grueneveldt", ["quests", "animists_1", "animists_5"]));
+  await p.go("Douwesen_tavern");
+  await is("a drinker sends the player to Greenford", "to_greenford", await p.talk("Gheraed Drabbe", ["talk_1"]));
+  await p.go("Greenford_tavern");
+  await is("Balltesar sells a name for a coin", "to_qc", await p.talk("Balltesar Figueiredo", ["animists_1", "animists_3"]));
+  await p.go("QC_tavern");
+  let word = await p.talk("Ines Diaz", ["quests", "animists"]);
+  if ((await state()) === "to_qc") word = await p.talk("Ines Diaz", ["quests", "animists"]);
+  await is("Ines Diaz knows of a lost frigate", "frigate_lost", word);
+  await p.go("Redmond_church");
+  word = await p.talk("Father Bernard", ["quest lines", "animists_letter"]);
+  if (/lost/i.test(await state())) word = await p.talk("Father Bernard", ["quest lines", "animists_letter"]);
+  await is("Father Bernard gives a letter for Isla Muelle", "letter_to_domingues", word);
+  await p.sail("IslaMuelle");
+  const shore = await p.spokenTo(40, ["prepare_fight"]);
+  await p.wait(1);
+  const men = [await p.fell("Mystery_Man_01"), await p.fell("Mystery_Man_02"), await p.fell("Mystery_Man_03")];
+  await p.wait(2);
+  check("three strangers on the shore want it, and fall", men.every((m) => m === "fought"), { shore, men, at: await p.at() });
+  await p.go("Muelle_church");
+  await is("Father Domingues sends the player to the bark's help", "to_barkue", await p.talk("padre Domingues", ["quests", "letter_good"]));
+  await p.wait(1);
+  await p.sail("Oxbay");
+  await p.wait(2);
+  const drowned = await p.sunk("Mystery_Man_01", "Mystery_Man_02");
+  const saved = await p.spokenTo(40, []);
+  await p.wait(5);
+  await is("the bark is saved, and Mergildo comes along", "to_barkue_complete", { drowned, saved });
+  await p.go("Muelle_church");
+  await is("Father Domingues gives the answer", "letter_to_father_bernard", await p.talk("padre Domingues", ["quests", "to_barkue_complete"]));
+  await p.wait(1);
+  await p.go("Quest_Muelle_town_01");
+  const again = await p.spokenTo(20, []);
+  await p.wait(2);
+  const more = [await p.fell("Mystery_Man_01"), await p.fell("Mystery_Man_02"), await p.fell("Mystery_Man_03")];
+  const alone = await p.spokenTo(20, []);
+  check("they try again in town, and fall", more.every((m) => m === "fought") && /muelle_port/i.test(alone?.place ?? ""), { again, more, alone });
+  await p.go("Redmond_church");
+  const bernard = await p.talk("Father Bernard", ["quest lines", "letter_to_father_bernard"]);
+  const gareth = await p.spokenTo(20, []);
+  await p.wait(3);
+  const church = [await p.fell("father Gareth"), await p.fell("Mystery_Man_01"), await p.fell("Mystery_Man_02"), await p.fell("Mystery_Man_03")];
+  const after = await p.spokenTo(30, []);
+  check("Father Gareth shows whose man he is, and falls with his friends", church.every((m) => m === "fought"), { bernard, gareth, church });
+  const masse = await p.spokenTo(20, []);
+  await p.wait(1);
+  await is("de Masse joins", "to_muelle_for_rumors", { after, masse });
+  await p.go("Muelle_tavern");
+  const rumour = await p.talk("claudio burrieza", ["quests", "to_muelle_for_rumors"]);
+  await p.go("Muelle_town_01");
+  const jordano = await p.spokenTo(20, []);
+  await is("Jordano is caught lying", "to_greenford_for_teacher", { rumour, jordano });
+  await p.go("Greenford_tavern");
+  await is("Greenford's innkeeper: the man is in prison", "to_prison_for_teacher", await p.talk("Simon Hanpool", ["quests", "to_greenford_for_teacher", "to_greenford_for_teacher_2", "animists"]));
+  await p.go("Greenford_prison");
+  await is("the commandant lets the player at him", "dopros", await p.talk("Greenford Prison Commendant", ["dopros"]));
+  await p.wait(2);
+  const told = await p.talk("Mystery_Man_01", ["dopros_2"]);
+  await p.wait(2);
+  await p.go("Muelle_ANIMISTS", "goto", "goto37");
+  const master = await p.spokenTo(20, []);
+  await p.wait(2);
+  const end = await p.fell("Dark teacher");
+  await p.wait(2);
+  await is("their master falls", "completed", { told, master, end });
+  await p.sail("IslaMuelle");
+  await p.wait(3);
+  const ship = await p.sunk("Dark Captain");
+  await p.wait(3);
+  check("the black frigate comes for him, and the page closes when she is sunk", ship === 1 && (await p.book("ANIMISTS"))?.complete === 1, { ship, book: await p.book("ANIMISTS") });
+  const money = Number(await p.get("money"));
+  await p.go("Redmond_church");
+  const bless = await p.talk("Father Bernard", ["quest lines", "destroyed_sekt"]);
+  check("Father Bernard gives 15000", Number(await p.get("money")) === money + 15000, bless);
+  await p.go("Douwesen_townhall");
+  await p.talk("Reynard Grueneveldt", ["quests", "animists_completed"]);
+  check("the governor hears of it", (await p.get("quest.ANIMISTS", "Reynard Grueneveldt")) === "completed");
+  await p.go("Douwesen_town");
+  await p.talk("Lisebet Schefold", ["destroyed_sekt"]);
+  check("and the mothers", (await p.get("quest.ANIMISTS", "Lisebet Schefold")) === "completed");
+});
+
+play("artois", async (p) => {
+  // Artois saved, lost to the pirates, won back after his trial, shot, healed, and right about the treasure.
+  await p.friends("england", "france", "spain", "holland", "portugal", "pirate");
+  await p.set("money", 20000);
+  await p.set("reputation", 60);
+  await p.set("quest.generate_convoy_quest_progress", ""); // a merchant's convoy behind him: the gunman waits for that
+  await p.set("quest.Story_LeavingOxbay.over", "yes");
+  await p.go("QC_town");
+  const nigel = await p.spokenTo(60, ["continue"]);
+  await p.wait(1);
+  const fell = await p.fell("Nigel Blythe");
+  const thanks = await p.spokenTo(20, ["listed"]);
+  await p.wait(2);
+  const aboard = () => p.page.evaluate(() => { const { vm, player, indexOf } = (window as any).potc.session; const i = (window as any).potc.session.indexOf("Artois Voysey"); return [1, 2, 3].some((n) => Number(vm.call("GetOfficersIndex", [player, n])) === i); });
+  check("Artois is saved from Nigel and joins", await aboard(), { nigel, fell, thanks });
+  await p.go("Conceicao_port");
+  const gone = await p.spokenTo(15, []);
+  await p.wait(1);
+  check("he goes missing in Conceicao", (await p.get("quest.Voysey_lost")) === "1" && !(await aboard()), gone);
+  await p.go("Conceicao_tavern");
+  let host = await p.talk("Duarte Correja", ["rumours", "artois"]);
+  if (!host.includes("artois")) host = await p.talk("Duarte Correja", ["rumours", "artois"]);
+  check("the innkeeper saw him go upstairs", (await p.get("quest.Voysey_lost")) === "2", host);
+  await p.go("Conceicao_tavern_upstairs");
+  const found = await p.spokenTo(20, []);
+  if (!found) throw new Error("stopped there");
+  const arrest = await p.spokenTo(30, ["court"]);
+  check("soldiers find the player with a body", !!arrest?.went.includes("court"), { found, arrest });
+  const trial = [];
+  for (let i = 0; i < 6; i++) {
+    const next = await p.spokenTo(20, []);
+    if (!next) break;
+    trial.push(next);
+  }
+  check("the governor hears a witness and lets the player go", trial.some((t) => t.by === "witness") && !trial.some((t) => t.went.includes("quests")) && /townhall/i.test(trial[0].place), trial.map((t) => `${t.by}: ${t.went}`));
+  await p.go("Conceicao_town_exit");
+  await p.wait(8);
+  const pirates = await p.talk("Pirates_1", []);
+  await p.wait(1);
+  const men = [await p.fell("Pirates_1"), await p.fell("Pirates_2"), await p.fell("Pirates_3")];
+  const freed = await p.spokenTo(30, ["continue6"]);
+  await p.wait(2);
+  check("three pirates held him outside the town; he is free", men.every((m) => m === "fought") && (await aboard()), { pirates, men, freed });
+  await p.go("QC_port");
+  const shot = await p.spokenTo(25, []);
+  const doctor = await p.spokenTo(25, ["doctor_3", "exit_doctor_good"]);
+  const well = await p.spokenTo(30, []);
+  await p.wait(2);
+  check("he is shot, and a doctor saves him", !!doctor?.went.includes("exit_doctor_good") && (await p.get("quest.artois_line")) === "completed", { shot, doctor, well });
+  let money = Number(await p.get("money"));
+  await p.go("Douwesen_Shore_ship", "randitem", "randitem1");
+  await p.wait(2);
+  check("the treasure is where he said: 50000", Number(await p.get("money")) === money + 50000, [money, await p.get("money"), await p.at()]);
+  money = Number(await p.get("money"));
+  await p.go("Redmond_church");
+  const gift = await p.talk("Father Bernard", ["quest lines"]);
+  await p.wait(1);
+  check("his share goes to the church, and the page closes", Number(await p.get("money")) === money - 4000 && (await p.book("Artois"))?.complete === 1, { gift, book: await p.book("Artois") });
+});
+
+play("nigel", async (p) => {
+  // The other side: Nigel kills Artois and is hired. The player never finds the time for his errands, but the original loses him.
+  await p.friends("england", "france", "spain", "holland", "portugal", "pirate");
+  await p.set("money", 50000);
+  await p.set("reputation", 60);
+  await p.set("quest.Story_LeavingOxbay.over", "yes");
+  await p.go("QC_town");
+  const asks = await p.spokenTo(60, ["kill_art"]);
+  const hire = await p.spokenTo(40, ["listed_prepare", "listed_prepare_2", "listed"]);
+  await p.wait(2);
+  const along = () => p.page.evaluate(() => { const { vm, player } = (window as any).potc.session; const s = (window as any).potc.session; return Number(vm.call("FindFellowTravellers", [player, s.characterAt(s.indexOf("Nigel Blythe"))])); });
+  check("Nigel kills Artois and is hired for 3000", !!hire?.went.includes("listed") && (await along()) > 0 && (await p.get("money")) === "47000", { asks, hire, along: await along(), money: await p.get("money") });
+  await p.go("Oxbay_port");
+  const gone = await p.spokenTo(15, []);
+  await p.wait(1);
+  await p.go("Oxbay_tavern");
+  await p.wait(1);
+  const setup = await p.talk("Nigel Blythe", ["setup_con1", "setup_con2", "cargo_off"]);
+  await p.wait(1);
+  check("he has an errand in Oxbay's tavern, and comes back without it", setup.includes("cargo_off") && (await along()) > 0, { gone, setup, along: await along() });
+  await p.go("Conceicao_port");
+  const again = await p.spokenTo(15, []);
+  await p.go("Conceicao_tavern");
+  await p.wait(1);
+  // The quest seats him at sit12, and that tavern has eight seats: LoginCharacter deletes whoever cannot be placed. So the
+  // original loses him here as well, whichever way his first errand went, and nothing after this can be reached.
+  const lost = await p.talk("Nigel Blythe", []);
+  check("the original seats him where there is no seat, and he is gone for good", lost === "Nigel Blythe is not here" && (await p.get("location.locator", "Nigel Blythe")) === "sit12", { again, lost });
+});
+
+play("church-bad", async (p) => {
+  // The letters' other ending: the Dutchman is killed, and Father Bernard hears of it.
+  await p.page.evaluate(() => (window as any).potc.session.characterAt((window as any).potc.session.indexOf("Father Bernard")).set("quest.church_help", "to_dautch"));
+  const state = () => p.get("quest.church_help", "Father Bernard");
+  await p.go("Yedam Kinne_house");
+  const words = await p.talk("Yedam Kinne", ["bad", "bad_2"]);
+  await p.wait(2);
+  const fight = await p.fell("Yedam Kinne");
+  check("hard words, and the Dutchman draws and falls", (await state()) === "bad_dautch" && fight === "fought", { words, fight });
+  const money = Number(await p.get("money"));
+  await p.go("Redmond_church");
+  const verdict = await p.talk("Father Bernard", ["quest lines", "church_help_done", "church_help_bad", "church_help_bad_2"]);
+  check("Father Bernard pays all the same, and is done", (await state()) === "done" && Number(await p.get("money")) === money + 2500, { state: await state(), verdict });
+});
+
+/** Lucas's quest as far as his father's offer. */
+async function lucasFound(p: Hands): Promise<void> {
+  await p.set("rank", 4);
+  await p.set("reputation", 60);
+  await p.friends("spain", "france", "england");
+  await p.go("Muelle_residence");
+  await p.wait(2);
+  await p.talk("Joaquin Da Saldanha", []);
+  await p.go("Redmond_tavern");
+  for (let i = 0; i < 2 && (await p.get("quest.Lucas")) === "search"; i++) await p.talk("Charles Windem", ["quest lines", "quest lines_1", "find_lucas2"]);
+  await p.wait(1);
+  await p.go("Redmond_jungle_01");
+  await p.talk("Arabella Silehard", []);
+  await p.wait(1);
+  await p.go("Muelle_residence");
+}
+
+play("lucas-refused", async (p) => {
+  await lucasFound(p);
+  const no = await p.talk("Joaquin Da Saldanha", ["ransom_lucas1", "ransom_lucas2", "exit_ransom_refused"]);
+  await p.wait(6);
+  check("the player will not carry the ransom, and the page closes", no.includes("exit_ransom_refused") && (await p.book("Lucas"))?.complete === 1, { no, book: await p.book("Lucas") });
+  check("the governor walks out, and the player is free", (await p.get("location", "Joaquin Da Saldanha")) === "none" && (await p.at()).type !== "actor", [await p.get("location", "Joaquin Da Saldanha"), await p.at()]);
+});
+
+play("lucas-killed", async (p) => {
+  await lucasFound(p);
+  await p.talk("Joaquin Da Saldanha", []);
+  await p.wait(1);
+  await p.set("money", 500); // the ransom went on something else
+  await p.go("Falaise_de_fleur_tavern");
+  await p.spokenTo(10, ["exit_sign"]);
+  await p.spokenTo(15, []);
+  await p.wait(12);
+  await p.go("Falaise_de_fleur_location_03");
+  await p.wait(20);
+  await p.go("Ransom_house_f1");
+  await p.spokenTo(20, []);
+  const deal = await p.spokenTo(50, ["pay", "exit_kill"]);
+  await p.wait(2);
+  check("no money, and Lucas dies", !!deal?.went.includes("exit_kill") && Number(await p.get("chr_ai.hp", "Lucas Da Saldanha")) <= 0, { deal, hp: await p.get("chr_ai.hp", "Lucas Da Saldanha") });
+  const fight = [await p.fell("Billy Brock"), await p.fell("Francis Snake")];
+  await p.wait(6);
+  check("his kidnappers fight and fall", fight.every((f) => f === "fought"), fight);
+  check("Spain turns on the player, and the page closes", (await p.book("Lucas"))?.complete === 1 && (await p.nation("spain")) === "enemy", { book: await p.book("Lucas"), spain: await p.nation("spain") });
+});
+
+play("ogario", async (p) => {
+  // Main story, in the pirates' tavern after the storm: the player asks Anacleto for a ship and beats his man Serrao.
+  await p.friends("holland", "pirate");
+  await p.set("quest.main_line", "to_douwesen_pirates");
+  await p.page.evaluate(() => {
+    const { vm } = (window as any).potc.session;
+    const s = (window as any).potc.session;
+    vm.entry("ChangeCharacterAddressGroup", [s.characterAt(s.indexOf("Anacleto Rui Sa Pinto")), "Pirate_tavern", "sit", "sit4"]);
+  });
+  await p.go("Pirate_tavern");
+  const asks = await p.talk("Anacleto Rui Sa Pinto", ["talk_in_tavern", "captain", "captain_2", "captain_3", "exit_captain"]);
+  await p.wait(4);
+  await p.wounded("Gervasio Serrao", 10);
+  const beaten = await p.spokenTo(20, ["about_hire"]);
+  await p.wait(2);
+  check("Serrao is beaten, and spared", (await p.get("quest.main_line")) === "defeat_serrao", { asks, beaten, at: await p.at() });
+  const luck = await p.talk("Anacleto Rui Sa Pinto", ["captain_4", "captain5", "luck_exit"]);
+  const wilfred = await p.spokenTo(20, []);
+  await p.wait(2);
+  check("Wilfred gives his brig, and a man to kill", !!wilfred && /bythesea/i.test(wilfred.by) && (await p.get("ship.name")) === "Lucky" && (await p.book("Kill_Ogario"))?.complete === 0, { luck, wilfred, ship: await p.get("ship.name"), book: await p.book("Kill_Ogario") });
+  // Wifred_give_to_us_ship means to open Ogarrio's door in Isla Muelle, and turns the house's own door on itself instead.
+  const doors = await p.page.evaluate(() => {
+    const { vm } = (window as any).potc.session;
+    const all = vm.globals.get("locations") as any[];
+    return all.filter((l) => l?.get?.("id") && !/ogarrio/i.test(l.get("id"))).filter((l) => [...Array(20)].some((_, i) => /ogarrio/i.test(String(l.get(`reload.l${i}.go`))))).map((l) => l.get("id"));
+  });
+  check("the original has no door to his house: the quest ends there", doors.length === 0, doors);
+});
+
+await Promise.all(Array.from({ length: LANES }, async () => {
+  for (let next = quests.shift(); next; next = quests.shift()) await next();
+}));
 await browser.close();
 console.log(failures ? `${failures} failed` : "all passed");
 process.exit(failures ? 1 : 0);

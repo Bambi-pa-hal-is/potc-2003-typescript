@@ -4309,6 +4309,7 @@ export class Game {
     this.closeDialog();
     this.speaker = null;
     this.afterTalk = "";
+    this.heldTalks = [];
     this.travel = null;
     await this.bootScripts(false);
     this.startClock();
@@ -4364,6 +4365,8 @@ export class Game {
   private playerHp = NaN;
   /** A quest for the end of the conversation an actor started. */
   private afterTalk = "";
+  /** Told to start another conversation while in one: the original's world stands still for a talk, so it comes after. */
+  private heldTalks: [Obj, Order][] = [];
   /** locCameraToPos: where the scene holds the camera (it looks at the player from there), and where it is on its way. */
   private cameraSpot: Vec3 | null = null;
   private cameraEye: THREE.Vector3 | null = null;
@@ -4373,6 +4376,7 @@ export class Game {
   private readonly absentSince = new Map<Obj, number>();
   private readonly stage: Stage = {
     order: (who, order) => {
+      if (order?.kind === "dialog" && this.status.dialog && this.speaker?.sheet === who) return void this.heldTalks.push([who, order]);
       const person = this.people.find((p) => p.sheet === who);
       if (person?.hostile && order?.kind !== "attack") this.calmDown(person);
       const before = this.orders.get(who);
@@ -4836,6 +4840,13 @@ export class Game {
     if (order.kind === "dialog") {
       // A scene can hand the player the first word, as the tavern does with Massoni.
       const partner = this.people.find((p) => p.sheet === order.to);
+      // Made or moved here by the same script (the beggar in Conceicao's tavern room): on the way in, not absent.
+      if (!partner && order.to && order.to !== me && order.to.get("location").toLowerCase() === this.location?.id.toLowerCase()) {
+        const waited = (this.absentSince.get(order.to) ?? 0) + dt;
+        this.absentSince.set(order.to, waited);
+        if (waited < ABSENT_ARRIVING_SECONDS) return;
+      }
+      if (order.to) this.absentSince.delete(order.to);
       // LAi_ActorDialog walks them up to each other first (Rheims's house: from the door to Danielle by the bodies). Out of
       // time on the way they talk from where they are (LAi_tmpl_follow_Teleport puts the player on their own spot).
       // LAi_ActorDialogNow has no time at all.
@@ -5250,6 +5261,7 @@ export class Game {
     }
     this.travel = null;
     this.afterTalk = "";
+    this.heldTalks = [];
     this.fightLocked = false;
     this.peopleDefs.forEach((def, i) => {
       const sheet = this.sheets.get(def);
@@ -7094,6 +7106,7 @@ export class Game {
       this.speaker = null;
       if (this.afterTalk) this.questDone(this.afterTalk);
       this.afterTalk = "";
+      for (const [who, order] of this.heldTalks.splice(0)) if (who.get("chr_ai.type").toLowerCase() === "actor") this.stage.order(who, order);
     }
     this.updateRansack();
     this.updateMenus();

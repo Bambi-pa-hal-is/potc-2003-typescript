@@ -85,6 +85,7 @@ await page.evaluate(() => {
   const g = (window as any).potc;
   const near = g.enemies[0].war.helm;
   g.seaYaw = Math.atan2(near.x - g.helm.x, near.z - g.helm.z);
+  g.flagship.invulnerable = true; // Oxbay's fort is French here, and shells her
   g.helm.x = near.x + 300;
   g.helm.z = near.z + 100;
 });
@@ -99,7 +100,7 @@ await page.evaluate(() => {
 await page.waitForTimeout(1500);
 const angry = await ships();
 check("a shot turns the whole group hostile", angry.every((s: any) => s.hostile), angry.map((s: any) => s.hostile));
-check("she sets sail", angry.every((s: any) => s.sail === 1), angry.map((s: any) => s.sail));
+check("she sets sail", angry.every((s: any) => s.sail > 0), angry.map((s: any) => s.sail));
 check("no leaving with them within 400 m", !(await page.evaluate(() => (window as any).potc.mayLeaveSea())));
 await page.evaluate(() => {
   const g = (window as any).potc;

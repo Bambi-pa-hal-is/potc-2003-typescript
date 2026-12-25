@@ -529,4 +529,51 @@ describe("booting the real game", () => {
     expect(location(session, "Falaise_de_fleur_tavern")?.get("reload.l2.go")).toBe("Falaise_de_fleur_tavern_upstairs");
     expect(session.player.get("quest.Story_BerangereStartTalkingToBlaze.win_condition")).toBe("Story_BerangereStartTalkingToBlaze");
   });
+
+  it("lets AIAttack.c share out the tasks of a sea fight, and break it off", () => {
+    const { vm } = session;
+    const ids = ["Remy Gatien", "Yves Giner", "Begon Monchaty"];
+    const captains = ids.map((id) => session.characterAt(session.indexOf(id)));
+    const hull = session.player.get("Ship.HP");
+    vm.globals.set("bseaactive", 1);
+    vm.entry("Group_CreateGroup", ["ai_squadron"]);
+    for (const c of captains) {
+      vm.entry("Group_AddCharacter", ["ai_squadron", c.get("id")]);
+      c.set("Ship.HP", 1000);
+      vm.call("LAi_SetCurHPMax", [c]); // an earlier test has sunk two of them
+    }
+    const login = () => shops.loginSeaGroups([{ id: "ai_squadron", ships: captains, yaw: 0 }], []);
+    login();
+    expect(captains.map((c) => shops.shipTask(c).task)).toEqual(["none", "none", "none"]);
+
+    // Struck by a stronger player they run, by a weaker one they fight.
+    session.player.set("Ship.HP", 5000);
+    shops.attackGroup("ai_squadron");
+    expect(captains.map((c) => shops.shipTask(c).task)).toEqual(["runaway", "runaway", "runaway"]);
+    session.player.set("Ship.HP", 500);
+    shops.attackGroup("ai_squadron");
+    expect(captains.map((c) => shops.shipTask(c))).toMatchObject(captains.map(() => ({ task: "attack", target: session.mainIndex })));
+    expect(shops.atWar(captains[1], "ai_squadron", session.player, null)).toBe(true);
+
+    // 3000 of hull against 3500 near them is still a fight for a war group; against 4000 it is not.
+    shops.attackHp = () => 3500;
+    shops.checkGroupTask("ai_squadron");
+    expect(shops.shipTask(captains[0]).task).toBe("attack");
+    shops.attackHp = (group, distance) => (group === "ai_squadron" && distance === 300 ? 4000 : 0);
+    shops.checkGroupTask("ai_squadron");
+    expect(shops.shipTask(captains[0]).task).toBe("runaway");
+
+    // Locked, as quests and battles met on the map are, they never break off.
+    vm.entry("Group_SetTaskAttack", ["ai_squadron", "OurGroup"]);
+    vm.entry("Group_LockTask", ["ai_squadron"]);
+    login();
+    shops.checkGroupTask("ai_squadron");
+    expect(shops.shipTask(captains[2]).task).toBe("attack");
+
+    shops.attackHp = () => 0;
+    vm.entry("Group_DeleteGroup", ["ai_squadron"]);
+    vm.entry("Group_DeleteGroup", ["OurGroup"]);
+    vm.globals.set("bseaactive", 0);
+    session.player.set("Ship.HP", hull);
+  });
 });

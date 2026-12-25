@@ -5,7 +5,7 @@
 
 export const WIND_NORMAL_POWER = 20;
 export const KNOTS_TO_METRES = 1853 / 3600;
-const MASS_INERTIA = 0.1; // State.fMassInertia
+export const MASS_INERTIA = 0.1; // State.fMassInertia
 const MIN_SAIL_SPEED = 0.1;
 const SAIL_RATE = 0.4; // how fast canvas is set or furled, per second
 
@@ -66,7 +66,8 @@ export function maxSpeedY(s: ShipStats, load: number, sailing: number, sail: num
   return (result * s.turnRate) / 444.444;
 }
 
-export type SailOrder = 0 | 0.5 | 1;
+/** The player sets 0, 0.5 or 1. AIShipSpeedController gives anything between. */
+export type SailOrder = number;
 
 export class Helm {
   x = 0;

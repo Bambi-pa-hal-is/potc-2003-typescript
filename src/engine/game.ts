@@ -19,7 +19,9 @@ import { FireEffects } from "./shipfire";
 import { SeaParticles, type ParticleSystem } from "./particles";
 import { dropCargo, goodDepth, PICKUP_CHECK_SECONDS, type FloatingGood } from "./seagoods";
 import { Battery, cannonDamage, FORT_ABORDAGE, FORT_NORMAL } from "./fort";
-import { branderDistance, BRANDER_FUSE, detonate, ramShips, rigDamageFactor, SIDES, Ball, BALL_TIME_SCALE, CANNON_12, fightOrders, fleeOrders, followOrders, maxRange, sail, Warship, type Orders, type SeaPerks, type ShipClass } from "./seabattle";
+import { Captain, type Shot, type Task, type Waters } from "./captain";
+import { parseGraph, SeaChart } from "./seachart";
+import { branderDistance, BRANDER_FUSE, detonate, ramShips, rigDamageFactor, SIDES, Ball, BALL_TIME_SCALE, CANNON_12, maxRange, Warship, type SeaPerks, type ShipClass } from "./seabattle";
 import { MapCompass, MapCounter } from "./mapcounter";
 import { Splashes } from "./splash";
 import { Rain } from "./rain";
@@ -254,7 +256,10 @@ interface SeaEnemy {
   /** Killed by shot or fire, and so may blow up; or blown up as a fire-ship, and so does. */
   shotDown?: boolean;
   blownUp?: boolean;
-  /** AIShipMoveController's look ahead for land: when to look again, and which way she is turning off it. */
+  /** At her wheel, and the seconds to her next Ship_CheckSituation. */
+  master?: Captain;
+  situation?: number;
+  /** When to look again whether she has struck land, and which way she is turning off it. */
   shoreCheck?: number;
   shoreTurn?: number;
 }
@@ -309,7 +314,6 @@ const FANTOM_SLOTS = 32;
 /** MIN_ENEMY_DISTANCE_TO_DISABLE_MAP_ENTER, and the same for coming ashore. */
 const MIN_ENEMY_DISTANCE = 400;
 /** How far a companion looks for a ship to fight. */
-const COMPANION_SIGHT = 900;
 /** AIGroup::fDistanceBetweenGroupShips: a group lies in line astern. */
 const GROUP_SPACING = 250;
 const RELATION_CHECK_SECONDS = 1;
@@ -480,6 +484,10 @@ export class Game {
   private commandsAtSea = false;
   /** SeaAI_SailToCharacter: the ship the helm is steering for, until a key takes the helm back. */
   private sailTarget: Warship | null = null;
+  /** The way round the land here, for the captains. */
+  private seaChart: SeaChart | null = null;
+  private readonly relations = new Map<string, boolean>();
+  private readonly groupClocks = new Map<string, number>();
   /** Ship_Turn180's TmpPerks.Turn: what is left of the half turn. */
   private turnLeft = 0;
   /** BallSplash: where balls fall in. */
@@ -1528,6 +1536,8 @@ export class Game {
       geometry.computeBoundsTree();
       this.colliders.push(new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ side: THREE.DoubleSide })));
     }
+    this.seaChart = null;
+    if (geometry && island) await this.chartIsland(`RESOURCE/foam/islands/${island.model}.ini`, shoreMap, geometry);
     this.locators = locatorFile ? parseGm(locatorFile).labels : [];
     for (const foe of foes) {
       const spot = foe.locator && this.findLocator(foe.locator.group, foe.locator.name);
@@ -1598,6 +1608,8 @@ export class Game {
     await this.loginForts(island, base, lighting);
     this.shots = [];
     this.enemies = [];
+    this.relations.clear();
+    this.groupClocks.clear();
     foes.forEach((foe, i) => {
       const model = foeModels[i];
       if (!model) return;
@@ -1632,6 +1644,7 @@ export class Game {
       h.sail = foe.friend ? 1 : foe.sinking || !fights ? 0 : 1;
       this.enemies.push({ war, model, sunk: 0, captain, width, hostile: fights && !foe.sinking, group: foe.group ?? null, friend: foe.friend, slot: foe.line });
     });
+    this.loginGroups(shops);
     const hostile = this.enemies.some((e) => e.hostile);
     this.seaYaw = helm.yaw;
     this.seaPitch = SEA_PITCH; // the map leaves the camera looking almost straight down
@@ -1649,6 +1662,47 @@ export class Game {
     await this.releaseGulls([{ x: 0, z: 0 }]);
     this.loading = false;
     this.fadeIn(SEA_FADE_IN);
+  }
+
+  /** The groups on the water, told to the scripts with their tasks. */
+  private loginGroups(shops: Shops): void {
+    shops.attackHp = (group, distance) => this.attackHp(group, distance);
+    const groups = new Map<string, { id: string; ships: Obj[]; yaw: number }>();
+    for (const { group, captain, friend, war } of this.enemies) {
+      if (!group || friend || war.sinking) continue;
+      const entry = groups.get(group) ?? { id: group, ships: [], yaw: war.helm.yaw };
+      entry.ships.push(captain);
+      groups.set(group, entry);
+    }
+    shops.loginSeaGroups([...groups.values()], this.enemies.filter((e) => e.friend).map((e) => e.captain));
+    for (const e of this.enemies) if (e.group && !e.friend && !e.war.sinking && shops.isEnemy(e.captain, e.group)) this.turnHostile(e);
+  }
+
+  /** ISLAND's graph and depths, with the land's own model for island_trace. */
+  private async chartIsland(ini: string, shore: ShoreMap | null, land: THREE.BufferGeometry): Promise<void> {
+    land.computeBoundingBox();
+    const { min, max } = land.boundingBox!;
+    const reach = 25; // vBoxSize and 50 more, halved
+    const image = shore?.texture.image as { data: Uint8Array; width: number } | undefined;
+    const { x = 0, y = 0, z = 0, w = 0 } = shore?.bounds ?? {};
+    const points = parseGraph((await gameText(ini)) ?? "");
+    const [mesh] = this.colliders;
+    const caster = new THREE.Raycaster();
+    caster.firstHitOnly = true;
+    this.seaChart = new SeaChart(
+      points,
+      { minX: min.x - reach, maxX: max.x + reach, minZ: min.z - reach, maxZ: max.z + reach },
+      image ? { data: image.data, width: image.width, x, z: y, sizeX: z, sizeZ: w } : null,
+      (from, to) => {
+        const way = new THREE.Vector3(to.x - from.x, 0, to.z - from.z);
+        const length = way.length();
+        if (length < 0.01) return 1;
+        caster.set(new THREE.Vector3(from.x, 0.1, from.z), way.divideScalar(length));
+        caster.far = length;
+        const [hit] = caster.intersectObject(mesh, false);
+        return hit ? hit.distance / length : 1;
+      },
+    );
   }
 
   /** Fort_Login: each fort's walls, and a battery on the locators of its cannons. */
@@ -1970,10 +2024,10 @@ export class Game {
   }
 
   /**
-   * A captain's eye for land, four times a second: shore within two lengths ahead turns her away, the way that is
-   * clearer, and her bow on it stops her with Ship_Ship2IslandCollision's damage, as the player's does.
+   * Ship_Ship2IslandCollision for a captain's ship, looked for four times a second as the player's is. Her feelers
+   * see only what stands out of the water, so on a shoal she backs her way off by the clearer side: that is the port's.
    */
-  private keepOffShore(enemy: SeaEnemy, rudder: number, dt: number): number {
+  private strikeShore(enemy: SeaEnemy, rudder: number, dt: number): number {
     const { war } = enemy;
     const h = war.helm;
     enemy.shoreCheck = (enemy.shoreCheck ?? Math.random() * 0.25) - dt;
@@ -1990,12 +2044,85 @@ export class Game {
       if (power > 1) this.sound.play("coll_ship2rock", { x: h.x, y: 0, z: h.z });
     }
     h.aground = bow;
-    if (bow || ahead(length * 2)) {
-      enemy.shoreTurn = ahead(length * 2, 0.6) && !ahead(length * 2, -0.6) ? -1 : 1;
-      return enemy.shoreTurn;
+    enemy.shoreTurn = bow ? enemy.shoreTurn ?? (ahead(length * 2, 0.6) && !ahead(length * 2, -0.6) ? -1 : 1) : undefined;
+    return enemy.shoreTurn ?? rudder;
+  }
+
+  /** Every ship afloat, and who is at war with whom, for the captains. Asked of the scripts once a second. */
+  private seaWaters(): Waters {
+    const { flagship, shops, relations } = this;
+    const ours = (e: SeaEnemy | undefined) => !e || !!e.friend;
+    const isEnemy = (a: Warship, b: Warship): boolean => {
+      const one = this.enemies.find((e) => e.war === a);
+      const two = this.enemies.find((e) => e.war === b);
+      if (ours(one) && ours(two)) return false;
+      if (ours(one)) return two!.hostile;
+      if (ours(two)) return one!.hostile;
+      if (!one!.group || !two!.group || one!.group === two!.group || !shops) return false;
+      const key = `${one!.group}|${two!.group}`;
+      let war = relations.get(key);
+      if (war === undefined) {
+        try {
+          war = shops.atWar(one!.captain, one!.group, two!.captain, two!.group);
+        } catch (e) {
+          console.warn("GetRelation:", e);
+          war = false;
+        }
+        relations.set(key, war);
+      }
+      return war;
+    };
+    return { ships: [...(flagship ? [flagship] : []), ...this.enemies.map((e) => e.war)].filter((s) => !s.sinking), isEnemy, chart: this.seaChart, random: Math.random };
+  }
+
+  /** The task the scripts gave this captain, with its ship or place on the water. */
+  private taskFor(enemy: SeaEnemy, flagship: Warship): Task {
+    // Ship_SetTaskNone tells the DLL nothing, so with her fuse lit a fire-ship still steers for whom she is to burn.
+    if (enemy.brander) return { kind: "chase", target: enemy.brander.target.war };
+    // AIGroup's login puts the ships of the player's group on their commander.
+    const station: Task = enemy.friend ? { kind: "follow", target: flagship } : { kind: "none" };
+    if (!enemy.group && !enemy.friend) return enemy.hostile ? { kind: "attack", target: flagship } : station;
+    const order = this.shops?.shipTask(enemy.captain);
+    if (!order || order.task === "none") return station;
+    if (order.task === "drift") return { kind: "none" };
+    if (order.task === "runaway") return { kind: "runaway" };
+    const { session } = this;
+    const target = order.target < 0 ? null : order.target === session.mainIndex ? flagship : this.enemies.find((e) => toNumber(e.captain.get("index")) === order.target)?.war;
+    if (order.task === "move" && order.target < 0) return { kind: "move", x: order.x, z: order.z };
+    if (!target || target.sinking) return station;
+    if (order.task === "attack") return { kind: "attack", target };
+    if (order.task === "follow" || order.task === "defend") return { kind: "follow", target };
+    return { kind: order.task === "abordage" ? "close" : "chase", target };
+  }
+
+  /** GrpChkTsk, every two to four seconds for each group with a ship left. */
+  private checkGroups(dt: number): void {
+    const { shops } = this;
+    if (!shops) return;
+    const afloat = new Set(this.enemies.flatMap((e) => (e.group && !e.friend && !e.war.sinking ? [e.group] : [])));
+    for (const group of afloat) {
+      const left = (this.groupClocks.get(group) ?? 2 + Math.random() * 2) - dt;
+      this.groupClocks.set(group, left > 0 ? left : 2 + Math.random() * 2);
+      if (left > 0) continue;
+      this.countHulls();
+      shops.checkGroupTask(group);
     }
-    enemy.shoreTurn = undefined;
-    return rudder;
+  }
+
+  /** Ship.HP for Group_GetPowerHP, which the scripts read off the captains' sheets. */
+  private countHulls(): void {
+    for (const e of this.enemies) if (!e.war.sinking) e.captain.set("Ship.HP", e.war.hp);
+    if (this.flagship) this.session.player.set("Ship.HP", this.flagship.hp);
+  }
+
+  /** AIGroup's GetAttackHP: the hulls of every enemy near the group's commander. */
+  private attackHp(group: string, distance: number): number {
+    const ships = this.enemies.filter((e) => e.group?.toLowerCase() === group.toLowerCase() && !e.war.sinking);
+    const lead = ships.reduce<SeaEnemy | null>((a, b) => (a && (a.slot ?? 0) <= (b.slot ?? 0) ? a : b), null);
+    if (!lead) return 0;
+    const { ships: all, isEnemy } = this.seaWaters();
+    const near = (s: Warship) => Math.hypot(s.helm.x - lead.war.helm.x, s.helm.z - lead.war.helm.z) <= distance;
+    return all.filter((s) => s !== lead.war && isEnemy(lead.war, s) && near(s)).reduce((sum, s) => sum + s.hp, 0);
   }
 
   /**
@@ -2266,7 +2393,7 @@ export class Game {
     });
     const file = toNumber(vm.call("LanguageOpenFile", ["commands_name.txt"]));
     const notes: Record<string, string> = {};
-    for (const key of ["sea_Cancel", "sea_Moor", "sea_SailTo", "sea_Board", "sea_LandTroops", "sea_Map", "sea_Charge", "sea_Speed", "sea_Ability"]) {
+    for (const key of ["sea_Cancel", "sea_Moor", "sea_SailTo", "sea_Board", "sea_LandTroops", "sea_Map", "sea_Charge", "sea_Speed", "sea_Ability", "sea_Attack", "sea_Defend", "sea_SailAway", "sea_HeaveToDrift"]) {
       notes[key] = toText(vm.call("LanguageConvertString", [file, key]));
     }
     const shipsWhere = (wanted: (e: SeaEnemy) => boolean) => this.enemies.flatMap((e, key) => {
@@ -2274,6 +2401,7 @@ export class Game {
       return icon ? [{ key, ...icon, note: e.captain.get("Ship.Name") }] : [];
     });
     const targets = shipsWhere(() => true);
+    const ours = shops?.shipIcon(player) ?? null;
     const enemy = (e: SeaEnemy) => e.hostile && !e.friend;
     const canBurn = attack && usable("Brander");
     const charges = shops?.charges ?? [];
@@ -2291,7 +2419,9 @@ export class Game {
       abilities,
       boardTargets: shipsWhere((e) => enemy(e) && !!shops?.canBeBoarded(e.captain)),
       branders: canBurn ? shipsWhere((e) => !!e.friend && !e.brander && toNumber(vm.call("GetRemovable", [e.captain])) !== 0) : [],
-      branderTargets: shipsWhere(enemy),
+      companions: shipsWhere((e) => !!e.friend && !e.brander),
+      attackTargets: shipsWhere(enemy),
+      defendTargets: [...(ours ? [{ key: -1, ...ours, note: player.get("Ship.Name") }] : []), ...shipsWhere((e) => !!e.friend)],
       items,
       notes,
     };
@@ -2495,6 +2625,14 @@ export class Game {
           this.showMessage(this.convertString("failed to board"));
           this.sailTarget = target.war; // and she sails for her instead
         }
+        return;
+      }
+      case "companion": {
+        const ship = this.enemies[order.ship];
+        const target = order.target === undefined ? undefined : order.target < 0 ? player : this.enemies[order.target]?.captain;
+        if (!ship?.friend || ship.war.sinking || !this.shops) return;
+        const task = { Attack: "Attack", Defend: "Defend", SailAway: "Runaway", HeaveToDrift: "Drift" } as const;
+        this.shops.orderShip(ship.captain, task[order.id], target);
         return;
       }
       case "brander": {
@@ -2905,7 +3043,12 @@ export class Game {
     this.updateForts(dt, flagship);
     this.relationClock -= dt;
     const recheck = this.relationClock <= 0;
-    if (recheck) this.relationClock = RELATION_CHECK_SECONDS;
+    if (recheck) {
+      this.relationClock = RELATION_CHECK_SECONDS;
+      this.relations.clear();
+    }
+    this.checkGroups(dt);
+    const waters = this.seaWaters();
     if (recheck) this.applySeaPerks(flagship, this.session.player); // perks learned or run out at sea
 
     for (const enemy of this.enemies) {
@@ -2928,34 +3071,16 @@ export class Game {
       war.reloading(dt); // every crew loads its guns, not only the player's
       // A quest can turn a group on the player at any time, as Story_French_Squadron does.
       if (recheck && !enemy.hostile && enemy.group && this.shops?.isEnemy(enemy.captain, enemy.group)) this.turnHostile(enemy);
-      // Who she fights: the group her task names while any of it floats, as two encounters met in battle do, else the player once hostile.
-      const target = enemy.friend ? this.hostileNear(war) : this.groupFoe(enemy) ?? (enemy.hostile ? flagship : null);
-      if (target && !war.helm.sail) war.helm.sail = 1;
-      let orders: Orders = !target
-        ? { rudder: 0, fire: null, turn: 0, distance: 0 }
-        : enemy.captain.get("Ship.Mode") === "Trade" && !enemy.friend
-          ? fleeOrders(war, target)
-          : fightOrders(war, target);
-      if (enemy.friend && !target) {
-        const follow = followOrders(war, flagship, enemy.slot ?? 0);
-        war.helm.sail = follow.sail;
-        orders = { rudder: follow.rudder, fire: null, turn: 0, distance: 0 };
-      }
-      if (enemy.brander) {
-        // Straight at her, under all sail; once the fuse is lit nobody is left at the wheel.
-        const { target: prey, fuse } = enemy.brander;
-        const turn = Math.atan2(prey.war.helm.x - h.x, prey.war.helm.z - h.z) - h.yaw;
-        const off = Math.atan2(Math.sin(turn), Math.cos(turn));
-        war.helm.sail = 1;
-        orders = { rudder: fuse !== null || Math.abs(off) < 0.05 ? 0 : Math.sign(off), fire: null, turn: 0, distance: 0 };
-      }
+      const course = (enemy.master ??= new Captain(war)).steer(this.taskFor(enemy, flagship), waters, dt);
+      h.sail = course.sail;
       const before = { x: h.x, z: h.z };
-      sail(war, this.keepOffShore(enemy, orders.rudder, dt), dt, this.wind);
+      h.step(dt, this.strikeShore(enemy, course.rudder, dt), this.wind);
       if (h.aground) {
         h.x = before.x;
         h.z = before.z;
       }
-      this.enemyFire(enemy, orders);
+      this.checkSituation(enemy, dt);
+      this.enemyFire(enemy, enemy.master.aim(waters, dt));
       const ride = sea ? rideWaves(sea.waves, h.x, h.z, h.yaw, war.type.length * 2, war.type.beam * 2) : { y: 0, pitch: 0, roll: 0 };
       model.group.position.set(h.x, ride.y, h.z);
       model.group.rotation.set(ride.pitch, h.yaw, ride.roll, "YXZ");
@@ -3098,37 +3223,34 @@ export class Game {
   onGameOver: (() => void) | null = null;
   /** GameOver has run. */
   over = false;
+  private lastAttack = 0;
   /** Seconds until the game ends with the player's ship. */
   private shipLost = 0;
 
   /** Ship_FireAction, when the player's ball strikes someone not yet at war with them. */
   private provoked(struck: Warship, by: Warship): void {
     const enemy = this.enemies.find((e) => e.war === struck);
-    if (!enemy || enemy.hostile || by !== this.flagship) return;
+    if (!enemy || by !== this.flagship) return;
+    if (enemy.hostile) return this.fireAction(enemy);
     this.shops?.fireAtFriend(enemy.captain, !!this.seaIsland);
     for (const e of this.enemies) if (e === enemy || (e.group && e.group === enemy.group)) this.turnHostile(e);
+    this.fireAction(enemy);
     this.showMessage(`${enemy.captain.get("Ship.Name") || "She"} returns fire!`);
+  }
+
+  /** Every hit by the player makes the group weigh the fight again, once a second at most. */
+  private fireAction({ group, friend }: SeaEnemy): void {
+    if (!group || friend || !this.shops) return;
+    if (performance.now() - this.lastAttack < 1000) return;
+    this.lastAttack = performance.now();
+    this.countHulls();
+    this.shops.attackGroup(group);
   }
 
   /** The player's ship and her companions do not shoot each other. */
   private sameSide(a: Warship, b: Warship): boolean {
     const ours = (w: Warship) => w === this.flagship || this.enemies.some((e) => e.friend && e.war === w);
     return ours(a) && ours(b);
-  }
-
-  /** A companion's target: the nearest ship at war with the player that is still afloat and not far off. */
-  private hostileNear(war: Warship): Warship | null {
-    let best: Warship | null = null;
-    let nearest = COMPANION_SIGHT;
-    for (const other of this.enemies) {
-      if (other.friend || !other.hostile || other.war.sinking) continue;
-      const d = Math.hypot(other.war.helm.x - war.helm.x, other.war.helm.z - war.helm.z);
-      if (d < nearest) {
-        nearest = d;
-        best = other.war;
-      }
-    }
-    return best;
   }
 
   /** Ship_CheckSituation's AITASK_BRANDER, and Ship_BranderDetonate ten seconds after she comes within reach. */
@@ -3246,27 +3368,9 @@ export class Game {
     });
   }
 
-  /** AITASK_ATTACK on another group: the nearest of its ships still afloat. */
-  private groupFoe(enemy: SeaEnemy): Warship | null {
-    const group = enemy.group ? this.shops?.groupTarget(enemy.group) : null;
-    if (!group) return null;
-    const { x, z } = enemy.war.helm;
-    let best: Warship | null = null;
-    let nearest = Infinity;
-    for (const other of this.enemies) {
-      if (other.war.sinking || other.group?.toLowerCase() !== group.toLowerCase()) continue;
-      const d = Math.hypot(other.war.helm.x - x, other.war.helm.z - z);
-      if (d < nearest) {
-        nearest = d;
-        best = other.war;
-      }
-    }
-    return best;
-  }
-
   private turnHostile(enemy: SeaEnemy): void {
     enemy.hostile = true;
-    enemy.war.helm.sail = 1;
+    this.relations.clear();
   }
 
   private hullAt(helm: Helm, width: number): HullAt {
@@ -3701,21 +3805,32 @@ export class Game {
     this.launch(flagship.fire(side, distance, Math.random, turn));
   }
 
-  /** Ship_CheckSituation before each broadside: a new charge means reloading first, and an empty hold means no fire. */
-  private enemyFire(enemy: SeaEnemy, { fire: side, turn, distance }: Orders): void {
-    if (side === null) return;
+  /** Ship_CheckSituation: out of one shot she loads another, and with none left at all she runs, unless she is ours. */
+  private checkSituation(enemy: SeaEnemy, dt: number): void {
+    enemy.situation = (enemy.situation ?? Math.random() * 4) - dt;
+    if (enemy.situation > 0) return;
+    enemy.situation = 2 + Math.random() * 2;
     const { shops } = this;
     const { war, captain } = enemy;
     if (!shops) return;
     const charge = shops.enemyCharge(captain);
-    if (!charge) return;
-    if (charge.good !== war.charge.good) {
+    if (!charge) {
+      if (!enemy.friend && enemy.group) shops.orderShip(captain, "Runaway");
+    } else if (charge.good !== war.charge.good) {
       shops.setCharge(captain, charge);
       war.changeCharge(charge);
-      return;
     }
-    shops.spendShot(captain, charge, war.gunCount(side));
-    this.launch(war.fire(side, distance, Math.random, turn));
+  }
+
+  /** AIShipCannonController: a battery fires if there is a ball aboard for each of its guns. */
+  private enemyFire({ war, captain }: SeaEnemy, shots: Shot[]): void {
+    const { shops } = this;
+    for (const { side, turn, distance } of shots) {
+      const count = war.gunCount(side);
+      if (!shops || shops.shotAboard(captain, war.charge) < count) continue;
+      shops.spendShot(captain, war.charge, count);
+      this.launch(war.fire(side, distance, Math.random, turn));
+    }
   }
 
   /** The battle interface's charge icons: keys 1 to 4 at sea. */

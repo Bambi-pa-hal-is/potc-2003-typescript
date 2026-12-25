@@ -339,6 +339,10 @@ export class Shops {
         void this.store?.remove(plain(args[3]));
         return 1;
       }
+      if (id === code("ai_message_group_get_attack_hp")) {
+        vm.writeRef(5, this.attackHp(plain(args[3]), toNumber(args[4])));
+        return 1;
+      }
       if (id === code("msg_interface_lock_node") || id === code("msg_interface_scroll_change")) return 0;
       return undefined;
     };
@@ -1006,13 +1010,99 @@ export class Shops {
     return [first, first < 0 ? -1 : toNumber(vm.globals.get("iportencounter2") as Value)];
   }
 
-  /** A group's AITASK_ATTACK target, when it is another group and not the player's: a battle between encounters. */
-  groupTarget(group: string): string | null {
+  /** Group_GetAttackHP, which only the ships on the water can answer. */
+  attackHp: (group: string, distance: number) => number = () => 0;
+
+  /**
+   * SeaLogin's end: the player's own group with the companions in it, the captains told their groups, and each group
+   * set its task, which AIAttack.c, AIRunAway.c and AIShip.c share out among the ships as SeaAI.Task.
+   */
+  loginSeaGroups(groups: { id: string; ships: Obj[]; yaw: number }[], companions: Obj[]): void {
+    const { session } = this;
+    const { vm, player, mainIndex } = session;
+    const run = (name: string, ...args: Value[]) => session.events?.run(name, args);
+    const task = (name: string) => vm.defines.get(`aitask_${name}`);
+    const ours = toText(vm.defines.get("player_group") ?? "");
+    const enlist = (captain: Obj, group: string) => {
+      captain.set("SeaAI.Group.Name", group);
+      captain.path("SeaAI", false)?.children.delete("task");
+    };
+    run("Group_DeleteGroup", ours);
+    run("Group_SetGroupCommander", ours, player.get("id"));
+    for (const captain of [player, ...companions]) {
+      enlist(captain, ours);
+      run("Group_AddCharacter", ours, captain.get("id"));
+    }
+    for (const { id, ships } of groups) {
+      if (!this.seaGroup(id)?.get("MainCharacter")) run("Group_SetGroupCommander", id, ships[0].get("id"));
+      for (const captain of ships) enlist(captain, id);
+    }
+    for (const { id, ships, yaw } of groups) {
+      const group = this.seaGroup(id);
+      if (!group) continue;
+      const does = toNumber(group.get("Task"));
+      if (does === task("runaway")) run("Group_SetTaskRunaway", id);
+      else if (does === task("attack") && this.seaGroup(group.get("Task.Target"))) run("Group_SetTaskAttack", id, group.get("Task.Target"));
+      else if (does === task("move")) {
+        const to = group.has("Task.Target.Pos.x")
+          ? [Number(group.get("Task.Target.Pos.x")) || 0, Number(group.get("Task.Target.Pos.z")) || 0]
+          : [10000 * Math.sin(yaw), 10000 * Math.cos(yaw)];
+        run("Group_SetTaskMove", id, ...to);
+      }
+      // The whole group stands to the player as its commander does.
+      const relation = vm.call("GetRelation", [mainIndex, this.commanderOf(id, ships[0])]);
+      for (const captain of ships) run("SetCharacterRelationBoth", toNumber(captain.get("index")), mainIndex, relation);
+    }
+  }
+
+  private seaGroup(id: string): Obj | null {
+    const groups = this.session.vm.globals.get("aigroups") as unknown as Obj[];
+    return (id && groups.find((g) => g?.get?.("id").toLowerCase() === id.toLowerCase())) || null;
+  }
+
+  private commanderOf(group: string | null, captain: Obj): number {
+    const id = group && this.seaGroup(group)?.get("MainCharacter");
+    const index = id ? this.session.indexOf(id) : -1;
+    return index >= 0 ? index : toNumber(captain.get("index"));
+  }
+
+  /** Whether two ships are at war, as their groups' commanders are. */
+  atWar(a: Obj, groupA: string | null, b: Obj, groupB: string | null): boolean {
     const { vm } = this.session;
-    const rGroup = (vm.globals.get("aigroups") as unknown as Obj[]).find((g) => g?.get?.("id").toLowerCase() === group.toLowerCase());
-    if (!rGroup || toNumber(rGroup.get("Task")) !== vm.defines.get("aitask_attack")) return null;
-    const target = rGroup.get("Task.Target");
-    return target && target !== vm.defines.get("player_group") ? target : null;
+    return vm.call("GetRelation", [this.commanderOf(groupA, a), this.commanderOf(groupB, b)]) === vm.defines.get("relation_enemy");
+  }
+
+  /** GrpChkTsk's Group_CheckTask: AIAttack_CheckTask gives new targets for sunk ones, and breaks off a fight that goes badly. */
+  checkGroupTask(group: string): void {
+    const attacks = toNumber(this.seaGroup(group)?.get("Task") ?? "") === this.session.vm.defines.get("aitask_attack");
+    if (attacks && this.seaGroup(this.seaGroup(group)!.get("Task.Target"))) this.session.events?.run("AIAttack_CheckTask", [group]);
+  }
+
+  /** Ship_FireAction's end: the player's group is at them, and they choose between fighting back and running. */
+  attackGroup(group: string): void {
+    this.session.events?.run("Group_SetTaskAttack", [this.session.vm.defines.get("player_group") as Value, group]);
+  }
+
+  /** The task the scripts have put on a captain. target is a character's number, -1 for none. */
+  shipTask(captain: Obj): { task: string; target: number; x: number; z: number } {
+    const { vm } = this.session;
+    const names = ["drift", "attack", "follow", "defend", "abordage", "runaway", "move", "brander"];
+    const code = captain.has("SeaAI.Task") ? toNumber(captain.get("SeaAI.Task")) : -1;
+    const target = captain.get("SeaAI.Task.Target");
+    return {
+      task: names.find((n) => vm.defines.get(`aitask_${n}`) === code) ?? "none",
+      target: target === "" ? -1 : toNumber(target),
+      x: Number(captain.get("SeaAI.Task.Pos.x")) || 0,
+      z: Number(captain.get("SeaAI.Task.Pos.z")) || 0,
+    };
+  }
+
+  /** Ship_SetTaskAttack and its like, on the captain's own account rather than the group's. */
+  orderShip(captain: Obj, task: "Attack" | "Defend" | "Runaway" | "Drift", target?: Obj): void {
+    const { vm } = this.session;
+    const args = [vm.defines.get("secondary_task") ?? 0, toNumber(captain.get("index"))] as Value[];
+    if (target) args.push(toNumber(target.get("index")));
+    this.session.events?.run(`Ship_SetTask${task}`, args);
   }
 
   encounterNation(slot: number): number {

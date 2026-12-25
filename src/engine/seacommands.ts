@@ -30,7 +30,7 @@ export function iconCell(sheet: IconSheet, pic: number, lit: boolean): [number, 
   return [u, v, w, h];
 }
 
-/** BI_InitializeCommands, in its order, which the list keeps. Companion orders are left out: there are no companions. */
+/** BI_InitializeCommands, in its order, which the list keeps, for the player's own ship. */
 export const COMMANDS = [
   { id: "Moor", pic: 1, event: "BI_Moor" },
   { id: "SailTo", pic: 3, event: "BI_SailTo" },
@@ -42,6 +42,15 @@ export const COMMANDS = [
   { id: "Ability", pic: 13, event: "BI_Ability" },
 ] as const;
 export type CommandId = (typeof COMMANDS)[number]["id"];
+
+/** The same list's commands for a companion. Attack and Defend ask whom. */
+export const COMPANION_COMMANDS = [
+  { id: "Attack", pic: 7, targets: "attackTargets" },
+  { id: "Defend", pic: 8, targets: "defendTargets" },
+  { id: "SailAway", pic: 9 },
+  { id: "HeaveToDrift", pic: 10 },
+] as const;
+export type CompanionCommand = (typeof COMPANION_COMMANDS)[number]["id"];
 
 /** BattleInterface.AbilityIcons for the player's own ship, in their order. Troopers is commented out of perks_init.c. */
 export const ABILITIES = [
@@ -95,9 +104,12 @@ export interface SeaMenuState {
   abilities: AbilityId[];
   /** procCheckEnableShip: the enemies InstantBoarding can take. */
   boardTargets: SailTarget[];
-  /** Companions who can be sent as a fire-ship, and the enemies to send them at. Their other orders are not in the port. */
+  /** The companions, and those of them who can be sent as a fire-ship. */
+  companions: SailTarget[];
   branders: SailTarget[];
-  branderTargets: SailTarget[];
+  /** The enemies, and the ships a companion can stand by: the player's, and the others in the fleet. */
+  attackTargets: SailTarget[];
+  defendTargets: SailTarget[];
   /** FindQuestUsableItem: what the player carries that a quest lets them use at sea (the artefact), after the abilities. */
   items: QuestTool[];
   notes: Record<string, string>;
@@ -111,6 +123,7 @@ export type SeaOrder =
   | { kind: "ability"; id: Exclude<AbilityId, "InstantBoarding"> }
   | { kind: "instantBoarding"; target: number }
   | { kind: "brander"; ship: number; target: number }
+  | { kind: "companion"; id: CompanionCommand; ship: number; target?: number }
   | { kind: "item"; quest: string };
 
 /** One icon in the row: a cell of a sheet, or a ship's own picture, with what it does. */
@@ -151,16 +164,26 @@ export function rowIcons(stage: string, s: SeaMenuState): MenuIcon[] {
   switch (row) {
     case "ship":
       if (s.ship) out.push(shipIcon(s.ship, "", "commands"));
-      for (const c of s.branders) out.push(shipIcon(c, c.note, `companion:${c.key}`));
+      for (const c of s.companions) out.push(shipIcon(c, c.note, `companion:${c.key}`));
       return out;
     case "companion":
+      for (const c of COMPANION_COMMANDS) {
+        if ("targets" in c && !s[c.targets].some((t) => t.key !== Number(whose))) continue;
+        out.push(sheetIcon(SHEETS.command, c.pic, note(`sea_${c.id}`), "targets" in c ? `${c.id}:${whose}` : { kind: "companion", id: c.id, ship: Number(whose) }));
+      }
       out.push(sheetIcon(SHEETS.command, COMMANDS.find((c) => c.id === "Ability")!.pic, note("sea_Ability"), `companionAbility:${whose}`));
       break;
     case "companionAbility":
-      out.push(sheetIcon(SHEETS.ability, BRANDER_PIC, note("Brander"), `brander:${whose}`));
+      if (s.branders.some((c) => c.key === Number(whose))) out.push(sheetIcon(SHEETS.ability, BRANDER_PIC, note("Brander"), `brander:${whose}`));
+      break;
+    case "Attack":
+    case "Defend":
+      for (const t of row === "Attack" ? s.attackTargets : s.defendTargets) {
+        if (t.key !== Number(whose)) out.push(shipIcon(t, t.note, { kind: "companion", id: row, ship: Number(whose), target: t.key }));
+      }
       break;
     case "brander":
-      for (const t of s.branderTargets) out.push(shipIcon(t, t.note, { kind: "brander", ship: Number(whose), target: t.key }));
+      for (const t of s.attackTargets) out.push(shipIcon(t, t.note, { kind: "brander", ship: Number(whose), target: t.key }));
       break;
     case "boardTargets":
       for (const t of s.boardTargets) out.push(shipIcon(t, t.note, { kind: "instantBoarding", target: t.key }));

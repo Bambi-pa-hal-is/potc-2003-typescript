@@ -74,9 +74,11 @@ const give = (perk: string) => page.evaluate((perk) => {
 }, perk);
 
 if (part("brander")) {
-// Nothing on offer without the perks.
+// A companion can always be given orders, but without the perk she has no ability to use.
 await press("Enter");
-check("without the perks the companion is not offered", (await menu()).notes.length === 1, await menu());
+await pick("Mate");
+await pick("UseAbility");
+check("without the perks the companion has no abilities", (await menu()).stage?.startsWith("companionAbility:") && (await menu()).notes.length === 1, await menu());
 await press("Escape");
 
 const sails = await give("SailsDamageUp");
@@ -98,10 +100,10 @@ await page.evaluate(() => {
 });
 await press("Enter");
 const row = await menu();
-check("with Fire-ship the companion is beside the player's ship", row.notes.includes("Mate"), row.notes);
+check("the companion is beside the player's ship", row.notes.includes("Mate"), row.notes);
 await pick("Mate");
 const hers = await menu();
-await press("Enter");
+await pick("UseAbility");
 const ability = await menu();
 await page.screenshot({ path: `${out}/brander-menu.png` });
 await press("Enter");

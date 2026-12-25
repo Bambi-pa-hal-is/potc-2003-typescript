@@ -13,7 +13,9 @@ const state = (over: Partial<SeaMenuState> = {}): SeaMenuState => ({
   abilities: [],
   boardTargets: [],
   branders: [],
-  branderTargets: [],
+  companions: [],
+  attackTargets: [],
+  defendTargets: [],
   items: [],
   notes: { sea_Map: "Map", sea_Speed: "Sails", sea_Charge: "Reload", sea_Cancel: "Cancel", sea_Ability: "UseAbility" },
   ...over,
@@ -111,14 +113,26 @@ describe("orders with a target", () => {
     expect(rowIcons("boardTargets", s).map((i) => i.next)).toEqual([{ kind: "instantBoarding", target: 2 }, null]);
   });
 
-  it("shows a companion only when she can be a fire-ship, and leads from her to whom to burn", () => {
+  it("gives a companion her own orders, with whom to attack or stand by", () => {
+    const s = state({ companions: [mate], attackTargets: [foe], defendTargets: [{ ...foe, key: -1, note: "Us" }, mate] });
+    expect(rowIcons("ship", s).map((i) => i.note)).toEqual(["", "Mate"]);
+    expect(notes(s, "companion:1")).toEqual(["sea_Attack", "sea_Defend", "sea_SailAway", "sea_HeaveToDrift", "UseAbility", "Cancel"]);
+    expect(rowIcons("Attack:1", s)[0].next).toEqual({ kind: "companion", id: "Attack", ship: 1, target: 2 });
+    expect(notes(s, "Defend:1")).toEqual(["Us", "Cancel"]);
+    expect(notes(state({ companions: [mate] }), "companion:1")).toEqual(["sea_SailAway", "sea_HeaveToDrift", "UseAbility", "Cancel"]);
+  });
+
+  it("leads from a companion who can be a fire-ship to whom to burn", () => {
     expect(rowIcons("ship", state()).length).toBe(1);
-    const s = state({ branders: [mate], branderTargets: [foe] });
+    expect(notes(state({ companions: [mate] }), "companionAbility:1")).toEqual(["Cancel"]);
+    const s = state({ companions: [mate], branders: [mate], attackTargets: [foe] });
     const menu = new CommandMenu();
     const rows = (stage: string) => rowIcons(stage, s);
     menu.activate("ship", rows);
     menu.right();
-    for (let i = 0; i < 3; i++) expect(menu.confirm(rows)).toBeNull(); // her, UseAbility, Brander
+    expect(menu.confirm(rows)).toBeNull(); // her
+    while (menu.icons[menu.index].note !== "UseAbility") menu.right();
+    for (let i = 0; i < 2; i++) expect(menu.confirm(rows)).toBeNull(); // UseAbility, Brander
     expect(menu.confirm(rows)).toEqual({ kind: "brander", ship: 1, target: 2 });
   });
 });

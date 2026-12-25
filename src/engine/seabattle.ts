@@ -123,7 +123,7 @@ export class Ball {
 export type Side = -1 | 1 | "bow" | "stern"; // port, starboard, and the chasers
 
 /** ShipsTypes[].Cannons.Borts of Ships_init.c: where each battery points off the bow, and half its FireZone. */
-const BATTERIES: Record<Side, { slot: 0 | 1 | 2 | 3; dir: number; half: number }> = {
+export const BATTERIES: Record<Side, { slot: 0 | 1 | 2 | 3; dir: number; half: number }> = {
   [-1]: { slot: 0, dir: -Math.PI / 2, half: (40 * Math.PI) / 180 },
   [1]: { slot: 1, dir: Math.PI / 2, half: (40 * Math.PI) / 180 },
   bow: { slot: 2, dir: 0, half: (15 * Math.PI) / 180 },
@@ -151,7 +151,7 @@ export interface ShipClass {
   typeIndex?: number;
 }
 
-const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
+export const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 
 /** Ship_UpdatePerks' TmpPerks that change a fight: the captain's, as CheckOfficersPerk finds them. */
 export interface SeaPerks {
@@ -469,81 +469,10 @@ export class Warship {
     this.loseCrew(crew);
     return { damage, serious };
   }
-
-  /** Which broadside faces a point, and how far off its line it is. */
-  bearing(x: number, z: number): { side: -1 | 1; off: number; distance: number } {
-    const { helm } = this;
-    const to = Math.atan2(x - helm.x, z - helm.z);
-    const relative = wrap(to - helm.yaw);
-    const side = relative < 0 ? -1 : 1;
-    return { side, off: Math.abs(wrap(relative - (side * Math.PI) / 2)), distance: Math.hypot(x - helm.x, z - helm.z) };
-  }
 }
 
-const BROADSIDE_RANGE = 180;
-const FIRE_ARC = 0.25;
 /** Metres above the water: where balls are aimed at a hull, and a gun's height when the model does not say. */
 const GUN_HEIGHT = 2;
-
-/** The battery to fire at a ship: the broadside once it bears, or the bow or stern guns when she lies ahead or astern. */
-function bearingBattery(ship: Warship, target: Warship): { side: Side; turn: number } | null {
-  const { side, off, distance } = ship.bearing(target.helm.x, target.helm.z);
-  if (distance >= maxRange(ship.gun, ship.shot) * 0.9) return null;
-  if (off < FIRE_ARC) return ship.ready(side) ? { side, turn: 0 } : null;
-  const chaser = ship.bears(Math.atan2(target.helm.x - ship.helm.x, target.helm.z - ship.helm.z));
-  return chaser && typeof chaser.side === "string" && ship.ready(chaser.side) ? chaser : null;
-}
-
-export interface Orders {
-  rudder: number;
-  fire: Side | null;
-  /** How far the battery trains off its line. */
-  turn: number;
-  distance: number;
-}
-
-/** AIShip's attack task, kept simple: close in, turn side on, and fire when the guns bear. */
-export function fightOrders(ship: Warship, target: Warship): Orders {
-  const { helm } = ship;
-  const { x, z } = target.helm;
-  const { side, distance } = ship.bearing(x, z);
-  const to = Math.atan2(x - helm.x, z - helm.z);
-  const heading = distance > BROADSIDE_RANGE ? to : to - (side * Math.PI) / 2;
-  const turn = wrap(heading - helm.yaw);
-  const rudder = Math.abs(turn) < 0.05 ? 0 : Math.sign(turn);
-  const battery = bearingBattery(ship, target);
-  return { rudder, fire: battery?.side ?? null, turn: battery?.turn ?? 0, distance };
-}
-
-/**
- * A companion's station: AITASK_MOVE in the player's group, kept simple. She keeps abeam-astern of the flagship,
- * each further ship one place farther back and on the other side, and eases her canvas as she closes on it.
- */
-export function followOrders(ship: Warship, lead: Warship, slot: number): { rudder: number; sail: 0 | 0.5 | 1 } {
-  const { helm } = ship;
-  const fx = Math.sin(lead.helm.yaw);
-  const fz = Math.cos(lead.helm.yaw);
-  const back = 70 + 45 * slot;
-  const side = (slot % 2 === 0 ? 1 : -1) * (40 + 20 * Math.floor(slot / 2));
-  const x = lead.helm.x - fx * back + fz * side;
-  const z = lead.helm.z - fz * back - fx * side;
-  const distance = Math.hypot(x - helm.x, z - helm.z);
-  // far off: head for the station; on it: lie along the flagship's heading
-  const heading = distance > 35 ? Math.atan2(x - helm.x, z - helm.z) : lead.helm.yaw;
-  const turn = wrap(heading - helm.yaw);
-  const sailing = lead.helm.speed > 0.5 || distance > 60;
-  return { rudder: Math.abs(turn) < 0.05 ? 0 : Math.sign(turn), sail: !sailing ? 0 : distance > 120 ? 1 : distance < 25 ? 0.5 : lead.helm.sail >= 1 ? 1 : 0.5 };
-}
-
-/** A trade group's way of fighting: away, with a shot astern or abeam if the guns happen to bear. */
-export function fleeOrders(ship: Warship, target: Warship): Orders {
-  const { helm } = ship;
-  const { distance } = ship.bearing(target.helm.x, target.helm.z);
-  const away = Math.atan2(helm.x - target.helm.x, helm.z - target.helm.z);
-  const turn = wrap(away - helm.yaw);
-  const battery = bearingBattery(ship, target);
-  return { rudder: Math.abs(turn) < 0.05 ? 0 : Math.sign(turn), fire: battery?.side ?? null, turn: battery?.turn ?? 0, distance };
-}
 
 /** fBranderDistance: a fire-ship lights her fuse this near her target, by the target's class. */
 export const branderDistance = (target: ShipClass): number => 30 + (7 - (target.rating ?? 6)) * 40;
@@ -647,9 +576,4 @@ export function ramShips(a: Warship, b: Warship): ShipTouch | null {
     h.rotate += (along * across < 0 ? 1 : -1) * off * power * share * 0.02;
   }
   return { power, slide, x, z };
-}
-
-export function sail(ship: Warship, rudder: number, dt: number, wind: Wind): void {
-  ship.helm.step(dt, rudder, wind);
-  ship.reloading(dt);
 }

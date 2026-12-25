@@ -66,6 +66,12 @@ int PortLoginEncounter(int iSlot, int bFirst)
 	Group_DeleteAtEnd(sGName);
 	if (CheckAttribute(rEncounter, "Task")) { rGroup.Task = rEncounter.Task; }
 	if (CheckAttribute(rEncounter, "Task.Target")) { rGroup.Task.Target = rEncounter.Task.Target; }
+	if (CheckAttribute(rEncounter, "Task.Pos"))
+	{
+		rGroup.Task.Target.Pos.x = rEncounter.Task.Pos.x;
+		rGroup.Task.Target.Pos.z = rEncounter.Task.Pos.z;
+	}
+	if (CheckAttribute(rEncounter, "Lock") && sti(rEncounter.Lock)) { Group_LockTask(sGName); }
 	int iNumShips = Fantom_GenerateEncounter(sGName, &oResult, sti(rEncounter.RealEncounterType));
 	for (int j=0; j<iNumShips; j++)
 	{

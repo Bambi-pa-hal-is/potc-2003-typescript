@@ -85,7 +85,8 @@ They live in `src/engine/config.ts`.
 - Storms from the `Day Storm` weather: they drift across the map, and sailing into one brings its sky, waves,
   wind, rain, lightning, hull damage and 60 second lock
 - Sea fights: broadsides with the ball flight, scatter, reload and hull damage of `sea_ai` and `AIShip.c`,
-  ships met on the map at the script's rates, and the map''s date
+  ships met on the map at the script's rates, and the map''s date. Other captains sail, fight and run by
+  `sea_ai.dll`'s controllers and `AIAttack.c`, and companions take orders
 - The world map, from `WorldMap.dll` and `worldmap.sha`: its islands laid out by `wdmInitWorldMap`, the sea's
   three passes with animated waves, models unlit and reflected in the water, and each ship in its nation's model.
   Ships handle, rock, steer round islands, keep clear of each other and fade with distance as the DLL does.

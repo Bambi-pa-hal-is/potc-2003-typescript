@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Helm, type ShipStats } from "../src/engine/sailing";
-import { aimAngle, Ball, branderDistance, detonate, rigDamageFactor, CANNON_12, CHARGE_RULES, fightOrders, fleeOrders, maxRange, ramShips, reloadTime, ROUND_SHOT, sail, Warship, type Charge, type ShipClass } from "../src/engine/seabattle";
+import { aimAngle, Ball, branderDistance, detonate, rigDamageFactor, CANNON_12, CHARGE_RULES, maxRange, ramShips, reloadTime, ROUND_SHOT, Warship, type Charge, type ShipClass } from "../src/engine/seabattle";
 import * as THREE from "three";
 import { poseMapShip } from "../src/engine/mapscene";
 import { EncounterGenerator, fadeEncounter, MapDate, MapShip, rollNation, speedFromPercent, steerEncounter, type EncounterKind, type MapEncounter, type MapIsland } from "../src/engine/worldmap";
@@ -79,41 +79,6 @@ describe("a broadside", () => {
     expect(s.contains(20, 3, 10)).toBe(true); // along the keel, which now runs along x
     expect(s.contains(10, 3, 20)).toBe(false);
     expect(s.contains(10, 20, 10)).toBe(false);
-  });
-});
-
-describe("an enemy captain", () => {
-  it("closes when far off", () => {
-    const hunter = ship(0, 0, 0);
-    const prey = ship(0, 300, 0);
-    const o = fightOrders(hunter, prey);
-    expect(o.rudder).toBe(0);
-    expect(o.fire).toBeNull();
-  });
-
-  it("fires when side on and in range", () => {
-    const hunter = ship(0, 0, 0);
-    const prey = ship(150, 0, 0);
-    expect(fightOrders(hunter, prey).fire).toBe(1);
-  });
-
-  it("holds fire while loading", () => {
-    const hunter = ship(0, 0, 0);
-    hunter.fire(1, 100, steady);
-    expect(fightOrders(hunter, ship(150, 0, 0)).fire).toBeNull();
-  });
-
-  it("really does come round to a broadside, and hit", () => {
-    const hunter = ship(0, 0, 0);
-    const prey = ship(120, 120, 0);
-    hunter.helm.sail = 1;
-    let fired = false;
-    for (let i = 0; i < 60 * 120 && !fired; i++) {
-      const o = fightOrders(hunter, prey);
-      sail(hunter, o.rudder, 1 / 60, { angle: 0, speed: 20 });
-      if (o.fire !== null) fired = true;
-    }
-    expect(fired).toBe(true);
   });
 });
 
@@ -584,12 +549,6 @@ describe("the bow and stern guns", () => {
     while (ball.z > -159) ball.step(0.01);
     expect(ball.y).toBeGreaterThan(0);
     expect(ball.y).toBeLessThan(5);
-  });
-
-  it("are used by a captain chasing, and by one fleeing", () => {
-    expect(fightOrders(armed(), armed(0, 250)).fire).toBe("bow");
-    expect(fleeOrders(armed(), armed(0, -200)).fire).toBe("stern");
-    expect(fightOrders(armed(), armed(0, 2000)).fire).toBeNull();
   });
 
   it("empty with the rest for a new charge", () => {

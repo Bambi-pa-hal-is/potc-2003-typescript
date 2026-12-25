@@ -117,7 +117,7 @@ const foe = await page.evaluate(() => {
     if (balls[0]?.owner === war) fired.push(balls.length);
     launch.call(this, balls);
   };
-  g.frame(0.05);
+  for (let i = 0; i < 80 && !fired.length; i++) g.frame(0.05); // AIShip looks for a shot every two to three seconds
   return { fired, bow: war.gunCount("bow"), ratio: war.chargeRatio("bow"), model: war.type.model };
 });
 check("an enemy ahead of the player uses hers", foe.fired[0] === foe.bow && foe.bow > 0 && foe.ratio < 1, foe);

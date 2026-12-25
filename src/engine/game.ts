@@ -1097,8 +1097,11 @@ export class Game {
   }
 
   hurt(person: Person, killed: boolean, by: Person | null = null, damage = 0): void {
+    // LAi_ApplyCharacterBladeDamage and LAi_ApplyCharacterFireDamage do nothing to these, however hard the blow: syncHp gives back what it took.
+    const immortal = !!toNumber(person.sheet?.get("chr_ai.immortal") ?? 0);
+    if (immortal) killed = false;
     // Only the player's reputation is anyone's business, and nobody loses any over one who cannot be hurt.
-    if (!by && !toNumber(person.sheet?.get("chr_ai.immortal") ?? 0)) {
+    if (!by && !immortal) {
       const loss = reputationLoss(this.hasBlade(person), killed);
       if (loss) this.session.changeReputation(loss);
     }

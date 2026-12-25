@@ -177,6 +177,12 @@ export class FleetSync {
     game.enemies = game.enemies.filter((x) => x !== e);
   }
 
+  /** One of this player's companions goes their own way. */
+  part(captain: Obj): void {
+    const ship = this.game.enemies.find((e) => e.friend && e.by === undefined && e.captain === captain);
+    if (ship) this.remove(ship);
+  }
+
   cards(keys: string[]): ShipCard[] {
     const { game, coop } = this;
     const { player, characters } = game.session;

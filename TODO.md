@@ -426,6 +426,12 @@ Known limits:
 - **Storms** (`npm run test:together -- storm`; add `--stay` to be put in one with two windows): one on the map catches whoever is
   under it, and a friend who sails in after them gets the same storm, waves and bolts. Each ship is worn down by her own game,
   and has her own minute before it lets go.
+- **The main quest with two players** has two tests. `npm run test:together-quest` takes both to 38 stops of the main quest and asks
+  that both games hold the same story to the last value, and that either can do the talking (`--part=1/4` to share it out).
+  `npm run test:together-chapter` plays three stretches through the scripts' own scenes: `scout`, `papers` and `convoy`, `arrest`.
+  Between them the road from Glover to the arrest, and all after the jail, is only visited stop by stop, not played.
+- Weapons taken for the cell are taken from all who are there, and given back to all. A story companion who parts from the
+  players leaves whoever they sail with, whichever player brings that on. Both are this port's own rules: the game has one player.
 - **A new lobby begins on Oxbay's dock**, by the original's own `Tut_SkipTutorialOnShip`; guests get the same kit.
 - **In a lobby Esc only frees the mouse**, and a second Esc is the menu: the others play on, so there is nothing to pause.
 - Shots on forts are counted by each game for itself.

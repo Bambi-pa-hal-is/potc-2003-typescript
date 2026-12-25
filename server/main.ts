@@ -45,7 +45,10 @@ http.on("upgrade", (request, socket, head) => {
     let answered = true;
     ws.on("pong", () => (answered = true));
     const pulse = setInterval(() => {
-      if (!answered) return ws.terminate(); // gone without a word: the others should not wait for them
+      if (!answered) {
+        console.warn("lobby: a player's page has not answered for 10 s, and is let go");
+        return ws.terminate(); // gone without a word: the others should not wait for them
+      }
       answered = false;
       ws.ping();
     }, 10000);

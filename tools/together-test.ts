@@ -1,60 +1,12 @@
-import { spawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
-import { chromium, type Page } from "playwright-core";
-import { fakePointerLock } from "./fake-lock";
+import type { Page } from "playwright-core";
+import { args, check, errors, finish, out, player, stay } from "./together-pair";
 
 /**
  * Two players in one lobby, each in a browser of their own, on a lobby server of the test's own that only this computer
  * can reach. Pass --show to watch, and names of parts to run only those. --stay leaves the two windows open afterwards,
  * to play on in: `npm run test:together -- storm --stay` puts both in a storm.
  */
-const args = process.argv.slice(2);
-const stay = args.includes("--stay");
 const only = args.filter((a) => !a.startsWith("--"));
-const out = "shots";
-mkdirSync(out, { recursive: true });
-const PORT = 5200 + Math.floor(Math.random() * 300);
-const server = spawn(process.execPath, ["node_modules/tsx/dist/cli.mjs", "server/main.ts", "--local", "--port", String(PORT)], { stdio: ["ignore", "pipe", "inherit"], windowsHide: true });
-await new Promise<void>((ready, fail) => {
-  server.stdout.on("data", (text) => /Ready/.test(String(text)) && ready());
-  server.on("exit", () => fail(new Error("the server did not start")));
-});
-
-let failures = 0;
-const check = (name: string, ok: boolean, detail: unknown = "") => {
-  if (!ok) failures++;
-  console.log(`${ok ? "pass" : "FAIL"}  ${name}  ${JSON.stringify(detail)?.slice(0, 700)}`);
-};
-const errors: string[] = [];
-const browsers = await Promise.all([0, 1].map((i) => chromium.launch({
-  executablePath: "C:/Program Files/Google/Chrome/Application/chrome.exe",
-  headless: !stay && !args.includes("--show"),
-  args: ["--use-angle=d3d11", "--ignore-gpu-blocklist", "--enable-webgl", "--window-size=820,560", `--window-position=${i * 830},40`],
-})));
-
-async function player(i: number, name: string): Promise<Page> {
-  const page = await browsers[i].newPage({ viewport: { width: 800, height: 450 } });
-  if (stay) await page.addInitScript("window.__name = (f) => f"); // the real mouse, for whoever plays on
-  else await fakePointerLock(page);
-  page.on("pageerror", (e) => errors.push(`${name}: ${e.message}`));
-  page.on("console", (m) => (m.type() === "error" || /script error/i.test(m.text())) && !/Failed to load resource/.test(m.text()) && errors.push(`${name}: ${m.text().slice(0, 300)}`));
-  await page.addInitScript((n) => localStorage.setItem("potc.player", n), name);
-  await page.goto(`http://localhost:${PORT}/?together`);
-  await page.waitForFunction(() => (window as any).potcTogether?.link.open, undefined, { timeout: 180000 });
-  await page.evaluate("globalThis.__name = (f) => f; globalThis.G = potc; globalThis.T = potcTogether; globalThis.wait = (ms) => new Promise((r) => setTimeout(r, ms)); globalThis.until = async (test, ms = 8000) => { const t = performance.now(); while (performance.now() - t < ms) { if (test()) return true; await wait(40); } return false; }");
-  return page;
-}
-
-const finish = async () => {
-  if (stay) {
-    console.log(failures ? `${failures} failed` : "all passed", "- close both windows to end");
-    await Promise.all(browsers.map((b) => new Promise<void>((gone) => (b.isConnected() ? b.on("disconnected", () => gone()) : gone()))));
-  }
-  await Promise.all(browsers.map((b) => b.close()));
-  server.kill();
-  console.log(failures ? `${failures} failed` : "all passed");
-  process.exit(failures ? 1 : 0);
-};
 
 try {
   const [ann, ben] = await Promise.all([player(0, "Ann"), player(1, "Ben")]);
@@ -370,6 +322,13 @@ try {
     check("a guest who talks to someone takes the place over", !!(spoke as any).ok && spoke.guest === false, { talk, spoke });
     check("and nobody else is spoken to meanwhile", refused.was === true && !refused.dialog, refused);
     await guest.evaluate(() => (window as any).G.closeDialog());
+    // A scene takes Ben to where Ann already is, and it is his game that knows what is to happen there.
+    await inTown(ben, "Oxbay_tavern", "reload1");
+    await inTown(ann, "Oxbay_town", "reload1");
+    await ben.evaluate(() => (window as any).G.session.vm.call("DoQuestReloadToLocation", ["Oxbay_town", "reload", "reload1", ""]));
+    const led = await ben.evaluate(async () => { const { G, until, wait } = window as any; const there = await until(() => !G.loading && G.location.id === "Oxbay_town", 20000); const runs = await until(() => !G.coop.guest, 5000); await wait(500); return { there, runs, people: G.people.length }; });
+    const gave = await ann.evaluate(() => { const { G } = window as any; return { guest: G.coop.guest, people: G.people.length }; });
+    check("whoever's scene it is runs the place, even if a friend was there first", led.there && led.runs && gave.guest && led.people > 4, { led, gave });
   });
 
   await part("table", async () => {

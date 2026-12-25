@@ -107,6 +107,8 @@ export class Together {
   private stopped = false;
   /** A scene the others are in, and how long there is to answer. */
   invitation: { scene: Scene; from: number; left: number } | null = null;
+  /** Where a scene of this player's own is taking them. */
+  private leading = "";
   /** Lying, and for how much longer. */
   downFor = 0;
   /** How long the friend at one's feet has been helped. */
@@ -199,6 +201,7 @@ export class Together {
   leaving(): void {
     if (this.place && !this.guest && this.company && this.game.mesh) this.link.tell("place", "handover", this.handOver());
     this.targets.clear();
+    this.loading.clear(); // an answer that never came must not keep anyone out of the next place
     this.handover = null;
     this.seated = null;
     this.seatOf.clear();
@@ -244,6 +247,8 @@ export class Together {
     const { location } = game;
     if (game.helm) this.dyeOwn();
     if (location && game.mesh && !game.boarding && !game.groups.alarmActive) this.safe = { place: location.id, group: game.session.player.get("location.group"), locator: game.session.player.get("location.locator") };
+    if (this.leading && this.leading === this.place) void this.lead();
+    this.leading = "";
     this.clocks.self = this.clocks.date = 0; // a day may have gone by on the way: the others are told at once
   }
 
@@ -767,6 +772,15 @@ export class Together {
     return "";
   }
 
+  private hearArms({ name, group, on }: { name: string; group: string; on: boolean }): void {
+    const { vm, player } = this.game.session;
+    if (name === "RemoveCharacterEquip") return void vm.call(name, [player, group]);
+    if (name !== "EnableEquip") return;
+    const held = !!player.path(`equip.disabled_group.${group}`, false);
+    vm.call(name, [player, group, on ? 1 : 0]);
+    if (on && held) vm.call("EquipCharacterByItem", [player, vm.call("FindCharacterItemByGroup", [player, group]) ?? ""]);
+  }
+
   // ---- The story
 
   private hearStory(m: Extract<FromServer, { t: "story" }>): void {
@@ -808,6 +822,24 @@ export class Together {
         }
       });
     }
+    // Whoever is thrown into a cell with the player loses their weapons too; and all have them back when the story gives them back.
+    for (const name of ["RemoveCharacterEquip", "EnableEquip"]) {
+      around(vm, name, (args, call) => {
+        const back = call();
+        if (mine() && this.storyDepth && args[0] === game.session.player) {
+          const on = name === "EnableEquip" && toNumber(args[2]) !== 0;
+          this.link.tell(on ? "all" : "place", "arms", { name, group: toText(args[1]), on });
+        }
+        return back;
+      });
+    }
+    // A companion of the story's sails with one of the players, but it may be another who brings the story to where they part.
+    around(vm, "RemoveCharacterCompanion", (args, call) => {
+      const back = call();
+      const index = args[1] instanceof Obj ? game.session.characters.indexOf(args[1]) : -1;
+      if (mine() && this.storyDepth && args[0] === game.session.player && index > 0) this.link.tell("all", "parted", index);
+      return back;
+    });
     // Without hired officers they still come along as passengers, as the function has it before it gives them the post.
     around(vm, "SetOfficersIndex", (args, call) => {
       if (!mine() || this.link.rules.officers || toNumber(args[2]) < 0) return call();
@@ -816,7 +848,10 @@ export class Together {
       return -1;
     });
     around(vm, "DoQuestReloadToLocation", ([location, group, locator], call) => {
-      if (mine()) this.scene({ place: toText(location), group: toText(group), locator: toText(locator) });
+      if (mine()) {
+        this.scene({ place: toText(location), group: toText(group), locator: toText(locator) });
+        this.leading = toText(location).toLowerCase();
+      }
       return call();
     });
   }
@@ -831,6 +866,23 @@ export class Together {
     const { invitation } = this;
     this.invitation = null;
     if (invitation) this.goTo(invitation.scene);
+  }
+
+  /** After the one whose scene it is: whoever is there first runs the place, and only they know what is to happen in it. */
+  private async followScene(leader: number, scene: Scene): Promise<void> {
+    const from = this.place;
+    const to = scene.place.toLowerCase();
+    for (let waited = 0; waited < LEADER_WAIT_MS && this.link.player(leader) && this.link.player(leader)!.place !== to; waited += 50) await new Promise((r) => setTimeout(r, 50));
+    if (!this.stopped && this.place === from) this.goTo(scene);
+  }
+
+  /** The scene that brought this player here needs its people, even if a friend was here before and runs the place. */
+  private async lead(): Promise<void> {
+    const { place } = this;
+    for (let waited = 0; waited < LEADER_WAIT_MS && !this.stopped && this.place === place && this.guest; waited += 250) {
+      if (await this.take()) return;
+      await new Promise((r) => setTimeout(r, 250));
+    }
   }
 
   private goTo({ place, group, locator }: Scene): void {
@@ -977,9 +1029,21 @@ export class Together {
         if (REWARDS.includes(name)) game.session.events?.run(name, [game.session.player, ...rest]);
         return;
       }
+      case "arms":
+        return this.hearArms(data as { name: string; group: string; on: boolean });
+      case "parted": {
+        const { player, characters } = game.session;
+        const who = characters[data as number];
+        const has = [1, 2, 3].some((i) => who && toNumber(player.get(`Fellows.Companions.id${i}`) ?? -1) === data);
+        if (!has) return;
+        game.session.vm.call("RemoveCharacterCompanion", [player, who]);
+        this.fleet.part(who);
+        game.showMessage(`${who.get("name")} ${who.get("lastname")} no longer sails with you.`);
+        return;
+      }
       case "scene": {
         const scene = data as Scene;
-        if (this.link.player(from)?.place === this.place && this.place) this.goTo(scene);
+        if (this.link.player(from)?.place === this.place && this.place) void this.followScene(from, scene);
         else this.invitation = { scene, from, left: this.link.rules.gatherSeconds };
       }
     }

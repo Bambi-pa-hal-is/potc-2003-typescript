@@ -8,6 +8,8 @@
     "dev": "vite",
     "together": "tsx server/main.ts",
     "test:together": "tsx tools/together-test.ts",
+    "test:together-quest": "tsx tools/together-quest-test.ts",
+    "test:together-chapter": "tsx tools/together-chapter-test.ts",
     "build": "tsc --noEmit && vite build",
     "check": "tsc --noEmit",
     "test": "vitest run",

@@ -45,7 +45,9 @@ const start = await page.evaluate(async () => {
   g.session.vm.entry("AddCharacterGoods", [g.session.player, g.flagship.charge.good, 200]);
   g.seaYaw = Math.PI / 2;
   const kinds = () => g.particles.systems.map((s: any) => Object.entries((window as any).presets).find(([, p]) => p === s.preset)?.[0]);
-  (window as any).presets = (await import("/src/engine/particles.ts" as string)).PRESETS;
+  // The copy the page runs: after an edit the dev server serves it under another address, and a plain import is a second one.
+  const loaded = performance.getEntriesByType("resource").map((r) => r.name).find((n) => n.includes("/src/engine/particles.ts")) ?? "/src/engine/particles.ts";
+  (window as any).presets = (await import(loaded)).PRESETS;
   (window as any).kinds = kinds;
   (window as any).run = (seconds: number) => { for (let t = 0; t < seconds; t += 0.05) g.frame(0.05); };
   return { gun: g.flagship.gunCount(1), type: enemy.war.type.model };

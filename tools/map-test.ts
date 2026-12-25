@@ -107,11 +107,20 @@ check("nearly all the land is double-sided", sides.total > 0 && sides.open / sid
 // WdmIslands: Oxbay has been stood in, so its town is marked, with the nation's flag the scripts gave it.
 const marks = await page.evaluate(() => {
   const g = (window as any).potc;
-  const labels = g.overlayView(0).hud.labels; // the map has run long enough for town labels to fade in
-  return { island: labels.some((l: any) => l.text === "Oxbay" && !l.icon), town: labels.find((l: any) => l.icon && l.text === "Oxbay"), seen: g.shops.mapSeen, counter: !!g.mapCounter, compass: !!g.mapCompass };
+  // Town labels show only from below heightViewLabel, as WdmIslands has it.
+  const pitch = g.seaPitch;
+  const from = (p: number) => {
+    g.seaPitch = p;
+    for (let i = 0; i < 20; i++) g.frame(0.05);
+    return g.overlayView(0).hud.labels;
+  };
+  const above = from(1.4).find((l: any) => l.icon && l.text === "Oxbay")?.alpha ?? 0;
+  const labels = from(0);
+  g.seaPitch = pitch;
+  return { above, island: labels.some((l: any) => l.text === "Oxbay" && !l.icon), town: labels.find((l: any) => l.icon && l.text === "Oxbay"), seen: g.shops.mapSeen, counter: !!g.mapCounter, compass: !!g.mapCompass };
 });
 check("the calendar and compass are up", marks.counter && marks.compass);
-check("the island and its opened town are labelled", marks.island && !!marks.town && marks.town.alpha > 0.5, JSON.stringify(marks).slice(0, 300));
+check("the island and its opened town are labelled", marks.island && !!marks.town && marks.town.alpha > 0.5 && marks.above === 0, JSON.stringify(marks).slice(0, 300));
 await page.evaluate(() => {
   const g = (window as any).potc;
   g.mapShip.x = 0;

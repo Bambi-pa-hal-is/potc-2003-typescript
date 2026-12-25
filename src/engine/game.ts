@@ -11,7 +11,7 @@ import { bodyOnLine, gunReloadSeconds, BLOCK_WEAR, bladeHit, blockSeconds, fight
 import { parseFaces, parseStrings } from "./texts";
 import type { HudView, MapLabel, OverlayView } from "../ui/renderer";
 import { Shops, type IslandInfo, type IslandReload } from "../ui/shop";
-import { bring2Range, Helm, KNOTS_TO_METRES, stormHullDamage, stormSailDamage, stormShove, WIND_NORMAL_POWER, type Wind } from "./sailing";
+import { bring2Range, Helm, KNOTS_TO_METRES, stormHullDamage, stormSailDamage, stormShove, type Wind } from "./sailing";
 import { ShadowSystem, type ShadowCaster, type V3 } from "./shadows";
 import { BrowserStore, dumpObj, dumpTables, packOrder, QUEST_FLAGS, restoreObj, restoreTables, SAVE_VERSION, type SavedGame, unpackOrder } from "./savegame";
 import { ShipModel } from "./ship";
@@ -1418,7 +1418,7 @@ export class Game {
       const m = spot.matrix;
       vessel.group.position.set(m[12], m[13], m[14]);
       vessel.group.rotation.y = Math.atan2(m[8], m[10]);
-      vessel.update(0, 0, 0);
+      vessel.update(0, this.wind, 0);
       this.level.add(vessel.group);
       return vessel;
     };
@@ -1931,7 +1931,7 @@ export class Game {
     const g = ship.group;
     g.position.set(helm.x, this.shipY, helm.z);
     g.rotation.set(this.shipPitch, helm.yaw, this.shipRoll, "YXZ");
-    ship.update(helm.deployed, this.wind.speed / WIND_NORMAL_POWER, this.time.value);
+    ship.update(helm.sail, this.wind, this.time.value, this.flagship?.rollSpeed);
     if (this.flagship) ship.updateSailHoles(this.flagship.sp, this.flagship.fit.maxSp);
 
     const scope = this.scope;
@@ -3121,7 +3121,7 @@ export class Game {
       const ride = sea ? rideWaves(sea.waves, h.x, h.z, h.yaw, war.type.length * 2, war.type.beam * 2) : { y: 0, pitch: 0, roll: 0 };
       model.group.position.set(h.x, ride.y, h.z);
       model.group.rotation.set(ride.pitch, h.yaw, ride.roll, "YXZ");
-      model.update(h.deployed, this.wind.speed / WIND_NORMAL_POWER, this.time.value);
+      model.update(h.sail, this.wind, this.time.value, war.rollSpeed);
       model.updateSailHoles(war.sp, war.fit.maxSp);
     }
 

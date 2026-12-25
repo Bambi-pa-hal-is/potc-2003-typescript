@@ -251,6 +251,11 @@ export class Warship {
     return bring2Range(0, 1, this.fit.minCrew * 0.25, this.fit.minCrew, this.crew);
   }
 
+  /** GetRSRollSpeed: how fast the crew sets and furls the sails. */
+  get rollSpeed(): number {
+    return (0.5 + 0.05 * this.helm.sailing) * Math.min(1, this.crew / Math.max(1, this.fit.minCrew));
+  }
+
   private applyFit(): void {
     this.helm.rigging = this.fit.maxSp > 0 ? this.sp / this.fit.maxSp : 1;
     this.helm.people = bring2Range(0.2, 1, 0, 1, this.crewRatio);

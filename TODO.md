@@ -11,7 +11,7 @@ Brought up to date on 2026-12-25. Details are in the sections below.
 1. **Play the rest of the side quests from start to end.** Done (`npm run test:side-quest-play`): the gambled girl (home to the governor, and sent away after a fight; her refusal when France is an enemy was seen once and has no test), the shops' trade jobs, the escort jobs (paid, and the merchant sunk; not the time limit), Father Bernard's letters (the good ending, by paying) and Lucas (ransom paid). To do: Clair Larrouse, Artois and Nigel, the animists, Ogario, Nurro, Mendes, the hitman, the hunted ships, and the other endings of Lucas and the letters. O'Reily's contraband and his `first_job` cannot be had: the shipped scripts wait for values (`100000000`, `100000`) that nothing sets.
 2. **See the talk distances in the side-by-side run.** The rule is in and tested in the port (see "How near a talk begins" below). The side-by-side run now logs `talk begins:` for both games, and notes a `talk-start` difference when the port talks from another floor, farther off or sooner. It has not been run with that yet.
 3. **On land, to see**: smoke, fires, candles, torches, fountains and waterfall mist from `Locations/particles.c`; blood, blade trails and splashes; flies, rats, lizards and the eagle.
-4. **At sea**: fish and sharks; captains aiming at forts; officers in boarding fights; the sails jiggling in the wind (see "Ship details" below); the ropes' sway and tearing; the bow's spray; how hard ramming hits.
+4. **At sea**: fish and sharks; captains aiming at forts; officers in boarding fights; the yards turning with the wind and the ropes' sway and tearing; the bow's spray; how hard ramming hits.
 5. **Weather**: a changing sky and clouds, wind on the rain, the rainbow, the sun's glitter, land mirrored in the sea.
 6. **Story scenes**: the black bars of quest movies, and the artefact's plasma at the end.
 7. **People on land**: the guards' alarm for each group rather than one for all, and the original's own task system.
@@ -19,7 +19,7 @@ Brought up to date on 2026-12-25. Details are in the sections below.
 9. **Needs a person to judge**: how hard land fights are, how often raiders come, how dark mornings are, chests in forts, the rivers.
 10. **Multiplayer**: long term, once the rest is in.
 
-**Tests:** `test:sea-effects` needs a dev server started after the last edit to `particles.ts`, or it cannot tell the kinds of smoke apart. The earlier failures of `fantom-test`, `group-test` and `massoni-test`, and the three people missing in the story walk, were the tests' own mistakes, and are fixed.
+**Tests:** The earlier failures of `fantom-test`, `group-test` and `massoni-test`, and the three people missing in the story walk, were the tests' own mistakes, and are fixed.
 
 ## Missing features, short list
 
@@ -40,7 +40,7 @@ Checked against the shipped DLLs (REA/Ghidra), `PROGRAM` scripts and the port: a
 - Land AI: the task system, and the 17 `LAi` types and 10 templates, which the port has in its own simpler versions.
 - Sea AI: captains do not aim at forts.
 - Ship details: ropes' sway and tearing, `sail.dll`'s own hole layout, the bow's particle spray.
-- **Sails jiggling in the wind (asked for).** In the real game the sailcloth moves a little all the time, as if the wind blows in it; in the port it looks still. The original does it in `rigging.dll` (SAILONE) from `RESOURCE/INI/rigging.ini`: a table of 200 wind steps (`WINDVECTOR_QNT`) that runs along and across each sail at its own pace (`WINDVECTOR_TINCR`, `TADD`, `SINCR`, `SADD`), with `FLEXSPEED`, `MAXSUMWIND`, `fWindAdding`, how much square and three-cornered sails feel it (`fSsailWindDepend` 0.3, `fTsailWindDepend` 0.1), and yards that turn and sails that roll (`TURNSTEPANGL`, `ROLLINGSPEED`). The port has only a guess of mine: a slow sine that changes the belly by 8% (`flutter` in `src/engine/ship.ts`). Read SAILONE's movement from the DLL, do the same, and compare the two side by side.
+- **Yards that turn.** `SAILONE` (0x1000f1e0 in `rigging.dll`) turns each square yard up to 0.6 radians after the wind (`MAXTURNANGL`, `TURNSTEPANGL`), and the ropes tied to it follow (`MSG_SAIL_ROPE_TIE`). In the port the yards stand still. It belongs with the ropes' sway, since the ropes are built once and would hang in the air.
 - Weather: changing sky and clouds, wind on rain, rain splashes, rainbow, `WaterFlare`, land in sea reflections, the BigIslandMultiply foam composite.
 - Interface: save screenshots, quest guidance (`gen_hints`).
 
@@ -211,6 +211,7 @@ Worked through overnight. Each entry says what was checked. Newest last.
 - **The other captains (asked for).** Enemy ships and companions now sail and fight by `sea_ai.dll`'s own `AIShip::Execute`, read from the disassembly, in `captain.ts`, and by the scripts' own `AIAttack.c`, `AIRunAway.c` and `AIShip.c`, which run unchanged in the script machine and set each captain's `SeaAI.Task`. An attacker makes for a ring 150 m round her target and puts the wheel hard over while a battery is loaded and in range; a runaway goes from every enemy at once; a ship told to move goes there. They ease the wheel and the sails in time, look ten seconds ahead with fifteen feelers for ships and land, and go round islands by the route points of `RESOURCE/foam/islands/*.ini` (`seachart.ts`, `ISLAND.dll`'s `GetMovePoint`). Every two to three seconds they lay each loaded battery that bears, ahead of a moving target, out by `Ship_GetBortFireDelta`, and hold it with a friend within 8 degrees of the line. A group attacked by a stronger one runs (a war group below 0.8 of the other's hull, pirates 0.7, traders 1.5), and weighs it again every two to four seconds; locked quest groups and battles met on the map never do. With no shot left a captain runs. An enemy the scripts give no order lies still and only fires at what comes in reach. Companions keep 200 m off the flagship and take the original's orders in the command menu: Attack, Defend, SailAway and HeaveToDrift. They no longer attack without being told, as in the original. Fixed on the way: every other ship reloaded twice as fast as she should, since two places counted the time, and a fire-ship with her fuse lit goes on steering at her target. My readings and stand-ins: ships are at war as their groups' commanders are; hulls are the port's boxes with a pointed bow; the feelers do not see shoals, so a ship that touches one is turned off by a rule of my own. Left out: captains do not aim at forts, and companions do not turn on a player who fires at them (`CompanionEnemyEnable`). `npm run test:captains`.
 
 - **The hands on deck (asked for).** `shipcrew.ts` is `PEOPLES_ON_SHIP.dll`, decompiled: the walk maps come from the scripts' own `Ship_Walk_Create`, and each sailor walks, turns, runs, works, loads a gun or climbs the shrouds to the yard and back by the DLL's own steps, chances and speeds, with the shipped `Lo_Man` models and clips. There are ceil(5 ln crew) hands, of whom three tenths are on deck; half come up on the player's ship with an enemy within 400 m, and none goes below again. Other ships stay at three tenths, since the scripts set `Ship.POS.Mode` for the player only. The Black Pearl's are skeletons at night. As in the original, the player's own are not drawn from the deck camera, a sinking ship loses hers, and those too far off are left out. The Fearless has none, since `shipWalk.c` has no case for her. Differences: clips of sailors out of sight go on instead of pausing, and the one time in a hundred the DLL's rounding sends a sailor climbing where there are no shrouds is left out. `npm run test:crew`.
+- **Sails that move in the wind (asked for).** `sails.ts` is `SAILONE` from `rigging.dll`, decompiled, with `rigging.ini`'s numbers: each row of canvas is the DLL's own parabola from yard to foot, a wave runs across the sail about once a second and shakes the loose foot, jibs fill to the side the wind blows, and torn sails belly less. Sails are now set one by one: half sail takes in the upper yards behind the first mast and leaves the rest out, where the port used to shrink them all, and a rolled sail hangs as a tied bundle on its yard, where the port hid it. The crew works at `GetRSRollSpeed`'s pace. The two battleships had one scrambled sail, because the port read the corner `sail13` as 13; the DLL reads one digit. **Not as the original:** the wave runs smoothly instead of in whole steps a frame, the finest detail is used at every distance, a rolled sail keeps the port's own texture mapping, and ropes do not pull on the sails' corners. `npm run test:sails`.
 - **Side quests: checked, and what was broken fixed.** `npm run audit:quests` runs all 1,184 quest reactions offline, main story and side quests, and lists scripts that stop, messages nothing answers and people sent where nothing is. None stops. It does not play a quest from start to end, and neither does anything else yet: `npm run test:side-quests` plays the parts below in the browser. Fixed:
   - Squadrons that come after the player (Virgile Boon, the contraband smugglers, the animists, Mefisto, Larrouse, Nigel Blythe, Hurtado, Cerezo, the coastal guard) lay in the middle of the island. `Group_SetPursuitGroup` now puts them 100 m from where the player's ship logs in, and clear of land and each other, as `AIGroup::Execute` (0x1000d4f0) and `AIShip::CheckStartPosition` (0x1000add0) in `sea_ai.dll` do.
   - Quests that want a ship taken and not sunk (O'Reily's smuggler, the idol frigate, Cerezo, Pirate Captain 06) never heard of it: `ShipDead` now writes `Killer.Status`, which the `Character_Capture` condition reads.
@@ -336,6 +337,27 @@ Far in the future. The game needs all its mechanics first.
 - A section belongs to whoever is in it. A player joining loads that section as it is, with every character in the
   same state.
 - Only one player can talk to an NPC at a time, to keep it less buggy.
+
+### Decided by the user, 2026-12-25
+
+- **Order:** the rest of this file first, then multiplayer. The rules configuration is made before anything else of it.
+- **Lobbies:** the server is a place everyone can join: an open list with names and player counts, at most 4 players in
+  a lobby, joining also in the middle of a game. It runs on this PC for the home network, started with one command, and
+  must be easy to move online later. Nothing goes online without the user.
+- **Splitting up:** everyone roams freely. When a story scene starts, the others get a "Join" prompt with a short
+  countdown. Only those who accept, or are in the same place already, are moved there. The story goes on without the rest.
+- **Scenes with the players in them:** when a quest puts the player at a table, everyone taking part sits at that same
+  table. The same for hiding in the shipyard: all of them are seen hiding.
+- **Ships:** each player has their own, with sails in the player's colour on the world map and at sea. Sea battles are
+  played together. A player in a battle is shown as such on the others' maps.
+- **Boarding:** when one player boards a ship, another can board the same ship and help.
+- **Dying:** down first, and a friend close by can help you up; otherwise you come back at the last safe place. A sunk
+  player gets a small ship at the nearest port. The game is over only when everyone is down.
+- **Sharing:** each player has their own money, items and level, and each gets the full quest reward and experience.
+- **Rules:** since the players move faster than the original and can jump, a rule lets the enemies run as fast as the
+  players and attack while moving. On by default in multiplayer, off in single player, and the host can change it.
+- **Pushing:** finished pieces go to main when their tests pass; multiplayer stays on its own branch until the user has
+  tried it.
 
 ## Not wanted
 

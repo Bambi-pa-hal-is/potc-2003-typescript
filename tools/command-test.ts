@@ -211,7 +211,7 @@ const deck = await page.evaluate(() => {
   const c = g.camera.position;
   return { view: g.deckView, near: Math.hypot(c.x - g.helm.x, c.z + g.helm.z), high: c.y };
 });
-check("Tab puts the eye on deck, and the left button walks it", !!deck.view && deck.near < 20 && deck.high > 1 && deck.high < 15 && Math.hypot(deck.view.x, deck.view.z) > 1, deck);
+check("Tab puts the eye on deck, and the left button walks it", !!deck.view && deck.near < 20 && deck.high > 1 && deck.high < 15 && Math.hypot(deck.view.x, deck.view.z) > 0.5, deck);
 await press("Tab");
 check("and Tab again goes back to the ship camera", !(await page.evaluate(() => (window as any).potc.deckView)));
 

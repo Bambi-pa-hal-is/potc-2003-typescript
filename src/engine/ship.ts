@@ -3,6 +3,8 @@ import * as THREE from "three";
 import { addRiggingLabel, emptyRigging, ropeGeometry, vantGeometry } from "./rigging";
 import { collisionGeometry, getTexture, loadStaticModel, type Lighting } from "./assets";
 import { sailFragment, sailVertex } from "./shaders";
+import { POINTS, ROWS, SailCloth, isSet, sailKind, sailLevel, type SailKind } from "./sails";
+import type { Wind } from "./sailing";
 import { MAX_HOLES, TRIANGLE_HOLES, SailDamage } from "./sailholes";
 import { parseGm, type GmLabel } from "../formats/gm";
 import { gameFile } from "./vfs";
@@ -13,15 +15,14 @@ import { gameFile } from "./vfs";
  * not built yet.
  */
 
-const GRID = 8;
 const deckPathMaterial = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
 
 interface Sail {
   mesh: THREE.Mesh;
+  cloth: SailCloth;
+  /** GetSailRollState's level: 2 comes in at half sail. */
+  level: 1 | 2;
   corners: THREE.Vector3[];
-  /** Which way the canvas fills, towards the bow. */
-  belly: THREE.Vector3;
-  phase: number;
   /** The middle of the canvas in ship space, to tell which sail a ball went through. */
   centre: THREE.Vector3;
 }
@@ -30,46 +31,43 @@ function position(label: GmLabel): THREE.Vector3 {
   return new THREE.Vector3(label.matrix[12], label.matrix[13], label.matrix[14]);
 }
 
-function makeSail(corners: THREE.Vector3[], toShip: THREE.Matrix4, material: THREE.Material): Sail {
-  const quad = corners.length >= 4;
-  const count = (GRID + 1) * (GRID + 1);
+function makeSail(kind: SailKind, corners: THREE.Vector3[], node: string, parent: string, toShip: THREE.Matrix4, material: THREE.Material): Sail {
+  const cloth = new SailCloth(kind, corners.map((c) => [c.x, c.y, c.z]), /^rey_/i.test(node));
+  const triangle = kind === "triangle";
+  const { count } = cloth;
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(count * 3), 3));
   const uv = new Float32Array(count * 2);
   const damageUv = new Float32Array(count * 2);
   const index: number[] = [];
-  for (let j = 0; j <= GRID; j++) {
-    for (let i = 0; i <= GRID; i++) {
-      const o = (j * (GRID + 1) + i) * 2;
-      uv[o] = i / GRID;
-      uv[o + 1] = j / GRID;
+  let o = 0;
+  const rows = triangle ? POINTS : ROWS;
+  const start = (r: number) => (triangle ? (r * (r + 1)) / 2 : r * POINTS);
+  for (let r = 0; r < rows; r++) {
+    const points = triangle ? r + 1 : POINTS;
+    for (let k = 0; k < points; k++, o += 2) {
+      const v = k / (POINTS - 1);
+      uv[o] = triangle ? (k === POINTS - 1 ? 0.5 : (r - k) / (POINTS - 1 - k)) : r / (ROWS - 1);
+      uv[o + 1] = v;
       // Triangular hardpoints map to (0, 1), (1, 0), (1, 1) in SAILONE's texture grid.
-      damageUv[o] = quad ? uv[o] : uv[o] * (1 - uv[o + 1]) + uv[o + 1];
-      damageUv[o + 1] = quad ? uv[o + 1] : 1 - uv[o] * (1 - uv[o + 1]);
-      if (i < GRID && j < GRID) {
-        const a = j * (GRID + 1) + i;
-        const b = a + 1;
-        const c = a + GRID + 1;
-        const d = c + 1;
-        index.push(a, c, b, b, c, d);
-      }
+      damageUv[o] = triangle ? r / (POINTS - 1) : uv[o];
+      damageUv[o + 1] = triangle ? 1 - (r - k) / (POINTS - 1) : v;
+      if (r + 1 >= rows) continue;
+      const a = start(r) + k;
+      const b = start(r + 1) + k;
+      if (triangle) index.push(a, b + 1, b);
+      if (k + 1 < points) index.push(...(triangle ? [a, a + 1, b + 1] : [a, a + 1, b, b, a + 1, b + 1]));
     }
   }
   geometry.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
   geometry.setAttribute("damageUv", new THREE.BufferAttribute(damageUv, 2));
-  geometry.setAttribute("triangular", new THREE.BufferAttribute(new Float32Array(count).fill(quad ? 0 : 1), 1));
+  geometry.setAttribute("triangular", new THREE.BufferAttribute(new Float32Array(count).fill(triangle ? 1 : 0), 1));
   geometry.setAttribute("holes", new THREE.BufferAttribute(new Float32Array(count), 1));
   geometry.setIndex(index);
-  const a = corners[1].clone().sub(corners[0]);
-  const b = corners[quad ? 3 : 2].clone().sub(corners[0]);
-  const belly = a.cross(b).normalize();
-  // Fill towards the bow whichever way the corners run.
-  const forward = belly.clone().transformDirection(toShip);
-  if (forward.z < 0) belly.negate();
   const mesh = new THREE.Mesh(geometry, material);
   mesh.frustumCulled = false;
   const centre = corners.reduce((s, c) => s.add(c), new THREE.Vector3()).divideScalar(corners.length).applyMatrix4(toShip);
-  return { mesh, corners, belly, phase: Math.random() * 6, centre };
+  return { mesh, cloth, level: sailLevel(node, parent), corners, centre };
 }
 
 /** Ship.Cannons.Borts, by the name of its locators. */
@@ -81,6 +79,8 @@ export class ShipModel {
   deckStart: THREE.Vector3 | null = null;
   readonly group = new THREE.Group();
   private readonly sails: Sail[] = [];
+  /** When the canvas was last moved. */
+  private sailTime: number | null = null;
   /** Fire places in ship space. */
   readonly firePlaces: THREE.Vector3[] = [];
   /** The guns, by the model's cannonl, cannonr, cannonf and cannonb locators, in ship space. */
@@ -164,6 +164,8 @@ export class ShipModel {
     toShip: THREE.Matrix4,
     sailMaterial: THREE.Material,
     lighting: Lighting,
+    node = "",
+    above = "",
   ): Promise<boolean> {
     const model = await loadStaticModel(path, "", "Ships", lighting, "lit");
     if (!model) return false;
@@ -176,7 +178,8 @@ export class ShipModel {
       const group = label.groupName.toLowerCase();
       if (group.startsWith("sail") && /^sail\d/i.test(label.name)) {
         const list = sailGroups.get(group) ?? [];
-        list[Number(label.name.slice(4)) - 1] = position(label);
+        // sail.cpp reads one digit: the battleships' "sail13" is corner 1.
+        list[Number(label.name[4]) - 1] = position(label);
         sailGroups.set(group, list);
       }
       if (group === "fireplace" || group === "fireplaces") this.firePlaces.push(position(label).applyMatrix4(toShip)); // ScanShipForFirePlaces
@@ -207,13 +210,14 @@ export class ShipModel {
       child.matrix.fromArray(label.matrix);
       parent.add(child);
       const next = toShip.clone().multiply(child.matrix);
-      await this.addNode(`${dir}/${stem}_${label.name.toLowerCase()}`, dir, stem, child, next, sailMaterial, lighting);
+      await this.addNode(`${dir}/${stem}_${label.name.toLowerCase()}`, dir, stem, child, next, sailMaterial, lighting, label.name, node);
     }
     for (const flag of flagGroups.values()) if (flag.f1 && flag.f2 && flag.f3) this.flags.push(flag);
-    for (const corners of sailGroups.values()) {
+    for (const [group, corners] of sailGroups) {
+      const kind = sailKind(group);
       const points = corners.filter(Boolean);
-      if (points.length < 3) continue;
-      const sail = makeSail(points, toShip, sailMaterial);
+      if (!kind || points.length < (kind === "triangle" ? 3 : 4)) continue;
+      const sail = makeSail(kind, points, node, above, toShip, sailMaterial);
       parent.add(sail.mesh);
       this.sails.push(sail);
     }
@@ -243,11 +247,11 @@ export class ShipModel {
     this.sailDamage.masks().forEach((mask, i) => {
       const holes = this.sails[i].mesh.geometry.getAttribute("holes") as THREE.BufferAttribute;
       (holes.array as Float32Array).fill(mask);
+      this.sails[i].cloth.holes = mask.toString(2).replace(/0/g, "").length;
       holes.needsUpdate = true;
     });
   }
 
-  /** Reshapes the canvas: rolled up to the yard as deployed falls, and full of wind as it rises. */
   /** SHIP::CalcRealBoxsize's x: the whole model's width, Ship.BoxSize.x in the scripts. Read before it is posed. */
   get width(): number {
     const box = new THREE.Box3().setFromObject(this.group);
@@ -265,32 +269,28 @@ export class ShipModel {
     return new THREE.Box3().setFromObject(this.group).max.y;
   }
 
-  update(deployed: number, windPower: number, time: number): void {
-    const p = new THREE.Vector3();
-    const top = new THREE.Vector3();
-    const bottom = new THREE.Vector3();
-    for (const sail of this.sails) {
-      const { corners, belly, mesh, phase } = sail;
-      mesh.visible = deployed > 0.02;
-      if (!mesh.visible) continue;
+  /**
+   * Lets out the sails the order asks for, rolls up the others, and hangs the canvas in the wind.
+   * rolling: GetRSRollSpeed, how fast this crew works.
+   */
+  update(order: number, wind: Wind, time: number, rolling = 1): void {
+    const dt = this.sailTime === null ? 0 : Math.max(0, Math.min(0.2, time - this.sailTime));
+    const first = this.sailTime === null;
+    this.sailTime = time;
+    const east = Math.sin(wind.angle);
+    const north = Math.cos(wind.angle);
+    for (const { mesh, cloth, level } of this.sails) {
+      const set = isSet(level, order);
+      if (first) cloth.out = set ? 1 : 0;
+      cloth.step(dt, set, rolling);
+      const m = mesh.matrixWorld.elements;
       const pos = mesh.geometry.getAttribute("position") as THREE.BufferAttribute;
-      const quad = corners.length >= 4;
-      const span = corners[0].distanceTo(corners[quad ? 3 : 2]);
-      const fill = deployed * (0.06 + 0.1 * Math.min(1, windPower * 2)) * span;
-      for (let j = 0; j <= GRID; j++) {
-        const v = (j / GRID) * deployed;
-        for (let i = 0; i <= GRID; i++) {
-          const u = i / GRID;
-          top.lerpVectors(corners[0], corners[1], u);
-          if (quad) bottom.lerpVectors(corners[3], corners[2], u);
-          else bottom.copy(corners[2]);
-          p.lerpVectors(top, bottom, v);
-          const shape = Math.sin(Math.PI * u) * Math.sin((Math.PI * j) / GRID);
-          const flutter = 1 + 0.08 * Math.sin(time * 1.7 + phase + u * 3 + v * 2);
-          p.addScaledVector(belly, shape * fill * flutter);
-          pos.setXYZ(j * (GRID + 1) + i, p.x, p.y, p.z);
-        }
-      }
+      cloth.shape(pos.array as Float32Array, {
+        x: m[0] * east + m[2] * north,
+        y: m[4] * east + m[6] * north,
+        z: m[8] * east + m[10] * north,
+        speed: wind.speed,
+      });
       pos.needsUpdate = true;
       mesh.geometry.computeVertexNormals();
     }

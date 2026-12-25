@@ -356,6 +356,21 @@ export class ShipModel {
     return box.max.z - box.min.z;
   }
 
+  /** GetBoxSize, as she lies on an even keel whatever the swell and her heading make of her. */
+  get box(): THREE.Vector3 {
+    const { group } = this;
+    const [at, turn, parent] = [group.position.clone(), group.rotation.clone(), group.parent];
+    group.removeFromParent();
+    group.position.set(0, 0, 0);
+    group.rotation.set(0, 0, 0);
+    const size = new THREE.Box3().setFromObject(group).getSize(new THREE.Vector3());
+    group.position.copy(at);
+    group.rotation.copy(turn);
+    parent?.add(group);
+    group.updateMatrixWorld(true);
+    return size;
+  }
+
   /** The top of the masts. */
   get height(): number {
     return new THREE.Box3().setFromObject(this.group).max.y;

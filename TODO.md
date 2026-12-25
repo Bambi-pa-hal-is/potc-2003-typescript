@@ -13,7 +13,7 @@ Brought up to date on 2026-12-25. Details are in the sections below.
 3. **On land, to see**: in. Smoke, hearths, candles, torches, the waterfall's mist and the alcove's stars (`npm run test:land-effects`; the port runs the game's own `CreateParticles`). Lizards, rats, the eagle, flies round the street lamps, the splash of a fall into the sea and the blue streak behind a swung blade (`npm run test:land-animals`), all by the numbers in `Location.dll` and `blade.dll`. **Not built, as nobody sees them in the shipped game:** the blood, flinders and smoke of `Location.dll` belong to a shotgun that only the `Cheat` event turns on, and no shipped module sends that event; `MSG_BLADE_BLOOD` is never sent either, so sword fights have no blood. Fountains are commented out, and the wind does not move the smoke on land. One reading of mine: `blade.dll` draws the streak with no picture set, which Direct3D 8 takes as white, so the streak shows its own colours.
 4. **At sea**: in. Only `sail.dll`'s own layout of the holes in sails is left.
 5. **Weather**: in (see "The sky, the sun and the sea's mirror" below).
-6. **Story scenes**: the black bars of quest movies, and the artefact's plasma at the end.
+6. **Story scenes**: in (`npm run test:scene`). While a scene runs (`questmovieprocess`), doors stay shut and the game cannot be saved; a shut door shows the closed icon and knocks. The artefact's plasma is in (`plasma.ts`). The black bars are never shown in the shipped game: every live `StartQuestMovie` passes false for the lock, and the only call that passes true sits in `ExecuteAfterDialogTask`, whose body is commented out.
 7. **People on land**: the guards' alarm for each group rather than one for all, and the original's own task system.
 8. **Interface**: pictures in the save list, and the patch's quest guidance.
 9. **Needs a person to judge**: how hard land fights are, how often raiders come, how dark mornings are, chests in forts, the rivers.
@@ -31,8 +31,8 @@ Checked against the shipped DLLs (REA/Ghidra), `PROGRAM` scripts and the port: a
 - Sharks and periscope: in (`seacreatures.ts`, `npm run test:sea-creatures`), read from `SeaCreatures.dll`: three to six sharks that keep under the hulls and off the land, their wakes and leaps, and the periscope of a submarine that can come up on the open sea by daylight on the seventh of an odd month, one time in eight.
 - Fish schools: in, from `animals.dll`: thirty small fish five centimetres under the surface.
 - Land effects from `locations_loader.c`: in (`landanimals.ts`, `wildlife.ts`).
-- Quest movies: `StartQuestMovie` and `EndQuestMovie` only lock the player and saving, and draw the `WideScreen` bars. The scripts do run; whether the lock holds is not checked, and there are no bars.
-- The artefact ending: `artifact.dll`'s plasma, made after `post_use_artefact`.
+- Quest movies: in. They lock doors and saving. No `WideScreen` bars, as no live script asks for them.
+- The artefact ending: `artifact.dll`'s plasma, in. Inferred: the second texture stage multiplies the colour by itself (Direct3D's default argument). Left out: the light's faint ambient part (0.04, 0.04, 0.055).
 - Fight effects in `Location.dll`: blade streaks (`bladetrail.ts`) and water splashes are in. The grapeshot gun with its blood and smoke is a cheat nothing can turn on.
 
 **Behaviour that is simplified**
@@ -45,7 +45,7 @@ Checked against the shipped DLLs (REA/Ghidra), `PROGRAM` scripts and the port: a
 - **Weather: in** (`sky.ts`, `wake.ts`, `reflection.ts`; `npm run test:weather`), from `WEATHER.dll` and `SEA.dll`. See "The sky, the sun and the sea's mirror" under section 8.
 - Interface: save screenshots, quest guidance (`gen_hints`).
 
-**Not in the shipped game, do not build:** tornadoes, the map's event window, falling masts, `CameraDialog` (no script uses it), `Teleport` (debug), `Lighter` (a baking tool), rain splashes (no code for them), `WaterFlare` (never created), the glow's `Overflow` (off in every weather), `SunRoad.Special` (in no weather).
+**Not in the shipped game, do not build:** tornadoes, the black bars of quest movies (`WideScreen`), the map's event window, falling masts, `CameraDialog` (no script uses it), `Teleport` (debug), `Lighter` (a baking tool), rain splashes (no code for them), `WaterFlare` (never created), the glow's `Overflow` (off in every weather), `SunRoad.Special` (in no weather).
 
 **Not started:** multiplayer.
 
@@ -293,7 +293,7 @@ through a script call rather than the items screen. Both still want trying by ha
 - **Fights in view**: `SGBloodParticles`, `SGFireParticles`, `LocCharacterSplashes`, `ShootParticles` and the blade's
   trail in `blade.dll` (`AnimationBlend`).
 - **Life in the town**: `LocLife` and `LocationEffects` (`AddFlys`, `AddLizards`, `AddRats`, `AddEagle`, `LocFly`),
-  `WideScreen`.
+  `WideScreen` (never shown, see item 6).
 
 ## 5. Sea
 

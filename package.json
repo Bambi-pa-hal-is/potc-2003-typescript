@@ -39,6 +39,7 @@
     "test:crew": "tsx tools/crew-test.ts shots",
     "test:collide": "tsx tools/collide-test.ts",
     "test:weather": "tsx tools/weather-test.ts",
+    "test:scene": "tsx tools/scene-test.ts",
     "test:captains": "tsx tools/captains-test.ts",
     "test:side-quests": "tsx tools/side-quests-test.ts",
     "test:talk-distance": "tsx tools/talk-distance-test.ts",

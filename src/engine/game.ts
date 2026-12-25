@@ -56,6 +56,7 @@ import { isOnDuty, loadPeople, type PersonDef } from "./people";
 import { cameraReach, followRadius, emptyInput, Player, SCENE_WALK_SPEED, START_PITCH, zoomBy, ZOOM_MIN, type PlayerInput } from "./player";
 import { schemesFor, SoundSystem, type Point } from "./sound";
 import { loadShoreMap, type ShoreMap, Sea, WEATHER_ID } from "./sea";
+import { Plasma, PLASMA_AFT, PLASMA_LIGHT, PLASMA_UP } from "./plasma";
 import { SeaMirror } from "./reflection";
 import { Heavens, LAST_LAYER, REFLECTED_LAYER, skySettings } from "./sky";
 import { Wakes } from "./wake";
@@ -168,6 +169,7 @@ const GAME_OVER_MOVIES: Record<string, string[]> = {
   mutiny: ["blaze_mutiny_dead"],
 };
 /** IconNum in CreateLandActionsEnvironment. */
+const ACTION_CLOSED = 0;
 const ACTION_RELOAD = 1;
 const ACTION_TALK = 4;
 /** MSG_MODEL_BLEND's 1000 ms on "blenditemlit". */
@@ -452,6 +454,8 @@ export class Game {
   private colliders: THREE.Mesh[] = [];
   private locators: GmLabel[] = [];
   private nearbyDoor: ReloadLink | null = null;
+  /** At a door that will not open now: the action key only knocks. */
+  private shutDoor = false;
   /** lockedReloadLocator: the door the player came out at is not taken until they have stepped off it. */
   private reloadLock = "";
   /** The reload locators the player stands in, for the moment one is stepped into (Location_CharacterEntryToLocator). */
@@ -606,6 +610,8 @@ export class Game {
   private windBase: Wind | null = null;
   private windClock = 0;
   private heavens: Heavens | null = null;
+  /** The artefact's, and where it hangs from the ship's middle. */
+  private plasma: { ball: Plasma; from: THREE.Vector3 } | null = null;
   private mirror: SeaMirror | null = null;
   private readonly wakes = new Wakes();
   /** Each file of Weather/Init, for finding a preset in. */
@@ -1315,7 +1321,7 @@ export class Game {
         health: Math.max(0, status.hp / status.maxHp),
         gun: this.session.player.get("equip.gun") ? this.gunReady : -1,
         alarm: this.alarm.active,
-        action: this.helm || this.mapShip ? -1 : this.nearbyDoor || this.boarding?.canLeave ? ACTION_RELOAD : this.nearbyPerson ? ACTION_TALK : -1,
+        action: this.helm || this.mapShip ? -1 : this.nearbyDoor || this.boarding?.canLeave ? ACTION_RELOAD : this.nearbyPerson ? ACTION_TALK : this.shutDoor ? ACTION_CLOSED : -1,
         seaAction: this.seaAction(),
         ...this.seaHud(),
         prompt: status.prompt ?? "",
@@ -2052,6 +2058,7 @@ export class Game {
     g.rotation.set(this.shipPitch, helm.yaw, this.shipRoll, "YXZ");
     ship.update(helm.sail, this.wind, this.time.value, this.flagship?.rollSpeed);
     if (this.flagship) ship.updateSailHoles(this.flagship.sp, this.flagship.fit.maxSp);
+    this.updatePlasma(dt);
 
     const scope = this.scope;
     const sensitivity = (0.01 * config.mouseSensitivity) / (scope?.zoom ?? 1);
@@ -4525,6 +4532,37 @@ export class Game {
     return this.colliders.some((c) => this.raycaster.intersectObject(c, false).length > 0);
   }
 
+  private async lightPlasma(): Promise<void> {
+    const ship = this.shipModel;
+    const ball = await Plasma.load({ sceneDepth: this.afterSeaDepth, viewport: this.afterSeaViewport });
+    if (!ball) return;
+    if (!ship || !this.helm || ship !== this.shipModel) return ball.dispose(); // sailed off meanwhile
+    this.putOutPlasma();
+    const size = ship.box;
+    this.afterSeaWorld.add(ball.group);
+    this.plasma = { ball, from: new THREE.Vector3(0, size.y * PLASMA_UP, -size.z * PLASMA_AFT) };
+  }
+
+  private updatePlasma(dt: number): void {
+    const { plasma, shipModel, lighting } = this;
+    if (!plasma || !shipModel) return;
+    const { group } = shipModel;
+    const at = plasma.from.clone().applyEuler(group.rotation).add(group.position);
+    plasma.ball.update(dt, at);
+    const { dimness } = plasma.ball.clock;
+    lighting.lightPosition[0].set(at.x, at.y, -at.z);
+    lighting.lightColor[0].setRGB(PLASMA_LIGHT.r, PLASMA_LIGHT.g, PLASMA_LIGHT.b);
+    lighting.lightFalloff[0].set(PLASMA_LIGHT.near * dimness, PLASMA_LIGHT.far * dimness, 0, PLASMA_LIGHT.range);
+  }
+
+  /** SeaLogoff deletes the class. */
+  private putOutPlasma(): void {
+    if (!this.plasma) return;
+    this.plasma.ball.dispose();
+    this.plasma = null;
+    this.lighting.lightFalloff[0].w = 0;
+  }
+
   private updateLights(dt: number): void {
     const { lighting, lights, player } = this;
     for (const { light } of lights) flickerLight(light, dt);
@@ -4737,6 +4775,7 @@ export class Game {
         this.player.place(this.mesh, { x: spot.matrix[12], y: spot.matrix[13], z: spot.matrix[14] }, Math.atan2(spot.matrix[8], spot.matrix[10]));
       }
     },
+    plasma: () => void this.lightPlasma().catch((e: Error) => this.onError?.(e)),
     fade: () => {
       if (this.loading || this.fade) return;
       void this.fadeOut("", QUEST_FADE_SECONDS).then(() => this.fadeIn(QUEST_FADE_SECONDS));
@@ -5447,9 +5486,21 @@ export class Game {
     this.showMessage("Gold set to the maximum.");
   }
 
+  /** qmIsNoReload: between StartQuestMovie and EndQuestMovie no door opens. */
+  private get inScene(): boolean {
+    return toNumber(this.session.vm.globals.get("questmovieprocess") as Value ?? 0) > 0 && toNumber(this.session.vm.call("qmIsNoReload", [])) !== 0;
+  }
+
+  /** And InterfaceStates.Buttons.Save.enable is what the innermost scene's noSave says, which reads the wrong way round. */
+  private get sceneLetsSave(): boolean {
+    const { globals } = this.session.vm;
+    const deep = toNumber(globals.get("questmovieprocess") as Value ?? 0);
+    return deep <= 0 || toNumber((globals.get("questmoviestack") as Obj).get(`L${deep - 1}.noSave`)) !== 0;
+  }
+
   /** mainmenu.c: no saving at sea or during a boarding. The world map holds no saved state here either. */
   get canSave(): boolean {
-    return !!this.mesh && !this.helm && !this.mapShip && !this.boarding && !this.prize && this.respawn <= 0 && !this.loading;
+    return !!this.mesh && !this.helm && !this.mapShip && !this.boarding && !this.prize && this.respawn <= 0 && !this.loading && this.sceneLetsSave;
   }
 
   /** What the save screen asked for as it closed. */
@@ -5522,6 +5573,7 @@ export class Game {
     this.ransacking = false;
     restoreObj(this.session.player, saved.player);
     this.restoreScript(saved.script);
+    this.session.vm.call("ResetQuestMovie", []); // as the original does on every load
     this.orders.clear();
     for (const [i, clip] of world.poses ?? []) {
       const who = this.session.characters[i];
@@ -6108,6 +6160,7 @@ export class Game {
     for (const foam of this.foams.values()) foam.dispose();
     this.foams.clear();
     this.wakes.clear();
+    this.putOutPlasma();
     for (const { spray } of this.sprays.values()) spray.stop();
     this.sprays.clear();
     for (const { blots } of this.blots.values()) blots.dispose();
@@ -6634,7 +6687,7 @@ export class Game {
         continue;
       }
       const link = def.reloads.find((r) => r.name.toLowerCase() === name);
-      if (!link?.auto || !doorOpen(this.session, def.id, link.name)) continue;
+      if (!link?.auto || this.inScene || !doorOpen(this.session, def.id, link.name)) continue;
       if (this.status.dialog || this.shops?.ui.open || this.respawn > 0) continue;
       if (String(this.session.player.get("chr_ai.type") ?? "").toLowerCase() === "actor") continue;
       if (!this.table.has(link.go.toLowerCase()) && !this.shops?.island(link.go)) continue;
@@ -6647,6 +6700,7 @@ export class Game {
   private updateNearby(): void {
     this.refreshDoors();
     this.nearbyDoor = null;
+    this.shutDoor = false;
     this.nearbyPerson = null;
     this.nearbyBox = null;
     this.nearbyItem = null;
@@ -6657,11 +6711,15 @@ export class Game {
     let best = Infinity;
     for (const link of this.location?.reloads ?? []) {
       const l = this.findLocator("reload", link.name);
-      if (!l || !doorOpen(this.session, this.location!.id, link.name)) continue;
+      if (!l) continue;
       // Door locators can sit metres below the floor, so reach is measured across the ground.
       const d = (l.matrix[12] - pos.x) ** 2 + (l.matrix[14] - pos.z) ** 2;
       const reach = Math.max(REACH, link.radius);
       if (d < reach * reach && d < best && Math.abs(l.matrix[13] - pos.y) < 8) {
+        if (this.inScene || !doorOpen(this.session, this.location!.id, link.name)) {
+          this.shutDoor = true;
+          continue;
+        }
         best = d;
         this.nearbyDoor = link;
         this.status.prompt = `E  ${this.doorLabel(link)}`;
@@ -6878,7 +6936,10 @@ export class Game {
       return;
     }
     const link = this.nearbyDoor;
-    if (!link) return;
+    if (!link) {
+      if (this.shutDoor) this.sound.play("knock"); // chrCharacterKeys
+      return;
+    }
     if (this.shops?.island(link.go)) {
       await this.enterSea(link.go, link.emerge);
       return;

@@ -44,6 +44,8 @@ export interface Stage {
   moved(who: Obj): void;
   /** LAi_Fade: to black and back, while its two quests run. */
   fade(): void;
+  /** CreateEntity(&artifact, "artifact"), as the artefact is used against the Black Pearl. */
+  plasma?(): void;
   /** The world map is up: IsEntity(&worldMap), which the MapEnter condition reads. */
   onMap(): boolean;
   fightMode(on: boolean): void;
@@ -230,6 +232,10 @@ export function installActors(vm: Vm, stage: () => Stage | null): void {
   vm.native("QuestToSeaLogin_Launch", () => {
     const login = vm.globals.get("questtosealoginer");
     if (login instanceof Obj) stage()?.toSea(login);
+  });
+  vm.native("CreateEntity", (_, [, type]) => {
+    if (toText(type ?? "").toLowerCase() === "artifact") stage()?.plasma?.();
+    return 1;
   });
   vm.native("IsEntity", (_, [o]) => {
     if (!(o instanceof Obj)) return 0;

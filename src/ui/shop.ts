@@ -25,6 +25,8 @@ export interface IslandInfo {
   id: string;
   folder: string;
   model: string;
+  /** refl_model: what the sea mirrors in its place. */
+  reflected: string;
   locators: string;
   reloads: IslandReload[];
 }
@@ -672,6 +674,7 @@ export class Shops {
       id: island.get("id"),
       folder: island.get("filespath.models").replace(/\\/g, "/"),
       model: island.get("model"),
+      reflected: island.get("refl_model"),
       locators: island.get("locators"),
       reloads: [...(island.path("reload", false)?.children.values() ?? [])].map((r) => ({
         label: r.get("label"),

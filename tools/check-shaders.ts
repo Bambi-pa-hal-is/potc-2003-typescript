@@ -24,8 +24,8 @@ function toCheckable(source: string, stage: "vertex" | "fragment", varyings: Map
   const declared = new Set<string>();
 
   let body = source
-    .replace(/^\s*uniform\s+sampler2D\s+(\w+)\s*;/gm, (_m, name) => {
-      samplers.push(name);
+    .replace(/^\s*uniform\s+(sampler2D|samplerCube)\s+(\w+)\s*;/gm, (_m, type, name) => {
+      samplers.push(`${type} ${name}`);
       return "";
     })
     .replace(/^\s*uniform\s+bool\s+(\w+)\s*;/gm, (_m, name) => {
@@ -44,7 +44,7 @@ function toCheckable(source: string, stage: "vertex" | "fragment", varyings: Map
       if (!varyings.has(name)) varyings.set(name, varyings.size);
       return `layout(location=${varyings.get(name)}) ${stage === "vertex" ? "out" : "in"} ${type} ${name};`;
     })
-    .replace(/\btexture2D\b/g, "texture")
+    .replace(/\btexture(2D|Cube)\b/g, "texture")
     .replace(/\bgl_FragColor\b/g, "fragColor");
 
   // ES mode applies WebGL's strict typing, such as no implicit int to float.
@@ -58,7 +58,7 @@ function toCheckable(source: string, stage: "vertex" | "fragment", varyings: Map
     header.push("layout(location=0) out vec4 fragColor;");
   }
   header.push(`layout(set=0,binding=0) uniform Block { ${uniforms.map((u) => `${u};`).join(" ")} };`);
-  samplers.forEach((s, i) => header.push(`layout(set=0,binding=${i + 1}) uniform sampler2D ${s};`));
+  samplers.forEach((s, i) => header.push(`layout(set=0,binding=${i + 1}) uniform ${s};`));
   return `${header.join("\n")}\n${body}`;
 }
 

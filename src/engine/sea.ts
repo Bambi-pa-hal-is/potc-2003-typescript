@@ -10,11 +10,10 @@ const RADIUS = 3000;
 const GRID = 240;
 const MAX_HARMONICS = 10;
 export const WEATHER_ID = "Blue Sky";
-/** Sun.Glow.Dist and Sun.Glow.Size in Day.c. */
-export const SUN_GLOW_DISTANCE = 3500;
-export const SUN_GLOW_SIZE = 1250;
 /** WhrSea.c sets Sea.Pena.DepthSmall and DepthBig to 20. */
 const SHORE_DEPTH = 20;
+/** BigIslandMultiply in Weather/Init/Common.c. */
+const BIG_ISLAND_FOAM = 0.3;
 
 export interface ShoreMap {
   texture: THREE.DataTexture;
@@ -98,7 +97,7 @@ export class Sea {
     private readonly weather: Weather,
     readonly waves: SeaWaves,
     private readonly bumpFrames: THREE.Texture[],
-    textures: Record<"skySide" | "skyUp" | "foamA" | "sunGlow", THREE.Texture>,
+    textures: Record<"foamA" | "foamB", THREE.Texture>,
   ) {
     const geometry = new THREE.PlaneGeometry(2, 2, GRID, GRID);
     geometry.rotateX(-Math.PI / 2);
@@ -131,10 +130,11 @@ export class Sea {
         bumpBlend: { value: 0 },
         bumpOffset: { value: new THREE.Vector2() },
         bumpTile: { value: s.bumpTile },
-        skySide: { value: textures.skySide },
-        skyUp: { value: textures.skyUp },
+        reflection: { value: null },
+        wakeMap: { value: null },
+        wakeBounds: { value: new THREE.Vector3(0, 0, 1) },
         foamA: { value: textures.foamA },
-        sunGlow: { value: textures.sunGlow },
+        foamB: { value: textures.foamB },
         waves: { value: Array.from({ length: MAX_HARMONICS }, () => new THREE.Vector4()) },
         waveCount: { value: Math.min(waves.harmonics.length, MAX_HARMONICS) },
         waveScale: { value: waves.scale },
@@ -150,8 +150,6 @@ export class Sea {
         windDirection: { value: new THREE.Vector2(Math.sin(weather.windAngle), Math.cos(weather.windAngle)) },
         resolution: { value: new THREE.Vector2(1, 1) },
         sunDirection: { value: new THREE.Vector3(...sunDirection(weather)) },
-        sunGlowDistance: { value: SUN_GLOW_DISTANCE },
-        sunGlowSize: { value: SUN_GLOW_SIZE },
         fogColor: { value: new THREE.Vector3(...weather.fogColor) },
         fogDensity: { value: weather.fogSeaDensity },
         roadStart: { value: s.roadStart },
@@ -159,6 +157,7 @@ export class Sea {
         roadColor1: { value: new THREE.Vector3(...s.roadColor1) },
         roadColor2: { value: new THREE.Vector3(...s.roadColor2) },
         shoreDepth: { value: SHORE_DEPTH },
+        bigFoam: { value: BIG_ISLAND_FOAM },
         seaTime: { value: 0 },
       },
     });
@@ -169,22 +168,13 @@ export class Sea {
 
   static async load(weatherSource: string, id = WEATHER_ID, maxHeight?: number): Promise<Sea> {
     const weather = parseWeather(weatherSource, id);
-    const dir = weather.skyDir;
-    const [frames, skySide, skyUp, foamA, sunGlow] = await Promise.all([
+    const [frames, foamA, foamB] = await Promise.all([
       (bumpFrames ??= loadBump()),
-      getTexture(`${dir}sky_side.tga`),
-      getTexture(`${dir}sky_up.tga`),
       getTexture("weather/sea/pena/pena.tga"),
-      getTexture("weather/sun/glow/sunglow.tga"),
+      getTexture("weather/sea/pena/pena1.tga"),
     ]);
-    if (!skySide || !skyUp || !foamA || !sunGlow) throw new Error("Sea textures are missing.");
-    for (const t of [skySide, skyUp, sunGlow]) t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
-    return new Sea(weather, new SeaWaves(harmonicsOf(weatherSource, id), maxHeight), frames, {
-      skySide,
-      skyUp,
-      foamA,
-      sunGlow,
-    });
+    if (!foamA || !foamB) throw new Error("Sea textures are missing.");
+    return new Sea(weather, new SeaWaves(harmonicsOf(weatherSource, id), maxHeight), frames, { foamA, foamB });
   }
 
   /** CreateWeatherEnvironment's sCurrentFog: SpecialSeaFog while sailing, if the weather has one, and its Fog otherwise. */
@@ -193,6 +183,15 @@ export class Sea {
     const u = this.material.uniforms;
     u.fogDensity.value = fog?.seaDensity ?? this.weather.fogSeaDensity;
     u.fogColor.value.set(...(fog?.color ?? this.weather.fogColor));
+  }
+
+  /** The wind as it wavers, the sky and land to mirror, and the ships' wakes. */
+  surround(windAngle: number, reflection: THREE.CubeTexture, wakes: { map: THREE.Texture; bounds: THREE.Vector3 }): void {
+    const u = this.material.uniforms;
+    u.windDirection.value.set(Math.sin(windAngle), Math.cos(windAngle));
+    u.reflection.value = reflection;
+    u.wakeMap.value = wakes.map;
+    u.wakeBounds.value.copy(wakes.bounds);
   }
 
   /** target's colour and depth are the world as drawn this frame. */

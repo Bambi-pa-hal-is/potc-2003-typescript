@@ -63,6 +63,7 @@ const start = await page.evaluate(async () => {
       each?.();
     }
   };
+  g.windBase = null; // no wavering
   g.wind = { angle: 1, speed: 18 }; // a fresh breeze, whatever the day's weather
   w.foes = () => g.enemies.filter((e: any) => !e.friend);
   w.gap = (a: any, b: any) => Math.hypot(a.x - b.x, a.z - b.z);
@@ -146,7 +147,7 @@ const round = await page.evaluate(() => {
   }
   return { blocked, near: Math.round(near), time, aground, ms: Math.round(performance.now() - t0), at: [Math.round(h.x), Math.round(h.z)], from: Math.round(minX - 150), goal };
 });
-check("sent to the far side of the island, she finds the way round it", round.blocked && round.near <= 80 && round.aground < 200, round);
+check("sent to the far side of the island, she finds the way round it", round.blocked && round.near <= 80 && round.aground < round.time * 10 * 0.03, round);
 
 const mate = await page.evaluate(async () => {
   const g = (window as any).potc;

@@ -12,7 +12,7 @@ Brought up to date on 2026-12-25. Details are in the sections below.
 2. **See the talk distances in the side-by-side run.** The rule is in and tested in the port (see "How near a talk begins" below). The side-by-side run now logs `talk begins:` for both games, and notes a `talk-start` difference when the port talks from another floor, farther off or sooner. It has not been run with that yet.
 3. **On land, to see**: in. Smoke, hearths, candles, torches, the waterfall's mist and the alcove's stars (`npm run test:land-effects`; the port runs the game's own `CreateParticles`). Lizards, rats, the eagle, flies round the street lamps, the splash of a fall into the sea and the blue streak behind a swung blade (`npm run test:land-animals`), all by the numbers in `Location.dll` and `blade.dll`. **Not built, as nobody sees them in the shipped game:** the blood, flinders and smoke of `Location.dll` belong to a shotgun that only the `Cheat` event turns on, and no shipped module sends that event; `MSG_BLADE_BLOOD` is never sent either, so sword fights have no blood. Fountains are commented out, and the wind does not move the smoke on land. One reading of mine: `blade.dll` draws the streak with no picture set, which Direct3D 8 takes as white, so the streak shows its own colours.
 4. **At sea**: in. Only `sail.dll`'s own layout of the holes in sails is left.
-5. **Weather**: a changing sky and clouds, wind on the rain, the rainbow, the sun's glitter, land mirrored in the sea.
+5. **Weather**: in (see "The sky, the sun and the sea's mirror" below).
 6. **Story scenes**: the black bars of quest movies, and the artefact's plasma at the end.
 7. **People on land**: the guards' alarm for each group rather than one for all, and the original's own task system.
 8. **Interface**: pictures in the save list, and the patch's quest guidance.
@@ -42,10 +42,10 @@ Checked against the shipped DLLs (REA/Ghidra), `PROGRAM` scripts and the port: a
 - Ship details: `sail.dll`'s own hole layout.
 - **The bow's spray: in** (`BowSpray` in `seafoam.ts`; `npm run test:sea-effects`), from `seafoam.dll` 0x10002680 and `RESOURCE/INI/particles.ini`: a puff either side of the stem all the time, further ahead the faster she goes, and in a storm a burst of drops with the `ship_bow` sound whenever the water climbs the stem faster than half a metre a second. The original keeps one last waterline for all ships together, which can only be a slip; the port keeps one for each.
 - **Yards that turn, ropes that sway: in** (`sails.ts`, `rigging.ts`, `ship.ts`; `npm run test:sails`), from `rigging.dll`. Every `rey_` yard turns with the wind across her at two radians a second, 0.6 radians at most (0x1000f1e0), or as far as leaves its end clear of its own sheet (0x100124c0): under 0.2 on one side for a few yards of the largest ships. A sail's loose corner lies between the head above it and the far end of its sheet (0x1000f7a4), so big sails draw in at the foot. Ropes sag 3 to 17 cm, swing from side to side (0x10013960), and follow the yards. Ropes only tear when a mast falls, which never happens in the shipped game. The real game's picture of the lugger off Oxbay shows the same edge-on yards and curled sails. Inferred: the leech's direction for a triangular sail's sheet is taken as straight.
-- Weather: changing sky and clouds, wind on rain, rain splashes, rainbow, `WaterFlare`, land in sea reflections, the BigIslandMultiply foam composite.
+- **Weather: in** (`sky.ts`, `wake.ts`, `reflection.ts`; `npm run test:weather`), from `WEATHER.dll` and `SEA.dll`. See "The sky, the sun and the sea's mirror" under section 8.
 - Interface: save screenshots, quest guidance (`gen_hints`).
 
-**Not in the shipped game, do not build:** tornadoes, the map's event window, falling masts, `CameraDialog` (no script uses it), `Teleport` (debug), `Lighter` (a baking tool).
+**Not in the shipped game, do not build:** tornadoes, the map's event window, falling masts, `CameraDialog` (no script uses it), `Teleport` (debug), `Lighter` (a baking tool), rain splashes (no code for them), `WaterFlare` (never created), the glow's `Overflow` (off in every weather), `SunRoad.Special` (in no weather).
 
 **Not started:** multiplayer.
 
@@ -301,7 +301,7 @@ through a script call rather than the items screen. Both still want trying by ha
 - **Sea AI**: done, forts too.
 - **Ship details**: `sail.dll`'s own hole layout and torn edges,
   are left.
-- **Sea shaders**: land in reflections (`SEA::Realize`, `IslandReflModel`).
+- **Sea shaders**: in, with the land, sails, flags, lightning and sun mirrored.
 - **Boarding**: officers come along (`npm run test:boarding-officers`).
 
 ## 6. World map
@@ -321,7 +321,13 @@ through a script call rather than the items screen. Both still want trying by ha
 
 - **Lightning scheduling** follows shipped `WhrLightning.c`. An interface marked launched suppresses the next strike, and the integer thunder delay is passed to `PostEvent` in milliseconds. The storm tour checks both. REA located the native Lightning.cpp assertion path in WEATHER.dll at 0x10023424. The update at 0x100059a0 tests the remaining milliseconds against the shipped FlickerTime bitmask, then fades from full at 10 intensity units per second. The bolt and glow now share this envelope. The native glow obstruction rays at 0x10005dd0 and reflection still need porting.
 
-- **`WEATHER.dll`**: wind on the rain, `WaterFlare`, `rainbow`, clouds and the changing `SKY`. Land has one fixed sky.
+- **The sky, the sun and the sea's mirror** (`npm run test:weather`):
+  - The sky box is turned by `Sky.Angle` and goes on turning by `Sky.RotateSpeed` in storms. There are no other moving clouds in the original. In `Evening After Rain` the bright gap in the clouds is about 7 degrees beside the sun; the DLL's own rotation gives that, so it is left.
+  - The sun's glow is two sprites, one behind things and one over everything, that trade places in an eighth of a second as land, a hull or a sail comes between; a sail lets a fifth through. The eight flares are in, and the rainbow, which only `Evening After Rain` has, very faint (15/255).
+  - The wind wavers a little in strength and direction (`Whr_OnWindChange`); the rain keeps the wind it began with, as in the original.
+  - The sea mirrors a cube map drawn every frame: sky, sun, lightning, sails, flags and the island's own `_refl` model, but not hulls, as in the original.
+  - Foam has both pictures now, `pena` and `pena1`, with `BigIslandMultiply`. Where a place has no depth map the port's own beach foam stays.
+  - Ships leave a wake for twenty seconds (`ShipTrail`). Inferred: the wake is blended smoothly with the other foam, where the original ORs the two numbers.
 - **Sound**: 3D music rules in `SoundService.dll` are in, but check the locations' ambient lists.
 - **`Lighter.dll`** is a tool for baking lighting: not needed.
 - **Options**: `DX8RENDER` settings have no use here. Keys could come from `CONTROLS` (914 lines) if anyone asks.

@@ -337,10 +337,7 @@ export const ammoFragment = /* glsl */ `
   }
 `;
 
-/**
- * The sky box in game coordinates, from SKY: four walls stacked in sky_side and a lid in sky_up.
- * The sea's reflection is a cubemap of this same sky, so both call the same function.
- */
+/** The sky box in game coordinates, from SKY: four walls stacked in sky_side and a lid in sky_up. */
 const skyBox = /* glsl */ `
   uniform sampler2D skySide;
   uniform sampler2D skyUp;
@@ -369,7 +366,11 @@ const skyBox = /* glsl */ `
 
 const SKY_FOG_RADIUS = "2000.0";
 
-/** Sky technique plus SkyFog, whose alpha falls off over Fog.Height (WhrCalcFogColor). */
+/**
+ * Sky technique, turned by Sky.Angle, plus SkyFog, whose alpha falls off over Fog.Height (WhrCalcFogColor) and whose
+ * dome neither turns nor hangs as low as the box. In the sea's reflection the box is also drawn upside down below,
+ * where the dome has nothing.
+ */
 export const skyVertex = /* glsl */ `
   varying vec3 vDirection;
   void main() {
@@ -381,11 +382,22 @@ export const skyVertex = /* glsl */ `
 export const skyFragment = /* glsl */ `
   uniform vec3 fogColor;
   uniform float fogHeight;
+  uniform float skyAngle;
+  uniform float fogDrop;
+  uniform bool mirrored;
   varying vec3 vDirection;
   ${skyBox}
   void main() {
     vec3 d = normalize(vDirection);
-    float fog = 1.0 - clamp(max(d.y, 0.0) * ${SKY_FOG_RADIUS} / fogHeight, 0.0, 1.0);
+    float up = normalize(vDirection - vec3(0.0, fogDrop, 0.0)).y;
+    float fog = 1.0 - clamp(max(up, 0.0) * ${SKY_FOG_RADIUS} / fogHeight, 0.0, 1.0);
+    if (mirrored) {
+      if (up < 0.0) fog = 0.0;
+      d.y = abs(d.y);
+    }
+    float s = sin(skyAngle);
+    float c = cos(skyAngle);
+    d = vec3(d.x * c - d.z * s, d.y, d.x * s + d.z * c);
     gl_FragColor = vec4(mix(skyBox(d), fogColor, fog), 1.0);
   }
 `;
@@ -573,12 +585,13 @@ export const seaFragment = /* glsl */ `
   uniform sampler2D bumpA;
   uniform sampler2D bumpB;
   uniform sampler2D foamA;
-  uniform sampler2D sunGlow;
+  uniform sampler2D foamB;
+  uniform sampler2D wakeMap;
+  uniform vec3 wakeBounds;
+  uniform samplerCube reflection;
   uniform float bumpBlend;
   uniform vec2 resolution;
   uniform vec3 sunDirection;
-  uniform float sunGlowDistance;
-  uniform float sunGlowSize;
   uniform vec3 foamColor;
   uniform vec3 fogColor;
   uniform float fogDensity;
@@ -587,6 +600,7 @@ export const seaFragment = /* glsl */ `
   uniform vec3 roadColor1;
   uniform vec3 roadColor2;
   uniform float shoreDepth;
+  uniform float bigFoam;
   uniform float seaTime;
   varying vec3 vPosition;
   varying vec3 vNormal;
@@ -595,22 +609,6 @@ export const seaFragment = /* glsl */ `
   varying vec2 vBumpUv;
   varying float vFoam;
   varying float vViewDepth;
-  ${skyBox}
-
-  // SunGlow is in the sea_reflection layer with the sky.
-  vec3 reflected(vec3 d) {
-    vec3 c = skyBox(d);
-    float facing = dot(d, sunDirection);
-    if (facing > 0.0) {
-      vec3 helper = abs(sunDirection.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0);
-      vec3 right = normalize(cross(helper, sunDirection));
-      vec3 up = cross(sunDirection, right);
-      vec3 p = d / facing * sunGlowDistance;
-      vec2 uv = vec2(dot(p, right), dot(p, up)) / (2.0 * sunGlowSize) + 0.5;
-      if (uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0) c += texture2D(sunGlow, uv).rgb;
-    }
-    return min(c, vec3(1.0));
-  }
 
   // The sun road cubemap sea.dll builds at 0x10002690.
   vec3 road(vec3 d) {
@@ -638,7 +636,8 @@ export const seaFragment = /* glsl */ `
     vec3 E = normalize(eye - vPosition);
     vec3 R = normalize(2.0 * dot(N, E) / dot(N, N) * N - E);
 
-    vec3 src = reflected(R) * vDiffuse.rgb + vSpecular;
+    // The cube map of the "sea_reflection" layer, drawn in the mirrored world's own frame.
+    vec3 src = textureCube(reflection, vec3(R.x, R.y, -R.z)).rgb * vDiffuse.rgb + vSpecular;
     float fog = exp(-fogDensity * vViewDepth);
     src = mix(fogColor, src, fog);
     vec3 c = src + texture2D(sceneColor, screen).rgb * vDiffuse.a;
@@ -648,6 +647,8 @@ export const seaFragment = /* glsl */ `
     // SeaPS_Foam. The original's vertices take this from the Island entity's depth map under the sea, by Sea.Pena.DepthSmall.
     // Use terrain alone for shallow water so submerged hulls do not produce beach foam.
     float shore = 0.0;
+    float small = 0.0;
+    float big = 0.0;
     vec2 terrainUv = (vPosition.xz - terrainCenter) / 512.0 + 0.5;
     if (hasShoreMap) {
       vec2 mapUv = (vPosition.xz - shoreBounds.xy) / shoreBounds.zw + 0.5;
@@ -656,7 +657,8 @@ export const seaFragment = /* glsl */ `
         float encoded = texture2D(shoreMap, mapUv).r * 255.0;
         float bottom = encoded == 0.0 ? -20.0 : (2.0 - encoded) * (20.0 / 253.0);
         float water = vPosition.y - bottom;
-        shore = water < 0.0 ? 1.0 : clamp(1.0 - water / shoreDepth, 0.0, 1.0);
+        small = clamp(1.0 - water / shoreDepth, 0.0, 1.0);
+        big = water < 0.0 ? 1.0 : small * bigFoam;
       }
     } else if (hasTerrainDepth && all(greaterThan(terrainUv, vec2(0.0))) && all(lessThan(terrainUv, vec2(1.0)))) {
       float terrain = texture2D(terrainDepth, terrainUv).r;
@@ -687,11 +689,16 @@ export const seaFragment = /* glsl */ `
       vec2 edge = min(terrainUv, 1.0 - terrainUv);
       shore *= smoothstep(0.0, 0.08, min(edge.x, edge.y)) * (0.75 + 0.25 * sin(seaTime * 0.7 + (vPosition.x + vPosition.z) * 0.13));
     }
-    vec3 lace = texture2D(foamA, vBumpUv * 1.7).rgb;
-    c += lace * foamColor * vFoam;
-    // Use the weather preset tint for the crest, including the darker night and morning colors.
-    float foamCoverage = shore * (0.35 + 0.65 * max(lace.r, max(lace.g, lace.b)));
-    c += foamColor * foamCoverage;
+    // SeaPS_Foam at 0x10004d8c: the alpha from the slope to the wind, the shallows and the ships' wakes, and the
+    // second picture laid over the first by how near the bed is.
+    vec2 wakeUv = (vPosition.xz - wakeBounds.xy) / wakeBounds.z + 0.5;
+    float wake = all(greaterThan(wakeUv, vec2(0.0))) && all(lessThan(wakeUv, vec2(1.0))) ? texture2D(wakeMap, wakeUv).r : 0.0;
+    float foam = clamp(vFoam + small, 0.0, 1.0);
+    foam += wake * (1.0 - foam);
+    vec3 lace = texture2D(foamA, vBumpUv).rgb;
+    c += mix(lace * foamColor, texture2D(foamB, vBumpUv).rgb, foamColor * big) * foam;
+    // Where there is no depth map, the port's own beach.
+    c += foamColor * shore * (0.35 + 0.65 * max(lace.r, max(lace.g, lace.b)));
 
     gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
   }

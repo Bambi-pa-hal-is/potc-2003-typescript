@@ -158,7 +158,7 @@ if (town.lamps) {
     const w = window as any;
     const f = w.potc.wildlife.flies.reduce((a: any, b: any) => ((b.flies.length > a.flies.length ? b : a)));
     w.look([f.x + 1.5, f.y - 0.3, f.z + 1.5], [f.x, f.y, f.z]);
-    return new Promise((r) => setTimeout(() => r({ flies: f.sprites.length, drawn: w.potc.particles.batches.get("LocEfx/firefly.tga/false/false/4/true")?.count }), 500));
+    return new Promise((r) => setTimeout(() => r({ flies: f.sprites.length, drawn: w.potc.particles.batches.get("LocEfx/firefly.tga/false/false/4/true/false")?.count }), 500));
   });
   await shot("animal-flies");
   check("and they are drawn", (flies as any).drawn > 0, flies);
@@ -193,7 +193,7 @@ const splash = await page.evaluate(async () => {
   for (let i = 0; i < 8; i++) {
     g.frame(0.03);
     most = Math.max(most, g.bodySplashes.length);
-    drawn = Math.max(drawn, g.particles.batches.get("LocEfx/chrsplprt.tga/false/false/1/false")?.count ?? 0);
+    drawn = Math.max(drawn, g.particles.batches.get("LocEfx/chrsplprt.tga/false/false/1/false/false")?.count ?? 0);
   }
   g.sound.play = play;
   const { frame } = g;

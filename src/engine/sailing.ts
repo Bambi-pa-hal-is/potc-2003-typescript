@@ -28,6 +28,12 @@ export interface Wind {
   speed: number;
 }
 
+/** Whr_OnWindChange: the wind some seconds after the weather was made, a little stronger or weaker and to either side. */
+export function waveringWind(base: Wind, t: number): Wind {
+  const sway = Math.sin(t) + Math.sin(0.2 * t) + Math.sin(Math.PI + 0.8 * t) + Math.cos(1.5 * t);
+  return { angle: base.angle + 0.02 * sway, speed: base.speed * (1 + (0.1 / 6) * sway) };
+}
+
 export const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
 /** Bring2Range in the scripts. */
 export const bring2Range = (a: number, b: number, from: number, to: number, v: number) =>

@@ -184,7 +184,7 @@ const storm = await page.evaluate(async () => {
     f.hp = f.type.hp;
     f.sp = f.fit.maxSp;
     g.helm.step = () => {};
-    g.wind.angle = Math.PI / 2;
+    g.windBase = null; g.wind.angle = Math.PI / 2;
     g.helm.yaw = 0;
     g.helm.sail = 1;
     g.stormClock = 0;

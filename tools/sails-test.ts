@@ -34,6 +34,7 @@ await page.evaluate(async () => {
   await g.enterSea("", "", undefined, [{ type: g.shops.randomShip(), x: 90, z: 0, yaw: 0 }]);
   g.helm.x = g.helm.z = g.helm.yaw = 0;
   g.helm.step = () => {};
+  g.windBase = null; // no wavering
   g.wind = { angle: 0.3, speed: 12 };
   (window as any).run = (seconds: number) => { for (let t = 0; t < seconds; t += 0.05) g.frame(0.05); };
 });

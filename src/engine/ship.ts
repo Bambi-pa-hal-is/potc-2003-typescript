@@ -1,5 +1,6 @@
 import type { GunPlaces, Side } from "./seabattle";
 import * as THREE from "three";
+import { REFLECTED_LAYER } from "./sky";
 import { addRiggingLabel, emptyRigging, Ropes, vantGeometry, type RopeEnd } from "./rigging";
 import { collisionGeometry, getTexture, loadStaticModel, type Lighting } from "./assets";
 import { sailFragment, sailVertex } from "./shaders";
@@ -81,6 +82,7 @@ function makeSail(kind: SailKind, corners: THREE.Vector3[], node: string, parent
   geometry.setIndex(index);
   const mesh = new THREE.Mesh(geometry, material);
   mesh.frustumCulled = false;
+  mesh.layers.enable(REFLECTED_LAYER);
   const centre = corners.reduce((s, c) => s.add(c), new THREE.Vector3()).divideScalar(corners.length).applyMatrix4(toShip);
   return { mesh, cloth, level: sailLevel(node, parent), corners, centre, yard: null };
 }
@@ -109,12 +111,28 @@ export class ShipModel {
   squareShare = 0.8;
   /** The holes the ship's lost SP tears in her sails. */
   private sailDamage = new SailDamage([]);
+  private timber: THREE.Mesh[] | null = null;
   /** The sail a ball last went through, which takes the next damage. */
   private sailHit = -1;
 
   /** The hull: the first model loaded, node 0 of the ship, without masts or sails. */
   get hull(): THREE.Object3D {
     return this.group.children[0];
+  }
+
+  /** What SAIL traces, and what SHIP does: her sails, and her hull, masts and yards. */
+  get canvas(): THREE.Mesh[] {
+    return this.sails.map((s) => s.mesh);
+  }
+
+  get solids(): THREE.Mesh[] {
+    if (this.timber) return this.timber;
+    const sails = new Set<THREE.Object3D>(this.canvas);
+    const timber: THREE.Mesh[] = [];
+    this.group.traverse((o) => {
+      if (o instanceof THREE.Mesh && !sails.has(o) && o.name !== "rigging") timber.push(o);
+    });
+    return (this.timber = timber);
   }
 
   static async load(name: string, sailTexture: string, lighting: Lighting): Promise<ShipModel | null> {
@@ -371,6 +389,7 @@ export class ShipModel {
       });
       pos.needsUpdate = true;
       mesh.geometry.computeVertexNormals();
+      mesh.geometry.boundingSphere = null; // for whoever traces her canvas next
     }
   }
 }

@@ -11,7 +11,7 @@ import { bodyOnLine, gunReloadSeconds, BLOCK_WEAR, bladeHit, blockSeconds, fight
 import { parseFaces, parseStrings } from "./texts";
 import type { HudView, MapLabel, OverlayView } from "../ui/renderer";
 import { Shops, type IslandInfo, type IslandReload } from "../ui/shop";
-import { bring2Range, Helm, KNOTS_TO_METRES, stormHullDamage, stormSailDamage, stormShove, type Wind } from "./sailing";
+import { waveringWind, bring2Range, Helm, KNOTS_TO_METRES, stormHullDamage, stormSailDamage, stormShove, type Wind } from "./sailing";
 import { ShadowSystem, type ShadowCaster, type V3 } from "./shadows";
 import { BrowserStore, dumpObj, dumpTables, packOrder, QUEST_FLAGS, restoreObj, restoreTables, SAVE_VERSION, type SavedGame, unpackOrder } from "./savegame";
 import { ShipModel } from "./ship";
@@ -55,7 +55,10 @@ import { currentObjective, type Objective } from "./objectives";
 import { isOnDuty, loadPeople, type PersonDef } from "./people";
 import { cameraReach, followRadius, emptyInput, Player, SCENE_WALK_SPEED, START_PITCH, zoomBy, ZOOM_MIN, type PlayerInput } from "./player";
 import { schemesFor, SoundSystem, type Point } from "./sound";
-import { loadShoreMap, type ShoreMap, Sea, SUN_GLOW_DISTANCE, SUN_GLOW_SIZE, WEATHER_ID } from "./sea";
+import { loadShoreMap, type ShoreMap, Sea, WEATHER_ID } from "./sea";
+import { SeaMirror } from "./reflection";
+import { Heavens, LAST_LAYER, REFLECTED_LAYER, skySettings } from "./sky";
+import { Wakes } from "./wake";
 import {  compositeFragment, quadVertex, skyFragment, skyVertex } from "./shaders";
 import { groupRadii, type Order, type Stage } from "./actors";
 import { bootStory, doorOpen, LOCATION_LOAD, LOCATION_UNLOAD, location as storyLocation } from "./story";
@@ -188,6 +191,9 @@ const MAP_CAMERA_RADIUS = MAP_CAMERA_HEIGHT / Math.sin(MAP_CAMERA_PITCH);
 const MAP_TO_SEA_ENCOUNTERS_SCALE = 10; // WDM_MAP_TO_SEA_ENCOUNTERS_SCALE
 /** objActivePerkShower.Textures: each texture's pictures across and down, the lit halves counted in. */
 const PERK_GRIDS: Record<string, [number, number]> = { sea_abilitys: [8, 2], landcommands: [4, 4], timespeed: [1, 1], sinking: [1, 1] };
+/** SunGlow's rays, and how far a ship's masts and yards reach from her middle. */
+const SUN_TRACE = 10000;
+const SHIP_REACH = 80;
 /** SeaDeckCamera.h_def and StepUp, and a walking pace. */
 const DECK_EYE_HEIGHT = 1.6;
 const DECK_STEP_UP = 0.5;
@@ -596,6 +602,12 @@ export class Game {
 
   /** The middle of the weather's Wind.Speed.Min and Max, at its Wind.Angle. */
   private wind: Wind = { angle: 2, speed: 6.5 };
+  /** What the wind wavers round, and for how long it has: fWeatherAngle, fWeatherSpeed and fWeatherDelta. */
+  private windBase: Wind | null = null;
+  private windClock = 0;
+  private heavens: Heavens | null = null;
+  private mirror: SeaMirror | null = null;
+  private readonly wakes = new Wakes();
   /** Each file of Weather/Init, for finding a preset in. */
   private weatherSources: string[] = [];
   /** Each weather's sea, once it has been used. */
@@ -1164,7 +1176,13 @@ export class Game {
     this.insideBack = preset?.get("InsideBack") ?? "d";
     const [x, y, z] = sunDirection(this.weather);
     this.lighting.sunDirection.set(x, y, -z);
-    this.wind = { angle: this.weather.windAngle, speed: (this.weather.windMin + this.weather.windMax) / 2 };
+    // CreateWeatherEnvironment has drawn a speed between Wind.Speed's Min and Max.
+    const drawn = vm.globals.get("weather") as Obj | undefined;
+    this.windBase = drawn?.has("Wind.Speed")
+      ? { angle: toNumber(drawn.get("Wind.Angle")), speed: toNumber(drawn.get("Wind.Speed")) }
+      : { angle: this.weather.windAngle, speed: (this.weather.windMin + this.weather.windMax) / 2 };
+    this.windClock = 0;
+    this.wind = { ...this.windBase };
     this.setRain(sky);
     await this.setLightning(sky ? preset : undefined);
   }
@@ -1397,18 +1415,59 @@ export class Game {
     }
   }
 
-  /** What stays with the viewer wherever they go: the listener, the sky and the sun's glow. */
+  /** Whr_OnWindChange, every frame. The rain keeps the wind it began with. */
+  private updateWind(dt: number): void {
+    if (!this.windBase) return;
+    this.windClock += dt;
+    this.wind = waveringWind(this.windBase, this.windClock);
+    const weather = this.session.vm.globals.get("weather") as Obj | undefined;
+    weather?.set("Wind.Angle", this.wind.angle).set("Wind.Speed", this.wind.speed);
+  }
+
+  /** What stands between the eye and the sun, as SunGlow's two rays find it: "sun_trace", and "sails_trace" on its own. */
+  private sunHidden(): { solid: boolean; sails: boolean } {
+    const eye = this.camera.position;
+    const [x, y, z] = sunDirection(this.weather);
+    const ray = this.raycaster;
+    ray.near = 0;
+    ray.far = SUN_TRACE;
+    ray.set(new THREE.Vector3(eye.x, eye.y, -eye.z), new THREE.Vector3(x, y, z));
+    const hidden = { solid: this.colliders.some((c) => ray.intersectObject(c, false).length > 0), sails: false };
+    if (!this.helm) return hidden;
+    ray.set(eye.clone(), new THREE.Vector3(x, y, -z));
+    const at = new THREE.Vector3();
+    for (const model of [this.shipModel, ...this.enemies.map((e) => (e.fort ? null : e.model))]) {
+      if (!model || (hidden.solid && hidden.sails)) continue;
+      if (ray.ray.distanceSqToPoint(at.setFromMatrixPosition(model.group.matrixWorld)) > SHIP_REACH ** 2) continue;
+      hidden.solid ||= model.solids.some((m) => ray.intersectObject(m, false).length > 0);
+      hidden.sails ||= model.canvas.some((m) => ray.intersectObject(m, false).length > 0);
+    }
+    return hidden;
+  }
+
+  private updateHeavens(dt: number, look: THREE.Vector3): void {
+    const { heavens, camera } = this;
+    if (!heavens) return;
+    const eye = new THREE.Vector3(camera.position.x, camera.position.y, -camera.position.z);
+    let inView = false;
+    if (heavens.hasSun) {
+      const [x, y, z] = sunDirection(this.weather);
+      camera.updateMatrixWorld();
+      const at = new THREE.Vector3(x, y, -z).transformDirection(camera.matrixWorldInverse);
+      const up = Math.tan((camera.fov * Math.PI) / 360) / camera.zoom;
+      inView = at.z < 0 && Math.abs(at.y) <= -at.z * up && Math.abs(at.x) <= -at.z * up * camera.aspect;
+    }
+    // Out of view, whether anything hides it can wait.
+    const hidden = inView ? this.sunHidden() : { solid: false, sails: false };
+    heavens.update(dt, eye, new THREE.Vector3(look.x, look.y, -look.z), inView, hidden);
+  }
+
+  /** What stays with the viewer wherever they go: the listener and the sky. */
   private followWorld(dt: number): void {
     const look = this.camera.getWorldDirection(new THREE.Vector3());
     const eye = this.camera.position;
     this.sound.update(dt, { x: eye.x, y: eye.y, z: -eye.z }, { x: look.x, y: look.y, z: -look.z });
-    for (const obj of this.environment.children) {
-      const offset = obj.userData.offset as THREE.Vector3 | undefined;
-      if (offset) {
-        obj.position.x = this.player.pos.x + offset.x;
-        obj.position.z = this.player.pos.z + offset.z;
-      }
-    }
+    this.updateHeavens(dt, look);
   }
 
   private setViewDistance(far: number): void {
@@ -1485,8 +1544,9 @@ export class Game {
     await this.chooseWeather(storm, { sea: true });
     const lighting = this.lightingName;
     const base = island ? `RESOURCE/MODELS/${island.folder}` : "";
-    const [land, seabed, locatorFile, ship, foeModels, mapIslands, shoreMap] = await Promise.all([
+    const [land, mirrored, seabed, locatorFile, ship, foeModels, mapIslands, shoreMap] = await Promise.all([
       island ? loadStaticModel(`${base}/${island.model}`, lighting, "", this.lighting) : null,
+      island?.reflected ? loadStaticModel(`${base}/${island.reflected}`, lighting, "", this.lighting) : null,
       island ? loadStaticModel(`${base}/${island.model}_seabed`, lighting, "", this.lighting) : null,
       // MSG_ISLAND_LOAD_GEO gets folder and model only: the locators go by the model's name, also when a quest swaps it
       // (KhaelRoa1, with the water down; Islands[].locators still says KhaelRoa_locators).
@@ -1518,6 +1578,10 @@ export class Game {
       if (!terrain) continue;
       this.level.add(terrain.group);
       this.addShoreMeshes(terrain.group);
+    }
+    if (mirrored) {
+      mirrored.group.traverse((o) => o.layers.set(REFLECTED_LAYER)); // IslandReflModel is in no other layer
+      this.level.add(mirrored.group);
     }
     this.level.add(ship.group);
     const geometry = land ? collisionGeometry(land.gm) : null;
@@ -2274,7 +2338,9 @@ export class Game {
       const toLevel = model.group.matrix.clone().multiply(model.hull.matrix);
       foam.update(dt, toLevel, sea, helm.speed * KNOTS_TO_METRES);
       this.updateSpray(dt, model, foam, toLevel, helm.speed * KNOTS_TO_METRES);
+      this.wakes.move(model, helm.x, helm.z, helm.yaw, helm.speed * KNOTS_TO_METRES);
     }
+    this.wakes.age(dt);
   }
 
   /** The puffs at the stem, and "ship_bow" over and over while a storm drives it under. */
@@ -2311,6 +2377,7 @@ export class Game {
       if (!flags) {
         if (!model.flags.length) continue;
         flags = new ShipFlags(model.flags, this.flagTexture, captain ? toNumber(captain.get("nation")) : PIRATE);
+        flags.mesh.layers.enable(REFLECTED_LAYER);
         this.level.add(flags.mesh);
         this.flags.set(model, flags);
       }
@@ -2940,6 +3007,8 @@ export class Game {
     const flash = sprite(glow, false);
     bolt.center.set(0.5, 1);
     bolt.visible = flash.visible = false;
+    flash.layers.enable(REFLECTED_LAYER);
+    bolt.layers.enable(REFLECTED_LAYER);
     this.scene.add(flash, bolt);
     this.lightning = { bolt, flash, columns, rows, next: 1 + Math.random(), life: 0, intensity: 0, thunder: [],
       flickerMask: toNumber(preset.get("Lightning.FlickerTime")),
@@ -3088,7 +3157,7 @@ export class Game {
     this.applyAtmosphere(def);
     this.lighting.fogDensity.value = 0;
     // The map has no sky: WorldMap never creates one, and the camera stays looking down at the sea.
-    this.environment.clear();
+    this.clearHeavens();
     this.renderer.setClearColor(0x000000);
     this.locators = [];
     this.setViewDistance(SEA_VIEW_DISTANCE);
@@ -6038,6 +6107,7 @@ export class Game {
     this.bladeTrails.clear();
     for (const foam of this.foams.values()) foam.dispose();
     this.foams.clear();
+    this.wakes.clear();
     for (const { spray } of this.sprays.values()) spray.stop();
     this.sprays.clear();
     for (const { blots } of this.blots.values()) blots.dispose();
@@ -6480,51 +6550,28 @@ export class Game {
     person.character.group.rotation.y = person.yaw;
   }
 
-  /** The game's sky textures around the camera. The sea itself is the Sea class. */
-  private async buildEnvironment(def: LocationDef, atSea = false): Promise<void> {
+  private clearHeavens(): void {
+    this.heavens?.dispose();
+    this.heavens = null;
     this.environment.clear();
+  }
+
+  /** The sky round the camera. The sea itself is the Sea class. */
+  private async buildEnvironment(def: LocationDef, atSea = false): Promise<void> {
+    this.clearHeavens();
     if (!def.outdoors) {
       this.renderer.setClearColor(0x000000);
       return;
     }
     const fog = this.lighting.fogColor;
     this.renderer.setClearColor(fog);
-    const dir = this.weather.skyDir;
-    const [side, up, glow] = await Promise.all([
-      getTexture(`${dir}sky_side.tga`),
-      getTexture(`${dir}sky_up.tga`),
-      getTexture("weather/sun/glow/sunglow.tga"),
-    ]);
-    if (side && up) {
-      const sky = new THREE.Mesh(
-        new THREE.BoxGeometry(6000, 6000, 6000),
-        new THREE.ShaderMaterial({
-          side: THREE.DoubleSide,
-          depthWrite: false,
-          uniforms: {
-            skySide: { value: side },
-            skyUp: { value: up },
-            fogColor: { value: fog },
-            fogHeight: { value: (atSea ? this.weather.seaFog?.height : null) ?? this.weather.fogHeight },
-          },
-          vertexShader: skyVertex,
-          fragmentShader: skyFragment,
-        }),
-      );
-      sky.frustumCulled = false;
-      sky.userData.offset = new THREE.Vector3();
-      this.environment.add(sky);
-    }
-    if (glow && this.weather.glow) {
-      const sprite = new THREE.Sprite(
-        new THREE.SpriteMaterial({ map: glow, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }),
-      );
-      const [x, y, z] = sunDirection(this.weather);
-      sprite.position.set(x * SUN_GLOW_DISTANCE, y * SUN_GLOW_DISTANCE, z * SUN_GLOW_DISTANCE);
-      sprite.scale.setScalar(SUN_GLOW_SIZE * 2);
-      sprite.userData.offset = sprite.position.clone();
-      this.environment.add(sprite);
-    }
+    const { globals } = this.session.vm;
+    const [sky, sun, rain] = ["sky", "sunglow", "rain"].map((name) => globals.get(name) as Obj | undefined);
+    this.heavens = await Heavens.load(skySettings(this.weather.skyDir, sky, sun, rain), sunDirection(this.weather), {
+      color: fog,
+      height: (atSea ? this.weather.seaFog?.height : null) ?? this.weather.fogHeight,
+    });
+    this.environment.add(this.heavens.group);
   }
 
   /**
@@ -7281,6 +7328,14 @@ export class Game {
       this.mapCounter?.render(renderer);
     }
     if (sea && this.location?.hasSea) {
+      const eye = camera.position;
+      this.mirror ??= new SeaMirror();
+      const mirror = this.mirror;
+      const below = () => mirror.render(renderer, scene, eye);
+      if (this.heavens) this.heavens.mirror(new THREE.Vector3(eye.x, eye.y, -eye.z), below);
+      else below();
+      this.wakes.render(renderer, eye.x, -eye.z);
+      sea.surround(this.wind.angle, mirror.texture, this.wakes);
       sea.update(this.time.value, camera, target, shoreDepth, this.shoreCamera.position, this.shoreMap);
       renderer.autoClear = false;
       renderer.render(sea.scene, camera);
@@ -7296,6 +7351,15 @@ export class Game {
       this.afterSeaViewport.value.set(target.width, target.height);
       renderer.render(this.afterSea, camera);
       renderer.autoClear = true;
+    }
+    if (this.heavens?.hasSun && !this.mapShip) {
+      // SunGlow is at the end of the layer, and sunglow_noz and the flares ask nothing of the depth.
+      const layers = camera.layers.mask;
+      camera.layers.set(LAST_LAYER);
+      renderer.autoClear = false;
+      renderer.render(scene, camera);
+      renderer.autoClear = true;
+      camera.layers.mask = layers;
     }
   }
 
@@ -7328,6 +7392,7 @@ export class Game {
     this.updateFade(dt);
     this.time.value += dt;
     if (!this.loading) {
+      if (!this.mapShip) this.updateWind(dt);
       this.updateGulls(dt);
       this.updateButterflies(dt);
       if (!this.helm) {

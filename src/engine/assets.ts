@@ -100,7 +100,7 @@ export async function makeMaterial(
       vertexShader: mapModelVertex,
       fragmentShader: mapModelFragment,
       side: culled ? THREE.FrontSide : THREE.DoubleSide,
-      uniforms: { base: { value: base ?? fallback }, alpha: { value: 1 } },
+      uniforms: { base: { value: base ?? fallback }, alpha: { value: 1 }, sails: { value: new THREE.Vector4() } },
       blending: THREE.CustomBlending,
       blendSrc: THREE.SrcAlphaFactor,
       blendDst: THREE.OneMinusSrcAlphaFactor,

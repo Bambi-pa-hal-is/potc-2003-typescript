@@ -37,6 +37,7 @@ export class MapInstance {
   readonly mirror = new THREE.Group();
   private readonly reflected: THREE.Object3D;
   private readonly alphas: { value: number }[] = [];
+  private readonly sails: THREE.Vector4[] = [];
 
   constructor(source: THREE.Object3D) {
     this.model = this.copy(source, 0);
@@ -54,6 +55,7 @@ export class MapInstance {
       const materials = (mesh.material as THREE.ShaderMaterial[]).map((m) => {
         const c = m.clone();
         this.alphas.push(c.uniforms.alpha);
+        if (c.uniforms.sails) this.sails.push(c.uniforms.sails.value as THREE.Vector4);
         return c;
       });
       mesh.material = materials;
@@ -72,6 +74,11 @@ export class MapInstance {
   place(ship: MapShip): void {
     poseMapShip(this.model, ship);
     poseMapShip(this.reflected, ship);
+  }
+
+  /** Sails in a player's colour. */
+  setSails([r, g, b]: readonly [number, number, number]): void {
+    for (const s of this.sails) s.set(r / 255, g / 255, b / 255, 1);
   }
 
   set alpha(value: number) {

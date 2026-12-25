@@ -154,6 +154,10 @@ export class Boarding {
   reloadIn = -1;
   /** LAi_EnableReload has run: "Reload" is the active action. */
   canLeave = false;
+  /** With other players: what this fight is called, who began it, and that its people are yet to be seen here. */
+  battle = "";
+  by = 0;
+  waiting = false;
 
   constructor(
     readonly deck: string,

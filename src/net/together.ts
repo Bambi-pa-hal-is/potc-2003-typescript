@@ -3,12 +3,15 @@ import type { Order } from "../engine/actors";
 import { packOrder, unpackOrder, dumpObj, restoreObj, type PackedOrder, type SavedObj } from "../engine/savegame";
 import { Character } from "../engine/character";
 import { makeFighter } from "../engine/combat";
-import type { Game, Person } from "../engine/game";
+import type { Game, Person, SeaEnemy } from "../engine/game";
 import type { PersonDef } from "../engine/people";
 import { SHIRT_COLOURS } from "../engine/shirt";
 import type { Vec3 } from "../engine/walkmesh";
 import { Obj, toNumber, toText, type Value, type Vm } from "../script/vm";
 import { nameTag } from "./nametag";
+import type { Boarding } from "../engine/boarding";
+import { ChartMates } from "./chart";
+import { FleetSync } from "./fleet";
 import type { Link } from "./link";
 import type { FromServer, PlayerInfo } from "./protocol";
 import { storySource } from "./storysource";
@@ -23,6 +26,8 @@ interface MyState {
   max: number;
   blade: string;
   gun: string;
+  /** Seated or hidden by a scene, and where. */
+  seat: { group: string; locator: string } | null;
 }
 
 /** What a game that stops running a place hands to the one that goes on with it. */
@@ -30,6 +35,12 @@ interface Handover {
   place: string;
   people: Record<string, BodyState>;
   orders: [number, PackedOrder][];
+}
+
+/** Someone another game wants to show: a sheet of the scripts', or a sailor made for a boarding. */
+interface Described {
+  sheet: SavedObj | null;
+  boarder?: { side: number; locator: string; model: string; blade: string; hp: number };
 }
 
 interface Scene {
@@ -42,7 +53,11 @@ const SELF_SECONDS = 0.08;
 const CAST_SECONDS = 0.12;
 const STORY_SECONDS = 0.5;
 const HERE_SECONDS = 1;
+const DATE_SECONDS = 5;
+/** Calendars this far apart, in minutes, are brought together: the later one holds. */
+const DATE_SLACK = 30;
 const OWNER_WAIT_MS = 1500;
+const LEADER_WAIT_MS = 10000;
 /** Farther behind than this a body is put where it should be instead of walked there. */
 const SNAP_DISTANCE = 4;
 const FOLLOW_RATE = 12;
@@ -79,11 +94,13 @@ export class Together {
   place = "";
   /** Someone else runs this place. */
   guest = false;
+  readonly chart: ChartMates;
+  readonly fleet: FleetSync;
   private readonly sync: StorySync;
   private readonly targets = new Map<Person, BodyState>();
   private readonly loading = new Set<string>();
   private handover: Handover | null = null;
-  private clocks = { self: 0, cast: 0, story: 0, here: 0 };
+  private clocks = { self: 0, cast: 0, story: 0, here: 0, date: 0 };
   private lastHere = "";
   private storyDepth = 0;
   private readonly finishing = new Set<string>();
@@ -98,6 +115,8 @@ export class Together {
   private safe: Scene | null = null;
 
   constructor(readonly game: Game, readonly link: Link) {
+    this.chart = new ChartMates(game, link);
+    this.fleet = new FleetSync(game, this);
     this.sync = new StorySync(storySource(game.session, game.groups), (patch) => link.say({ t: "story", ...patch }));
     link.onStory = (m) => this.hearStory(m);
     link.onTold = (m) => this.hear(m);
@@ -123,11 +142,35 @@ export class Together {
     this.sync.adopt(story);
   }
 
+  /** The player goes on to another game than the lobby's. The page takes them out of it. */
+  onQuit: () => void = () => {};
+
+  quit(): void {
+    this.stop();
+    this.onQuit();
+  }
+
+  /** Others are in this very place: it goes on whatever screen is open here. */
+  get mates(): boolean {
+    return !!this.place && this.link.others.some((p) => p.place === this.place);
+  }
+
+  /** A hidden page is not drawn, so its game stands still: the others go on without it until it is back. */
+  away(hidden: boolean): void {
+    if (this.stopped || this.game.loading) return;
+    if (hidden) this.leaving();
+    else if (!this.place) void this.arriving(this.placeNow());
+  }
+
   stop(): void {
     this.stopped = true;
     for (const id of [...this.avatars.keys()]) this.dropAvatar(id);
+    this.fleet.stop();
+    if (this.guest) this.takeOver();
     this.guest = false;
+    if (this.downFor > 0) this.game.stand(this.link.rules.reviveHealth);
     this.downFor = 0;
+    this.onHeard("", "");
     this.game.coop = null;
   }
 
@@ -144,6 +187,8 @@ export class Together {
     const { game } = this;
     if (game.loading) return this.place;
     if (game.onMapNow) return "map";
+    if (game.helm) return FleetSync.key(game.seaIsland, game.seaOrigin);
+    if (game.boarding) return `${game.boarding.battle}:${game.location?.id.toLowerCase()}`;
     return game.location?.id.toLowerCase() ?? this.place;
   }
 
@@ -151,9 +196,12 @@ export class Together {
 
   /** On the way out: whoever stays goes on with what was under way here. */
   leaving(): void {
-    if (this.place && !this.guest && this.company) this.link.tell("place", "handover", this.handOver());
+    if (this.place && !this.guest && this.company && this.game.mesh) this.link.tell("place", "handover", this.handOver());
     this.targets.clear();
     this.handover = null;
+    this.seated = null;
+    this.seatOf.clear();
+    this.onHeard("", "");
     for (const id of [...this.avatars.keys()]) this.dropAvatar(id);
     this.sync.flush();
     this.place = "";
@@ -172,15 +220,68 @@ export class Together {
   private arrive(place: string): void {
     this.place = place;
     this.sayHere({ place });
-    this.guest = this.company && !!this.link.owners[place] && this.link.owners[place] !== this.link.id;
+    this.guest = this.runElsewhere;
+  }
+
+  /** On the map everyone is on their own: it has nobody for one game to run. */
+  private get runElsewhere(): boolean {
+    const owner = this.link.owners[this.place];
+    return this.company && !!this.place && this.place !== "map" && !!owner && owner !== this.link.id;
   }
 
   /** The place is up and its people are in it. */
   arrived(): void {
     const { game } = this;
     const { location } = game;
-    if (location && !game.groups.alarmActive) this.safe = { place: location.id, group: game.session.player.get("location.group"), locator: game.session.player.get("location.locator") };
+    if (game.helm) this.dyeOwn();
+    if (location && game.mesh && !game.boarding && !game.groups.alarmActive) this.safe = { place: location.id, group: game.session.player.get("location.group"), locator: game.session.player.get("location.locator") };
     this.clocks.self = 0;
+  }
+
+  private dyeOwn(): void {
+    if (this.link.me) this.game.shipModel?.setSails(SHIRT_COLOURS[this.link.me.colour]);
+  }
+
+  // ---- Boarding together
+
+  /** This player boards her: the others there may follow. */
+  boards(target: SeaEnemy, boarding: Boarding): void {
+    boarding.by = this.link.id;
+    const k = target.fort ? "fort" : this.fleet.keyOf(target);
+    boarding.battle = `deck:${this.link.id}.${k}`;
+    this.game.prizeKey = k;
+    if (!target.fort) this.link.tell("place", "boarded", { k, battle: boarding.battle });
+  }
+
+  async joinFriend(friend: PlayerInfo): Promise<void> {
+    if (friend.place.startsWith("deck:")) this.joinDeck(friend.id);
+    else if (friend.chart) await this.game.joinSea(friend.place, friend.chart);
+  }
+
+  joinDeck(leader: number): void {
+    this.link.tell(leader, "aboard?");
+  }
+
+  /** Whoever began the boarding, or if they are gone, one of those left. */
+  leadsDeck(boarding: Boarding): boolean {
+    const here = this.link.players.filter((p) => p.place === this.place || p.id === this.link.id).map((p) => p.id);
+    return (here.includes(boarding.by) ? boarding.by : Math.min(...here)) === this.link.id;
+  }
+
+  /** To the next deck, after the one who leads: whoever is there first musters the fighters, and only the leader's count is right. */
+  private async followDown(leader: number, deck: string): Promise<void> {
+    const { game } = this;
+    const to = `${game.boarding?.battle}:${deck.toLowerCase()}`;
+    for (let waited = 0; waited < LEADER_WAIT_MS && this.link.player(leader) && this.link.player(leader)!.place !== to; waited += 50) await new Promise((r) => setTimeout(r, 50));
+    if (game.boarding && !this.stopped) await game.boardDeck(deck);
+  }
+
+  nextDeck(deck: string, boarding: Boarding): void {
+    this.link.tell("place", "deck", { deck, boarding: { ...boarding } });
+  }
+
+  deckWon(experience: number): void {
+    this.link.tell("place", "deckwon", { experience });
   }
 
   private sayHere(more: { place?: string } = {}): void {
@@ -207,7 +308,8 @@ export class Together {
   private playersChanged(): void {
     const { link } = this;
     const was = this.guest;
-    this.guest = this.company && !!this.place && !!link.owners[this.place] && link.owners[this.place] !== link.id;
+    this.guest = this.runElsewhere;
+    if (!this.game.loading) this.fleet.playersChanged();
     if (was && !this.guest) this.takeOver();
     if (!was && this.guest) this.targets.clear();
     const here = new Set(link.others.filter((p) => p.place === this.place && this.place).map((p) => p.id));
@@ -280,6 +382,7 @@ export class Together {
 
   private keyOf(person: Person): string {
     const { game } = this;
+    if (person.def.id.startsWith("boarder_")) return `b${person.def.locator}`;
     const index = person.sheet ? game.session.characters.indexOf(person.sheet) : -1;
     return index >= 0 ? `c${index}` : `d${game.peopleDefs.indexOf(person.def)}`;
   }
@@ -320,18 +423,22 @@ export class Together {
   }
 
   /** The sheets of people another game wants to show: those it cannot know, made up for this visit. */
-  private describe(keys: string[]): Record<string, { sheet: SavedObj | null }> {
+  private describe(keys: string[]): Record<string, Described> {
     const { characters } = this.game.session;
     return Object.fromEntries(keys.map((key) => {
+      if (key.startsWith("b")) {
+        const p = this.game.people.find((x) => this.keyOf(x) === key);
+        return [key, { sheet: null, boarder: p && { side: p.side, locator: p.def.locator, model: p.def.model, blade: p.def.blade ?? "blade1", hp: p.fighter.maxHp } }];
+      }
       const sheet = key.startsWith("c") ? characters[Number(key.slice(1))] : null;
       return [key, { sheet: sheet ? dumpObj(sheet) : null }];
     }));
   }
 
-  private async addPeople(described: Record<string, { sheet: SavedObj | null }>): Promise<void> {
+  private async addPeople(described: Record<string, Described>): Promise<void> {
     const { game, place } = this;
     const { characters } = game.session;
-    for (const [key, { sheet: saved }] of Object.entries(described)) {
+    for (const [key, { sheet: saved, boarder }] of Object.entries(described)) {
       try {
         let def: PersonDef | undefined;
         if (key.startsWith("d")) def = game.peopleDefs[Number(key.slice(1))];
@@ -346,6 +453,14 @@ export class Together {
               game.fantomDefs.push(def);
             }
           }
+        }
+        if (boarder) {
+          const person = await game.boarder(boarder.side, game.session.player, boarder.locator, boarder.hp, 0, boarder.model);
+          if (!person || this.place !== place || !this.guest || game.people.some((p) => this.keyOf(p) === key)) continue;
+          game.people.push(person);
+          game.bindPerson(person);
+          if (boarder.blade !== person.def.blade) void person.character.equip("blade", boarder.blade, "Saber_hand", game.lighting);
+          continue;
         }
         if (!def || game.people.some((p) => p.def === def)) continue;
         const person = await game.loadPerson(def, game.gotoPoints().length ? game.gotoPoints() : [{ ...game.player.pos }]);
@@ -417,7 +532,7 @@ export class Together {
     const flags = (game.bladeDrawn ? BLADE_OUT : 0) | (fighter.blocking ? BLOCKING : 0) | (game.pistolOut ? GUN_OUT : 0) | (this.downFor > 0 ? DOWN : 0);
     return {
       body: this.bodyState(player.pos, player.bodyYaw, character, fighter.hp, flags),
-      max: fighter.maxHp, blade: session.player.get("equip.blade"), gun: session.player.get("equip.gun"),
+      max: fighter.maxHp, blade: session.player.get("equip.blade"), gun: session.player.get("equip.gun"), seat: game.seat,
     };
   }
 
@@ -441,6 +556,7 @@ export class Together {
     avatar.character.setSlot("gun", state.body[9] & GUN_OUT ? "Gun_Hand" : "Gun_Belt");
     this.targets.set(avatar, state.body);
     this.arm(avatar, state);
+    this.followSeat(avatar, state.seat);
   }
 
   private readonly armed = new WeakMap<Avatar, { blade: string; gun: string }>();
@@ -489,6 +605,66 @@ export class Together {
     avatar.tag.material.dispose();
     for (const person of this.game.people) if (person.foe === avatar) person.foe = null;
     this.game.groups.dropTarget(avatar);
+  }
+
+  // ---- Seated together, and hidden together
+
+  private seated: { by: number; pos: Vec3; yaw: number } | null = null;
+  private readonly seatOf = new Map<number, string>();
+  /** What someone nearby is being told: for whoever wants to show it. */
+  onHeard: (speaker: string, text: string) => void = () => {};
+  private lastHeard = "";
+
+  /** A scene has put a friend in a chair, or in hiding: whoever is in the same room sits or hides with them. */
+  private followSeat(leader: Avatar, seat: MyState["seat"]): void {
+    const { game } = this;
+    const id = leader.remote;
+    const key = seat ? `${seat.group}:${seat.locator}` : "";
+    if ((this.seatOf.get(id) ?? "") === key) return;
+    this.seatOf.set(id, key);
+    if (!seat) {
+      if (this.seated?.by === id) this.standUp();
+      return;
+    }
+    if (game.seat || this.seated || this.downFor > 0 || game.status.dialog || game.groups.alarmActive) return;
+    if (game.player.fighting) game.toggleFight(); // blades away at the table
+    const [x, y, z, yaw] = this.targets.get(leader)!;
+    // Everyone takes the next one along, so that no two take the same.
+    const turn = this.link.others.filter((p) => p.place === this.place && p.id !== id && p.id < this.link.id).length;
+    const bodies = [...game.people.filter((p) => !p.dead).map((p) => p.pos), { x, y, z }];
+    const free = game.seats.filter((s) => !bodies.some((b) => Math.hypot(b.x - s.x, b.z - s.z) < 0.5)).sort((a, b) => Math.hypot(a.x - x, a.z - z) - Math.hypot(b.x - x, b.z - z));
+    const chair = seat.group === "sit" ? free[turn] : undefined;
+    const side = (turn % 2 ? -0.75 : 0.75) * (1 + Math.floor(turn / 2));
+    this.seated = chair ? { by: id, pos: chair, yaw: chair.yaw } : { by: id, pos: { x: x + Math.cos(yaw) * side, y, z: z - Math.sin(yaw) * side }, yaw };
+  }
+
+  /** Every frame: held in the seat. Walking off is allowed. */
+  sit(): boolean {
+    const { seated, game } = this;
+    if (!seated) return false;
+    const { forward, backward, left, right } = game.input;
+    if (forward || backward || left || right || this.downFor > 0 || game.player.fighting) {
+      this.standUp();
+      return false;
+    }
+    game.player.pos = { x: seated.pos.x, y: seated.pos.y, z: seated.pos.z };
+    game.player.bodyYaw = seated.yaw;
+    return true;
+  }
+
+  private standUp(): void {
+    const { game, seated } = this;
+    this.seated = null;
+    if (seated && game.mesh) game.player.place(game.mesh, game.mesh.nearestPoint(seated.pos), seated.yaw);
+  }
+
+  /** The others in the room read what is said to the one who talks. */
+  private shareTalk(): void {
+    const line = this.game.status.dialog;
+    const text = line?.text ?? "";
+    if (text === this.lastHeard) return;
+    this.lastHeard = text;
+    this.link.tell("place", "heard", { speaker: line?.speaker ?? "", text });
   }
 
   // ---- Blows
@@ -557,7 +733,8 @@ export class Together {
         this.downFor = 0;
         const to = this.safe;
         this.getUp(this.link.rules.reviveHealth);
-        if (to) game.travel = { location: to.place, group: to.group, locator: to.locator };
+        if (game.boarding) void game.backToShip().catch((e) => console.warn(e));
+        else if (to) game.travel = { location: to.place, group: to.group, locator: to.locator };
       }
       return;
     }
@@ -620,6 +797,13 @@ export class Together {
         }
       });
     }
+    // Without hired officers they still come along as passengers, as the function has it before it gives them the post.
+    around(vm, "SetOfficersIndex", (args, call) => {
+      if (!mine() || this.link.rules.officers || toNumber(args[2]) < 0) return call();
+      const who = game.session.characters[toNumber(args[2])];
+      if (who) vm.call("AddPassenger", [args[0], who, 0]);
+      return -1;
+    });
     around(vm, "DoQuestReloadToLocation", ([location, group, locator], call) => {
       if (mine()) this.scene({ place: toText(location), group: toText(group), locator: toText(locator) });
       return call();
@@ -692,7 +876,44 @@ export class Together {
   private hear({ from, kind, data }: Extract<FromServer, { t: "told" }>): void {
     if (this.stopped) return;
     const { game } = this;
+    if (this.fleet.hear(from, kind, data)) return;
     switch (kind) {
+      case "heard": {
+        const { speaker, text } = data as { speaker: string; text: string };
+        if (!game.status.dialog) this.onHeard(speaker, text);
+        return;
+      }
+      case "date":
+        if ((data as number) > game.minutes + DATE_SLACK && !game.loading && !game.status.dialog) game.passTime(data as number);
+        return;
+      case "aboard?": {
+        const now = game.boardingNow;
+        if (!now || game.loading) return this.link.tell(from, "aboard", null);
+        const { captain, ...prize } = now.prize;
+        return this.link.tell(from, "aboard", { deck: now.deck, key: game.prizeKey, boarding: { ...now.boarding }, prize, index: game.session.characters.indexOf(captain), sheet: dumpObj(captain) });
+      }
+      case "aboard": {
+        if (!data) return game.showMessage("That fight is over.");
+        const { deck, key, boarding, prize, index, sheet } = data as { deck: string; key: string; boarding: Boarding; prize: Omit<NonNullable<Game["boardingNow"]>["prize"], "captain">; index: number; sheet: SavedObj };
+        game.prizeKey = key;
+        void game.boardWith({ deck, boarding, prize: { ...prize, captain: this.fleet.sheetOf(index, sheet) } }).catch((e) => console.warn(e));
+        return;
+      }
+      case "deck": {
+        const { deck, boarding } = data as { deck: string; boarding: Boarding };
+        if (!game.boarding || this.downFor > 0) return;
+        Object.assign(game.boarding, boarding, { canLeave: false });
+        void this.followDown(from, deck).catch((e) => console.warn(e));
+        return;
+      }
+      case "deckwon":
+        if (!game.boarding) return;
+        game.shops?.addExperience((data as { experience: number }).experience);
+        game.levelUp();
+        if (this.downFor > 0) this.getUp(this.link.rules.reviveHealth);
+        game.showMessage("The ship is taken!");
+        void game.backToShip().catch((e) => console.warn(e));
+        return;
       case "me":
         return this.hearPlayer(from, data as MyState);
       case "cast": {
@@ -703,7 +924,7 @@ export class Together {
       case "who":
         return this.link.tell(from, "are", { place: this.place, people: this.describe(data as string[]) });
       case "are": {
-        const { place, people } = data as { place: string; people: Record<string, { sheet: SavedObj | null }> };
+        const { place, people } = data as { place: string; people: Record<string, Described> };
         if (place === this.place) void this.addPeople(people).catch((e) => console.warn(e));
         else this.loading.clear();
         return;
@@ -767,15 +988,20 @@ export class Together {
       clocks.story = STORY_SECONDS;
       this.sync.flush();
     }
+    if ((clocks.date -= dt) <= 0 && this.company) {
+      clocks.date = DATE_SECONDS;
+      this.link.tell("all", "date", Math.floor(game.minutes));
+    }
     if (!this.company || game.loading || !this.place) return;
     this.updateDown(dt);
+    this.fleet.update(dt);
     for (const avatar of this.avatars.values()) {
       const state = this.targets.get(avatar);
       if (state) this.follow(avatar, state, this.seenOf(avatar), dt);
       avatar.character.update(dt);
     }
-    const mates = this.link.others.some((p) => p.place === this.place);
-    if (!mates) return;
+    if (!this.mates) return;
+    this.shareTalk();
     if ((clocks.self -= dt) <= 0) {
       clocks.self = SELF_SECONDS;
       if (game.mesh) this.link.tell("place", "me", this.myState());

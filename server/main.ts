@@ -29,12 +29,13 @@ if (existsSync(rulesFile)) {
 
 const http = createServer();
 // No watching: a file saved while people play must not reload their game.
-const vite = await createVite({ root, configFile: path.join(root, "vite.config.ts"), appType: "spa", server: { middlewareMode: true, hmr: false, watch: null }, cacheDir: path.join(root, "node_modules/.vite-together") });
+const vite = await createVite({ root, configFile: path.join(root, "vite.config.ts"), appType: "spa", server: { middlewareMode: true, hmr: { server: http }, watch: null }, cacheDir: path.join(root, "node_modules/.vite-together") });
 http.on("request", vite.middlewares);
 
 const hall = new Hall(rules);
 const sockets = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
 http.on("upgrade", (request, socket, head) => {
+  if (request.headers["sec-websocket-protocol"]?.startsWith("vite-")) return; // the page's own tools, which Vite answers
   // Only pages this server gave out may talk to it, not any page open in the same browser.
   const from = request.headers.origin;
   const same = !from || (() => { try { return new URL(from).host === request.headers.host; } catch { return false; } })();

@@ -11,7 +11,7 @@ import { bodyOnLine, gunReloadSeconds, BLOCK_WEAR, bladeHit, blockSeconds, fight
 import { parseFaces, parseStrings } from "./texts";
 import type { HudView, MapLabel, OverlayView } from "../ui/renderer";
 import { Shops, type IslandInfo, type IslandReload } from "../ui/shop";
-import { waveringWind, bring2Range, Helm, KNOTS_TO_METRES, stormHullDamage, stormSailDamage, stormShove, type Wind } from "./sailing";
+import { type SailOrder, waveringWind, bring2Range, Helm, KNOTS_TO_METRES, stormHullDamage, stormSailDamage, stormShove, type Wind } from "./sailing";
 import { ShadowSystem, type ShadowCaster, type V3 } from "./shadows";
 import { BrowserStore, dumpObj, dumpTables, packOrder, QUEST_FLAGS, restoreObj, restoreTables, SAVE_VERSION, type SavedGame, unpackOrder } from "./savegame";
 import { ShipModel } from "./ship";
@@ -45,7 +45,7 @@ import { landRow, type LandChoice, type LandCommandId, type LandMenuState, type 
 import { MapInstance, MapSea, MapWake } from "./mapscene";
 import { SHIRT_COLOURS, type ShirtColour } from "./shirt";
 import { rideWaves } from "./waves";
-import { EncounterGenerator, WarSmoke, fadeEncounter, fadeLocationLabels, islandAt, TRACK_LINES, trackStrip, updateTrack, type MapLocation, MAP_TO_SEA_SCALE, MapDate, MapShip, NATION_MODELS, NATION_SAILS, PIRATE, steerEncounter, STORM_RADIUS, StormGenerator, type MapEncounter, type MapIsland, type MapStorm } from "./worldmap";
+import { DAYS_IN_MONTH, EncounterGenerator, WarSmoke, fadeEncounter, fadeLocationLabels, islandAt, TRACK_LINES, trackStrip, updateTrack, type MapLocation, MAP_TO_SEA_SCALE, MapDate, MapShip, NATION_MODELS, NATION_SAILS, PIRATE, steerEncounter, STORM_RADIUS, StormGenerator, type MapEncounter, type MapIsland, type MapStorm } from "./worldmap";
 import { config } from "./config";
 import { DialogSession, type DialogLine } from "./dialog";
 import { loadGrass } from "./grass";
@@ -63,6 +63,7 @@ import { Heavens, LAST_LAYER, REFLECTED_LAYER, skySettings } from "./sky";
 import { Wakes } from "./wake";
 import {  compositeFragment, quadVertex, skyFragment, skyVertex } from "./shaders";
 import type { Avatar, Together } from "../net/together";
+import type { Boarded } from "../net/fleet";
 import { ALONE, type Rules } from "../net/rules";
 import { also, type Order, type Stage } from "./actors";
 import { bootStory, doorOpen, LOCATION_LOAD, LOCATION_UNLOAD, location as storyLocation } from "./story";
@@ -247,7 +248,7 @@ const SEA_TIME_SCALE = 4;
 const SAIL_NAMES: Record<number, string> = { 0: "Sails furled", 0.5: "Half sail", 1: "Full sail" };
 
 /** A ship lying at sea with someone in command of it. */
-interface SeaEnemy {
+export interface SeaEnemy {
   war: Warship;
   model: ShipModel;
   sunk: number;
@@ -271,6 +272,15 @@ interface SeaEnemy {
   /** Killed by shot or fire, and so may blow up; or blown up as a fire-ship, and so does. */
   shotDown?: boolean;
   blownUp?: boolean;
+  /** With other players about: what she is called there, the player whose game sails her if it is not this one, and whose own ship she is. */
+  key?: string;
+  by?: number;
+  player?: number;
+  /** What her own game last said of her. */
+  to?: { x: number; z: number; yaw: number; v: number; s: SailOrder };
+  base?: { hp: number; sp: number; crew: number; fires: number };
+  /** Another player is fighting on her deck. */
+  boarded?: Boarded;
   /** At her wheel, and the seconds to her next Ship_CheckSituation. */
   master?: Captain;
   situation?: number;
@@ -298,7 +308,7 @@ interface GroundThing {
 }
 
 /** A ship to place on the water. Only one coming back from a boarding has a captain and a heading already. */
-interface SeaFoe {
+export interface SeaFoe {
   type: ShipClass;
   x: number;
   z: number;
@@ -477,7 +487,7 @@ export class Game {
   private readonly camera = new THREE.PerspectiveCamera(60, 1, 0.1, 9000);
   /** Everything in game coordinates; the mirror turns left-handed data right-handed. */
   private readonly world = new THREE.Group();
-  private readonly level = new THREE.Group();
+  readonly level = new THREE.Group();
   readonly crowd = new THREE.Group();
   private readonly environment = new THREE.Group();
   private readonly postScene = new THREE.Scene();
@@ -505,8 +515,8 @@ export class Game {
   private blockHeld = false;
   /** Who the player is talking to. Only they stop: the world carries on, which multiplayer will need. */
   private speaker: Person | null = null;
-  private helm: Helm | null = null;
-  private shipModel: ShipModel | null = null;
+  helm: Helm | null = null;
+  shipModel: ShipModel | null = null;
   private rowboat: ShipModel | null = null;
   private moorings: { link: IslandReload; x: number; z: number }[] = [];
   private mooring: IslandReload | null = null;
@@ -523,7 +533,7 @@ export class Game {
   private mapIslands: MapIsland[] = [];
   private mapIsland: MapIsland | null = null;
   private mapModel: THREE.Object3D | null = null;
-  private mapView: MapInstance | null = null;
+  mapView: MapInstance | null = null;
   /** WdmCounter: the calendar in the corner. Kept once loaded. */
   private mapCounter: MapCounter | null = null;
   /** The command menu, on Enter: the sea's or the land's. */
@@ -625,8 +635,8 @@ export class Game {
   private mapWake: MapWake | null = null;
   private mapMerchant: MapEncounter | null = null;
   /** Where this stretch of sea sits on the world map. */
-  private seaOrigin = { x: 0, z: 0 };
-  private flagship: Warship | null = null;
+  seaOrigin = { x: 0, z: 0 };
+  flagship: Warship | null = null;
   /** The location the player's ship lies at: SetCharacterShipLocation. New games begin in Oxbay's port. */
   private shipAt = "oxbay_port";
 
@@ -642,7 +652,7 @@ export class Game {
   /** The middle of the weather's Wind.Speed.Min and Max, at its Wind.Angle. */
   private wind: Wind = { angle: 2, speed: 6.5 };
   /** What the wind wavers round, and for how long it has: fWeatherAngle, fWeatherSpeed and fWeatherDelta. */
-  private windBase: Wind | null = null;
+  windBase: Wind | null = null;
   private windClock = 0;
   private heavens: Heavens | null = null;
   /** The artefact's, and where it hangs from the ship's middle. */
@@ -666,7 +676,7 @@ export class Game {
   /** loginFantoms is running the scripts, and loads whoever they make itself. */
   private loggingFantoms = false;
   private scope: Scope | null = null;
-  private forts: SeaFort[] = [];
+  forts: SeaFort[] = [];
   private fitClock = 0;
   /** LAi_grp_relations' table, as quests have set it. */
   /** Where a map load starts, taken before the sea is cleared away. */
@@ -706,11 +716,11 @@ export class Game {
     this.session.player.set("Ship.HP", hp ?? 0);
   }
 
-  private enemies: SeaEnemy[] = [];
+  enemies: SeaEnemy[] = [];
   /** The player's Ship.BoxSize.x. */
   private flagWidth = 0;
   /** The island whose waters these are, for coming back to them. */
-  private seaIsland: string | null = null;
+  seaIsland: string | null = null;
   /** bAbordageShipCanBe's ship. */
   private boardable: SeaEnemy | null = null;
   private fireEffects: FireEffects | null = null;
@@ -729,12 +739,12 @@ export class Game {
   private faderReady = false;
   private abordageClock = 0;
   /** LAi_boarding_process and its globals. */
-  private boarding: Boarding | null = null;
+  boarding: Boarding | null = null;
   /** The ship being taken, and where everything lay on the water. */
   private prize: { fort?: boolean; captain: Obj; x: number; z: number; yaw: number; island: string | null; from: { x: number; z: number; yaw: number; originX: number; originZ: number } } | null = null;
   /** The capture screens are up, one after another. */
   private ransacking = false;
-  private shots: { ball: Ball; mesh: THREE.Mesh; trail?: ParticleSystem }[] = [];
+  private shots: { ball: Ball; mesh: THREE.Mesh; trail?: ParticleSystem; shown?: boolean }[] = [];
   /** The smoke of bombs in the air. */
   private readonly trails = new Set<ParticleSystem>();
   private readonly ballGeometry = new THREE.SphereGeometry(0.3, 8, 6);
@@ -1600,6 +1610,7 @@ export class Game {
     const flagClass = shops?.playerClass();
     const template = this.location;
     if ((islandId && !island) || !shops || !info || !flagClass || !template) return;
+    this.coop?.leaving();
     this.loading = true;
     await this.fadeOut("loading\\sea.tga", SEA_FADE_OUT); // sea.c
     // SeaLogin: quests get their say first, and can add groups. One here keeps the map's chance meetings away.
@@ -1616,8 +1627,10 @@ export class Game {
     }
     vm.globals.set("bseaactive", 1);
     const quest = this.questFoes(shops, island?.id ?? null, groups).filter((q) => !foes.some((f) => f.captain === q.captain));
+    const met = foes.some((f) => !f.sinking);
     if (quest.length) foes = [...foes.filter((f) => f.captain), ...quest];
     foes = [...foes, ...this.companionFoes(shops)];
+    if (this.coop) foes = await this.coop.fleet.arriving(island?.id ?? null, { x: from?.originX ?? 0, z: from?.originZ ?? 0 }, foes, met);
     await this.chooseWeather(storm, { sea: true });
     const lighting = this.lightingName;
     const base = island ? `RESOURCE/MODELS/${island.folder}` : "";
@@ -1744,39 +1757,7 @@ export class Game {
     this.groupClocks.clear();
     foes.forEach((foe, i) => {
       const model = foeModels[i];
-      if (!model) return;
-      const width = model.width;
-      const length = model.length;
-      const rigHeight = model.height;
-      const captain = foe.captain ?? shops.fantom(foe.type);
-      const h = new Helm(foe.type.stats, 0, SEA_SKILL, model.squareShare);
-      h.x = foe.x;
-      h.z = foe.z;
-      h.yaw = foe.yaw ?? Math.atan2(helm.x - foe.x, helm.z - foe.z);
-      if (foe.friend) {
-        // CompanionsLogin: astern of the flagship on its heading, each further ship a place farther back
-        const line = foe.line ?? 0;
-        h.x = helm.x - Math.sin(helm.yaw) * (70 + 45 * line) + Math.cos(helm.yaw) * (line % 2 === 0 ? 40 : -40);
-        h.z = helm.z - Math.cos(helm.yaw) * (70 + 45 * line) - Math.sin(helm.yaw) * (line % 2 === 0 ? 40 : -40);
-        h.yaw = helm.yaw;
-      }
-      h.sail = foe.sinking ? 0 : 1;
-      model.group.position.set(h.x, 0, h.z);
-      model.group.rotation.y = h.yaw;
-      this.level.add(model.group);
-      const war = new Warship(h, foe.type, toNumber(captain.get("Ship.HP")) || 1, shops.gunOf(captain) ?? CANNON_12, skill(captain, "Accuracy"), skill(captain, "Cannons"), shops.fit(captain));
-      war.charge = shops.chargeOf(captain);
-      this.session.vm.call("ClearActiveChrPerks", [captain]);
-      this.applySeaPerks(war, captain);
-      war.rigHeight = rigHeight;
-      war.rigWidth = width;
-      war.firePlaces = model.firePlaces;
-      war.guns = model.guns;
-      war.trace(traceHull(model.hull));
-      war.sinking = !!foe.sinking; // ShipDead with KILL_BY_ABORDAGE: she goes down once the prize is left
-      const fights = !foe.friend && (!foe.group || shops.isEnemy(captain, foe.group));
-      h.sail = foe.friend ? 1 : foe.sinking || !fights ? 0 : 1;
-      this.enemies.push({ war, model, sunk: 0, captain, width, length, hostile: fights && !foe.sinking, group: foe.group ?? null, friend: foe.friend, slot: foe.line });
+      if (model) this.placeShip(foe, model);
     });
     this.startPursuit(foes, helm, flagLength);
     this.loginGroups(shops);
@@ -1797,7 +1778,111 @@ export class Game {
     await this.releaseGulls([{ x: 0, z: 0 }]);
     await this.releaseSeaCreatures();
     this.loading = false;
+    this.coop?.arrived();
     this.fadeIn(SEA_FADE_IN);
+  }
+
+  /** Ship_Add2Sea: one more ship on the water. */
+  placeShip(foe: SeaFoe, model: ShipModel): SeaEnemy {
+    const shops = this.shops!;
+    const helm = this.helm!;
+    const skill = (o: Obj, name: string) => Number(o.get(`skill.${name}`)) || SEA_SKILL;
+    const width = model.width;
+    const length = model.length;
+    const rigHeight = model.height;
+    const captain = foe.captain ?? shops.fantom(foe.type);
+    const h = new Helm(foe.type.stats, 0, SEA_SKILL, model.squareShare);
+    h.x = foe.x;
+    h.z = foe.z;
+    h.yaw = foe.yaw ?? Math.atan2(helm.x - foe.x, helm.z - foe.z);
+    if (foe.friend) {
+      // CompanionsLogin: astern of the flagship on its heading, each further ship a place farther back
+      const line = foe.line ?? 0;
+      h.x = helm.x - Math.sin(helm.yaw) * (70 + 45 * line) + Math.cos(helm.yaw) * (line % 2 === 0 ? 40 : -40);
+      h.z = helm.z - Math.cos(helm.yaw) * (70 + 45 * line) - Math.sin(helm.yaw) * (line % 2 === 0 ? 40 : -40);
+      h.yaw = helm.yaw;
+    }
+    h.sail = foe.sinking ? 0 : 1;
+    model.group.position.set(h.x, 0, h.z);
+    model.group.rotation.y = h.yaw;
+    this.level.add(model.group);
+    const war = new Warship(h, foe.type, toNumber(captain.get("Ship.HP")) || 1, shops.gunOf(captain) ?? CANNON_12, skill(captain, "Accuracy"), skill(captain, "Cannons"), shops.fit(captain));
+    war.charge = shops.chargeOf(captain);
+    this.session.vm.call("ClearActiveChrPerks", [captain]);
+    this.applySeaPerks(war, captain);
+    war.rigHeight = rigHeight;
+    war.rigWidth = width;
+    war.firePlaces = model.firePlaces;
+    war.guns = model.guns;
+    war.trace(traceHull(model.hull));
+    war.sinking = !!foe.sinking; // ShipDead with KILL_BY_ABORDAGE: she goes down once the prize is left
+    const fights = !foe.friend && (!foe.group || shops.isEnemy(captain, foe.group));
+    h.sail = foe.friend ? 1 : foe.sinking || !fights ? 0 : 1;
+    const enemy: SeaEnemy = { war, model, sunk: 0, captain, width, length, hostile: fights && !foe.sinking, group: foe.group ?? null, friend: foe.friend, slot: foe.line };
+    this.enemies.push(enemy);
+    return enemy;
+  }
+
+  /** A quest's ships, wanted by a player who has just come into waters this game runs. */
+  async loginLate(groups: string[]): Promise<void> {
+    const { shops, helm } = this;
+    if (!shops || !helm) return;
+    const foes = this.questFoes(shops, this.seaIsland, groups).filter((f) => !this.enemies.some((e) => e.captain === f.captain));
+    for (const foe of foes) {
+      const spot = foe.locator && this.findLocator(foe.locator.group, foe.locator.name);
+      if (spot) Object.assign(foe, { x: spot.matrix[12], z: spot.matrix[14], yaw: Math.atan2(spot.matrix[8], spot.matrix[10]) });
+      const model = await ShipModel.load(foe.type.model, foe.sails ?? NATION_SAILS[PIRATE], this.lighting);
+      if (!model || this.helm !== helm) return;
+      this.placeShip(foe, model);
+    }
+    if (foes.length) this.loginGroups(shops);
+  }
+
+  /** A friend has fired on her: she and hers fight back. */
+  struckByFriend(enemy: SeaEnemy): void {
+    for (const e of this.enemies) if (!e.friend && (e === enemy || (e.group && e.group === enemy.group))) this.turnHostile(e);
+    this.fireAction(enemy);
+  }
+
+  /** What the ship being boarded is called in the waters she lies in. */
+  prizeKey = "";
+
+  /** Into the waters a friend is in, a little way off them. */
+  async joinSea(place: string, chart: { x: number; z: number }): Promise<void> {
+    const [, where] = /^sea:([^#]*)/.exec(place) ?? [];
+    if (!where || !this.coop || !this.shops) return;
+    const open = /^@(-?[\d.]+),(-?[\d.]+)$/.exec(where);
+    const island = open ? null : (await this.shops.mapIslands()).find((i) => i.id.toLowerCase() === where);
+    if (!open && !island) return;
+    const originX = open ? Number(open[1]) : island!.x;
+    const originZ = open ? Number(open[2]) : island!.z;
+    const yaw = this.mapShip?.yaw ?? 0;
+    this.coop.fleet.wanted = place;
+    await this.enterSea(island?.id ?? null, "", { x: (chart.x - originX) * MAP_TO_SEA_SCALE - Math.sin(yaw) * 150, z: (chart.z - originZ) * MAP_TO_SEA_SCALE - Math.cos(yaw) * 150, yaw, originX, originZ });
+  }
+
+  /** The player's ship is lost, but not the game: ashore at the nearest port, with a small ship to begin again in. */
+  async washedAshore(): Promise<void> {
+    const { shops } = this;
+    if (!shops) return;
+    const { player, vm } = this.session;
+    const here = this.chartPoint() ?? { x: 0, z: 0 };
+    const ports = (await shops.mapIslands()).flatMap((i) => {
+      const link = shops.island(i.id)?.reloads.find((l) => this.table.get(l.go.toLowerCase())?.hasSea);
+      return link ? [{ link, away: Math.hypot(i.x - here.x, i.z - here.z) }] : [];
+    });
+    ports.sort((a, b) => a.away - b.away);
+    const [port] = ports;
+    player.set("Ship.Type", toNumber(vm.defines.get("ship_tartane") ?? 0)).set("Ship.Cargo.Load", 0);
+    vm.entry("SetBaseShipData", [player]);
+    this.flagship = null;
+    this.helm = null;
+    this.hullHp = null;
+    this.shipLost = 0;
+    const to = port?.link.go ?? "Oxbay_port";
+    this.moorShip(to);
+    await this.enter(to, "reload", port?.link.emerge ?? "reload1");
+    this.showMessage("Your ship is lost. A small one waits in the port.");
   }
 
   /** sea.c's Sharks and CreateSeaAnimals' fish schools, in every sea. */
@@ -2097,7 +2182,7 @@ export class Game {
     const { helm, input, sea } = this;
     const ship = this.shipModel;
     if (!helm || !ship) return;
-    if (this.status.dialog) Object.assign(input, emptyInput());
+    if (this.status.dialog || this.shops?.ui.open) Object.assign(input, emptyInput());
     const onDeck = !!this.deckView && !this.scope;
     if (!onDeck && input.forward && !this.wasForward) helm.sailUp();
     if (!onDeck && input.backward && !this.wasBackward) helm.sailDown();
@@ -2295,6 +2380,7 @@ export class Game {
   private taskFor(enemy: SeaEnemy, flagship: Warship): Task {
     // Ship_SetTaskNone tells the DLL nothing, so with her fuse lit a fire-ship still steers for whom she is to burn.
     if (enemy.brander) return { kind: "chase", target: enemy.brander.target.war };
+    if (!enemy.friend && this.coop) flagship = this.coop.fleet.prey(enemy.war, flagship);
     // AIGroup's login puts the ships of the player's group on their commander.
     const station: Task = enemy.friend ? { kind: "follow", target: flagship } : { kind: "none" };
     if (!enemy.group && !enemy.friend) return enemy.hostile ? { kind: "attack", target: flagship } : station;
@@ -3202,6 +3288,7 @@ export class Game {
     const helm = at ?? this.helm;
     const template = this.location;
     if (!helm || !template || !this.shops) return;
+    this.coop?.leaving();
     this.loading = true;
     if (this.scope) this.toggleSpyglass();
     this.mapStart = helm;
@@ -3267,6 +3354,7 @@ export class Game {
       this.ambientClouds = { field, sprites };
     }
     this.mapShipModels = nations.map((n) => n!.group);
+    this.mapOwnModel = ship.group;
     this.mapView = new MapInstance(ship.group);
     this.mapView.addTo(this.level);
     this.mapModel = this.mapView.model;
@@ -3295,6 +3383,7 @@ export class Game {
     this.peacefulMusic = "music_map";
     this.sound.setSchemes(["sea_map"]);
     this.sound.setMusic(this.peacefulMusic);
+    await this.coop?.arriving("map");
     this.loading = false;
     this.fadeIn(SEA_FADE_IN);
   }
@@ -3446,9 +3535,10 @@ export class Game {
       this.relationClock = RELATION_CHECK_SECONDS;
       this.relations.clear();
     }
-    this.checkGroups(dt);
+    const guest = !!this.coop?.guest; // then another game sails the ships that are nobody's here
+    if (!guest) this.checkGroups(dt);
     const waters = this.seaWaters();
-    this.updateForts(dt, waters);
+    if (!guest) this.updateForts(dt, waters);
     if (recheck) this.applySeaPerks(flagship, this.session.player); // perks learned or run out at sea
 
     for (const enemy of this.enemies) {
@@ -3458,15 +3548,31 @@ export class Game {
       if (war.sinking) {
         if (enemy.sunk === 0) {
           this.sound.stopLoop(war, 3);
-          this.shipSunk(enemy.captain, enemy.group);
+          if (enemy.by === undefined) this.shipSunk(enemy.captain, enemy.group);
           void this.sinkEffect(war);
-          this.spillCargo(enemy);
+          if (enemy.by === undefined) this.spillCargo(enemy);
           // ShipDead: a ship shot to pieces, of any class but the smallest, blows up nearly half the time.
           if (enemy.blownUp || (enemy.shotDown && (war.type.rating ?? 7) <= 6 && Math.floor(Math.random() * 11) >= 6)) this.detonateShip(war);
         }
         enemy.sunk += dt;
         model.group.position.y -= dt * 1.2;
         model.group.rotation.z = Math.min(0.5, enemy.sunk * 0.08);
+        continue;
+      }
+      const drawn = () => {
+        const ride = sea ? rideWaves(sea.waves, h.x, h.z, h.yaw, war.type.length * 2, war.type.beam * 2) : { y: 0, pitch: 0, roll: 0 };
+        model.group.position.set(h.x, ride.y, h.z);
+        model.group.rotation.set(ride.pitch, h.yaw, ride.roll, "YXZ");
+        model.update(h.sail, this.wind, this.time.value, war.rollSpeed);
+        model.updateSailHoles(war.sp, war.fit.maxSp);
+      };
+      if (enemy.by !== undefined || enemy.boarded) {
+        if (enemy.by !== undefined) this.coop?.fleet.sail(enemy, dt);
+        else {
+          h.sail = 0; // grappled: her guns are silent, and she drifts
+          h.step(dt, 0, this.wind);
+        }
+        drawn();
         continue;
       }
       war.reloading(dt); // every crew loads its guns, not only the player's
@@ -3478,15 +3584,15 @@ export class Game {
       this.minds(war, model.group.position.y, dt);
       this.checkSituation(enemy, dt);
       this.enemyFire(enemy, enemy.master.aim(waters, dt));
-      const ride = sea ? rideWaves(sea.waves, h.x, h.z, h.yaw, war.type.length * 2, war.type.beam * 2) : { y: 0, pitch: 0, roll: 0 };
-      model.group.position.set(h.x, ride.y, h.z);
-      model.group.rotation.set(ride.pitch, h.yaw, ride.roll, "YXZ");
-      model.update(h.sail, this.wind, this.time.value, war.rollSpeed);
-      model.updateSailHoles(war.sp, war.fit.maxSp);
+      drawn();
     }
 
     const ships = [flagship, ...this.enemies.map((e) => e.war)];
+    const settle = this.coop?.fleet.hold();
     this.collideShips(ships, dt);
+    settle?.();
+    const abroad = new Set(this.enemies.filter((e) => e.by !== undefined).map((e) => e.war));
+    const spared = new Set(this.friendlyFire ? [] : this.enemies.filter((e) => e.by !== undefined && e.friend).map((e) => e.war));
     this.shots = this.shots.filter((shot) => {
       const { ball, mesh, trail } = shot;
       const from = { x: ball.x, y: ball.y, z: ball.z };
@@ -3498,7 +3604,12 @@ export class Game {
         this.level.remove(mesh);
         return false;
       }
-      if (struck) {
+      if (struck && (shot.shown || (spared.has(struck) && (ball.owner === flagship || this.enemies.some((e) => e.war === ball.owner && e.friend))))) {
+        // Another game's ball, which is that game's to judge, or one that has gone into a friend.
+        this.markHull(struck, ball);
+        this.sound.play(ball.charge.sound, { x: ball.x, y: ball.y, z: ball.z });
+        this.particles?.create("blast", ball.x, ball.y, ball.z);
+      } else if (struck) {
         this.markHull(struck, ball);
         const { serious } = struck.hit(ball.owner.gun, ball.charge, Math.random, ball.owner.perks);
         const ours = this.enemies.some((e) => e.war === struck && e.friend); // GetCompanionNumber, before she can turn
@@ -3530,7 +3641,7 @@ export class Game {
         const rig = ships.find((s) => s !== ball.owner && !s.sinking && s !== ball.holed && s.inRigging(ball.x, ball.y, ball.z));
         if (rig) {
           ball.holed = rig;
-          rig.sailHit(ball.charge, ball.owner.perks);
+          if (!shot.shown && !spared.has(rig)) rig.sailHit(ball.charge, ball.owner.perks);
           const holed = rig === flagship ? this.shipModel : this.enemies.find((e) => e.war === rig)?.model;
           holed?.sailStruck(ball.x, ball.y, ball.z);
           this.sound.play("sail_damage", { x: ball.x, y: ball.y, z: ball.z });
@@ -3554,7 +3665,7 @@ export class Game {
     this.particles?.update(dt);
 
     for (const ship of ships) {
-      if (ship.sinking) continue;
+      if (ship.sinking || abroad.has(ship)) continue;
       ship.burn(dt);
       if (!ship.sinking || ship === flagship) continue;
       this.sound.play("ship_sink", { x: ship.helm.x, y: 0, z: ship.helm.z });
@@ -3596,7 +3707,9 @@ export class Game {
     this.shipY -= dt * 0.35; // aSink.Speed.y
     this.shipRoll += dt * 0.017;
     this.shipPitch += dt * 0.012;
-    if (this.shipLost <= 1e-6 && !this.over) this.endGame("sea");
+    if (this.shipLost > 1e-6 || this.over || this.loading) return;
+    if (this.coop?.company) void this.washedAshore().catch((e) => this.onError?.(e));
+    else this.endGame("sea");
   }
 
   /**
@@ -3807,7 +3920,7 @@ export class Game {
     if (this.abordageClock > 0) return;
     this.abordageClock = ABORDAGE_CHECK_SECONDS;
     const target = this.boardable;
-    if (!target) return;
+    if (!target || target.boarded) return;
     const fencing = shops.tmpSkill(player, "Fencing");
     const crew = (o: Obj) => toNumber(o.get("Ship.Crew.Quantity"));
     const pirate = toNumber(target.captain.get("nation")) === PIRATE;
@@ -3818,6 +3931,7 @@ export class Game {
   private async startBoarding(target: SeaEnemy, weAttack: boolean): Promise<void> {
     const { flagship, helm, shops } = this;
     if (!flagship || !helm || !shops) return;
+    if (target.boarded && this.coop) return this.coop.joinDeck(target.boarded.by);
     this.loading = true;
     const { player } = this.session;
     const { captain, war } = target;
@@ -3869,6 +3983,7 @@ export class Game {
       island: this.seaIsland,
       from: { x: helm.x, z: helm.z, yaw: helm.yaw, originX: this.seaOrigin.x, originZ: this.seaOrigin.z },
     };
+    this.coop?.boards(target, this.boarding);
     this.alarmedAtSea = false;
     this.boardable = null;
     this.fighter.hp = this.fighter.maxHp; // LAi_SetCurHPMax
@@ -3888,16 +4003,24 @@ export class Game {
   private officersFrom: { sheet: Obj; location: string; group: string; locator: string }[] = [];
 
   /** LAi_LoadLocation: the player at loc0 with blade out, then LAi_SetBoardingActors. */
-  private async boardDeck(deck: string): Promise<void> {
+  async boardDeck(deck: string): Promise<void> {
     const { boarding, shops, prize } = this;
     if (!boarding || !shops || !prize) return;
-    await this.enter(deck, "rld", "loc0");
+    const joins = !!this.coop && boarding.by !== this.coop.link.id;
+    await this.enter(deck, "rld", joins ? `loc${1 + (this.coop!.link.id % 3)}` : "loc0");
     this.loading = true;
     if (!this.player.fighting) this.toggleFight();
     // LAi_LoadLocation: the officers have the first of the crew's places.
     const mates = this.people.filter((p) => p.sheet && this.officerSheets().includes(p.sheet));
     for (const mate of mates) mate.side = CREW;
     this.session.vm.entry("LAi_group_FightGroups", ["player", "brdenemy", 0]);
+    if (this.coop?.guest) {
+      boarding.canLeave = false;
+      boarding.reloadIn = -1;
+      boarding.waiting = true; // the fighters are on their way from the game that runs this deck
+      this.loading = false;
+      return;
+    }
     const officers = mates.length;
     const { allies, enemies } = boarding.muster(officers);
     const { player } = this.session;
@@ -3917,9 +4040,9 @@ export class Game {
   }
 
   /** One fighter from LAi_SetBoardingActors: a sailor of the captain's nation, blade in hand. */
-  private async boarder(side: number, captain: Obj, locator: string, hp: number, rank: number): Promise<Person | null> {
+  async boarder(side: number, captain: Obj, locator: string, hp: number, rank: number, as?: string): Promise<Person | null> {
     const { shops, mesh } = this;
-    const model = shops?.boardingModel(captain);
+    const model = as ?? shops?.boardingModel(captain);
     const spot = this.findLocator("rld", locator);
     if (!shops || !mesh || !model || !spot) return null;
     const character = await Character.load(model, "man", this.lighting);
@@ -4238,6 +4361,8 @@ export class Game {
     const { boarding } = this;
     if (!boarding || this.respawn > 0) return;
     if (boarding.canLeave) return; // Log_SetActiveAction("Reload")
+    if (boarding.waiting && !this.people.some((p) => p.side === BOARDERS)) return;
+    boarding.waiting = false;
     if (this.people.some((p) => p.side === BOARDERS && !p.dead)) return;
     if (boarding.reloadIn < 0) boarding.reloadIn = ENABLE_RELOAD_SECONDS;
     boarding.reloadIn -= dt;
@@ -4255,14 +4380,17 @@ export class Game {
   private async leaveDeck(): Promise<void> {
     const { boarding, shops, prize } = this;
     if (!boarding || !shops || !prize) return;
+    if (this.coop && !this.coop.leadsDeck(boarding)) return this.showMessage("Whoever boarded her first leads the way.");
     const next = this.nextDeck(this.location);
     if (boarding.enemyCrew > 0 && next) {
+      this.coop?.nextDeck(next.id, boarding);
       await this.boardDeck(next.id);
       return;
     }
     const { vm, player } = this.session;
     vm.entry("SetCrewQuantity", [player, boarding.finalCrew()]);
     vm.entry("SetCrewQuantity", [prize.captain, survivingEnemyCrew(boarding.enemyBaseCrew)]);
+    this.coop?.deckWon(Math.trunc(boarding.experience));
     shops.addExperience(Math.trunc(boarding.experience));
     this.levelUp();
     for (const { sheet, location, group, locator } of this.officersFrom) sheet.set("location", location).set("location.group", group).set("location.locator", locator);
@@ -4278,8 +4406,37 @@ export class Game {
     }
   }
 
+  /** Back to one's own ship from a deck, with nothing to show for it: a friend has the prize, or the fight was lost. */
+  async backToShip(): Promise<void> {
+    const { prize } = this;
+    if (!prize) return;
+    this.boarding = null;
+    this.prize = null;
+    if (this.player.fighting) this.toggleFight();
+    await this.enterSea(prize.island, "", prize.from);
+  }
+
+  /** What a friend needs to come aboard as well. */
+  get boardingNow(): { boarding: Boarding; prize: NonNullable<Game["prize"]>; deck: string } | null {
+    const { boarding, prize, location } = this;
+    return boarding && prize && !prize.fort && location ? { boarding, prize, deck: location.id } : null;
+  }
+
+  /** Onto the deck a friend is fighting on. */
+  async boardWith(given: { boarding: Boarding; prize: NonNullable<Game["prize"]>; deck: string }): Promise<void> {
+    if (this.loading || this.boarding) return;
+    const { helm, seaOrigin, flagship } = this;
+    if (flagship) this.saveShip(flagship, this.session.player);
+    // Back to where one's ship lies: here, or by the friend's if one came from the map.
+    const from = helm ? { x: helm.x, z: helm.z, yaw: helm.yaw, originX: seaOrigin.x, originZ: seaOrigin.z } : { ...given.prize.from, x: given.prize.from.x - 90, z: given.prize.from.z - 90 };
+    this.boarding = Object.assign(Object.create(Boarding.prototype) as Boarding, given.boarding, { canLeave: false, reloadIn: -1 });
+    this.prize = { ...given.prize, from };
+    this.fighter.hp = this.fighter.maxHp;
+    await this.boardDeck(given.deck);
+  }
+
   /** AddCharacterExp's level up adds five hit points, which live on the fighter here. */
-  private levelUp(): void {
+  levelUp(): void {
     const max = Number(this.session.player.get("chr_ai.hp_max"));
     if (max > this.fighter.maxHp) {
       this.fighter.hp += max - this.fighter.maxHp;
@@ -4415,7 +4572,9 @@ export class Game {
     captain.set("Ship.HP", war.hp).set("Ship.SP", war.sp).set("Ship.Crew.Quantity", war.crew);
   }
 
-  private launch(balls: Ball[]): void {
+  /** shown: fired in another game, and only to be seen in this one. */
+  launch(balls: Ball[], shown = false): void {
+    if (!shown) this.coop?.fleet.shots(balls);
     for (const ball of balls) {
       const mesh = new THREE.Mesh(this.ballGeometry, this.ballMaterial);
       mesh.position.set(ball.x, ball.y, ball.z);
@@ -4425,7 +4584,7 @@ export class Game {
       this.particles?.create("cancloud", ball.x, ball.y, ball.z, { x: Math.sin(ball.yaw) * flat, y: Math.sin(ball.angle), z: Math.cos(ball.yaw) * flat });
       const trail = ball.charge.name === "Bombs" ? this.particles?.create("bomb_smoke", ball.x, ball.y, ball.z) : undefined;
       if (trail) this.trails.add(trail);
-      this.shots.push({ ball, mesh, trail });
+      this.shots.push({ ball, mesh, trail, shown });
     }
     const first = balls[0];
     if (first) this.sound.play("cannon_fire", { x: first.x, y: first.y, z: first.z });
@@ -4449,6 +4608,7 @@ export class Game {
     this.mapView?.place(mapShip);
     updateTrack(mapShip, dt);
     this.mapWake?.set(trackStrip(mapShip, 1));
+    this.coop?.chart.update(dt);
     this.mapSea?.update(dt);
 
     this.seaYaw += input.lookX * 0.01 * config.mouseSensitivity;
@@ -4491,7 +4651,8 @@ export class Game {
       : this.mapIsland
         ? `E  Sail into ${this.mapIsland.label}`
         : "E  Heave to in open sea";
-    this.status.prompt = target;
+    const friend = this.coop?.chart.near(mapShip.x, mapShip.z);
+    this.status.prompt = friend ? `E  Join ${friend.name}${friend.battle ? "'s battle" : ""}` : target;
   }
 
   private updateMapStorms(dt: number, ship: MapShip): void {
@@ -4657,7 +4818,7 @@ export class Game {
   }
 
   /** WdmWarringShip's 24 puffs, drawn with WdmWarringShipClouds' blend: one and one minus the source. */
-  private newSmoke(): { sim: WarSmoke; sprites: THREE.Sprite[] } | undefined {
+  newSmoke(): { sim: WarSmoke; sprites: THREE.Sprite[] } | undefined {
     const map = this.smokeTexture;
     if (!map) return undefined;
     const sprites = Array.from({ length: 24 }, () => {
@@ -4671,7 +4832,7 @@ export class Game {
     return { sim: new WarSmoke(), sprites };
   }
 
-  private updateSmoke(smoke: { sim: WarSmoke; sprites: THREE.Sprite[] }, ship: MapShip, alpha: number, dt: number): void {
+  updateSmoke(smoke: { sim: WarSmoke; sprites: THREE.Sprite[] }, ship: MapShip, alpha: number, dt: number): void {
     smoke.sim.update(dt, ship, alpha);
     smoke.sprites.forEach((sprite, i) => {
       const puff = smoke.sim.puffs[i];
@@ -4684,8 +4845,18 @@ export class Game {
     });
   }
 
+  private mapOwnModel: THREE.Object3D | null = null;
+
+  /** One more ship like the player's on the map. */
+  mapInstance(): MapInstance | null {
+    if (!this.mapOwnModel || !this.mapShip) return null;
+    const view = new MapInstance(this.mapOwnModel);
+    view.addTo(this.level);
+    return view;
+  }
+
   /** A wake starting at the ship, so it does not stream in from the map's middle. */
-  private newWake(ship: MapShip): MapWake | undefined {
+  newWake(ship: MapShip): MapWake | undefined {
     if (!this.wakeTexture) return undefined;
     for (const line of ship.track) Object.assign(line, { x: ship.x, z: ship.z, ay: ship.yaw, size: 0 });
     const wake = new MapWake(this.wakeTexture, TRACK_LINES * 2 + 1);
@@ -4737,6 +4908,10 @@ export class Game {
         const icon = place.icon >= 0 ? { texture: style.icon.texture, row: place.icon, rows: style.icon.rows, frame: Math.floor(this.iconFrame), frames: style.icon.frames, width: style.icon.width, height: style.icon.height } : undefined;
         out.push({ text: place.text, ...spot, font: style.townFont, pivot: style.pivot, group, alpha: this.townLabelAlpha, icon });
       }
+    });
+    (this.coop?.chart.labels() ?? []).forEach(({ text, x, y, z }, i) => {
+      const spot = onScreen(x, y, z);
+      if (spot) out.push({ text, ...spot, font: style.townFont, pivot: style.pivot, group: 1000 + i });
     });
     return out;
   }
@@ -4848,8 +5023,10 @@ export class Game {
 
   /** New Game from the menu: the start of the game, with nothing remembered. */
   /** A lobby's game, already playing, from here on: with what a captain sets out with, where the host is. */
-  async joinIn(): Promise<void> {
+  async joinIn(captain?: () => void): Promise<void> {
     this.shops?.outfitPlayer(true);
+    captain?.(); // or with what they had the last time
+    this.hullHp = Number(this.session.player.get("Ship.HP")) || null;
     void this.wearEquipment();
     this.orders.clear();
     this.travel = null;
@@ -4860,6 +5037,7 @@ export class Game {
   }
 
   async newGame(begin = true): Promise<void> {
+    this.coop?.quit(); // another story than the lobby's
     this.groups.forget();
     this.wounds.clear();
     this.stayed = 0;
@@ -5447,6 +5625,35 @@ export class Game {
     return true;
   }
 
+  /** The seat or hiding place a scene has the player in. */
+  get seat(): { group: string; locator: string } | null {
+    const me = this.session.player;
+    const order = this.orders.get(me);
+    return order && "sit" in order && order.sit ? { group: me.get("location.group").toLowerCase(), locator: me.get("location.locator").toLowerCase() } : null;
+  }
+
+  /** Where the seats of this place are. */
+  get seats(): { x: number; y: number; z: number; yaw: number }[] {
+    return this.locators.filter((l) => l.groupName.toLowerCase() === "sit").map(({ matrix: m }) => ({ x: m[12], y: m[13], z: m[14], yaw: Math.atan2(m[8], m[10]) }));
+  }
+
+  /** Minutes since the year 0, by the game's calendar of even months. */
+  get minutes(): number {
+    const { year, month, day, hour, minute } = this.mapDate;
+    return ((((year * 12 + month - 1) * DAYS_IN_MONTH + day - 1) * 24 + hour) * 60) + minute;
+  }
+
+  /** A friend's calendar is further on: so is this one, then. */
+  passTime(minutes: number): void {
+    const { day } = this.mapDate;
+    this.mapDate.advance(0);
+    const days = Math.floor(minutes / 1440);
+    const months = Math.floor(days / DAYS_IN_MONTH);
+    Object.assign(this.mapDate, { year: Math.floor(months / 12), month: (months % 12) + 1, day: (days % DAYS_IN_MONTH) + 1, hour: Math.floor((minutes % 1440) / 60), minute: minutes % 60 });
+    this.pushDate();
+    if (this.mapDate.day !== day) this.session.events?.post("NextDay", 0);
+  }
+
   /** One stride towards someone else, at the pace the approach has. */
   private goAfter(person: Person, target: Vec3, run: boolean, dt: number): void {
     const walker = person.walker!;
@@ -5798,6 +6005,7 @@ export class Game {
     if (!shops || !data) return this.showMessage("That save could not be read.");
     const saved = JSON.parse(data) as SavedGame;
     if (saved.version !== SAVE_VERSION) return this.showMessage("That save is from another version.");
+    this.coop?.quit(); // another story than the lobby's
     const { world } = saved;
     this.flagship = null; // or enter would write the ship left behind over the one just loaded
     this.over = false;
@@ -6308,7 +6516,7 @@ export class Game {
       this.initGroups();
       this.restoreAshore();
     }
-    await this.coop?.arriving(def.id.toLowerCase());
+    await this.coop?.arriving(this.boarding ? `${this.boarding.battle}:${def.id.toLowerCase()}` : def.id.toLowerCase());
     this.placeOfficers(def);
     this.placeFollowers(def);
     this.captured = toNumber(this.session.vm.call("IsLocationCaptured", [def.id])) !== 0;
@@ -7281,7 +7489,9 @@ export class Game {
       return;
     }
     if (this.mapShip) {
-      if (this.mapMerchant) await this.engage(this.mapMerchant);
+      const friend = this.coop?.chart.near(this.mapShip.x, this.mapShip.z);
+      if (friend) await this.coop!.joinFriend(friend);
+      else if (this.mapMerchant) await this.engage(this.mapMerchant);
       else await this.leaveMap(this.mapIsland);
       return;
     }
@@ -7371,7 +7581,9 @@ export class Game {
   /** Where the player is on the world map. */
   chartPoint(): { x: number; z: number; yaw: number } | null {
     if (this.mapShip) return { x: round1(this.mapShip.x), z: round1(this.mapShip.z), yaw: Math.round(this.mapShip.yaw * 100) / 100 };
-    return null;
+    const { helm, prize, seaOrigin } = this;
+    const at = helm ? { ...{ x: helm.x, z: helm.z, yaw: helm.yaw }, originX: seaOrigin.x, originZ: seaOrigin.z } : prize?.from;
+    return at ? { x: round1(at.originX + at.x / MAP_TO_SEA_SCALE), z: round1(at.originZ + at.z / MAP_TO_SEA_SCALE), yaw: Math.round(at.yaw * 100) / 100 } : null;
   }
 
   /** The story has changed in another game: people may have moved, and doors opened. */
@@ -7932,7 +8144,7 @@ export class Game {
         this.separatePeople();
         this.clearDead(dt);
       }
-      const seated = this.seatPlayer();
+      const seated = this.seatPlayer() || !!this.coop?.sit();
       this.input.lookX = 0;
       this.input.lookY = 0;
       this.input.jumpPressed = false;
@@ -7951,7 +8163,7 @@ export class Game {
       this.updateAlarm();
       this.updateMoveSounds();
       this.followWorld(dt);
-    } else if (this.helm && !this.loading && !ui?.open) {
+    } else if (this.helm && !this.loading && (!ui?.open || this.coop?.mates)) {
       // A screen stops the sea and the map, as it does everywhere in the original. Only a conversation on land does not.
       this.updateSea(dt);
       this.followWorld(dt);

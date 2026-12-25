@@ -303,6 +303,232 @@ try {
     await guest.evaluate(() => (window as any).G.closeDialog());
   });
 
+  await part("table", async () => {
+    await inTown(ann, "Oxbay_tavern", "reload1");
+    await inTown(ben, "Oxbay_tavern", "reload1");
+    await Promise.all([ann, ben].map((p) => p.evaluate(async () => { const { G, until } = window as any; await until(() => G.coop.avatars.size === 1, 10000); })));
+    await ann.evaluate(() => {
+      const { G } = window as any;
+      const taken = (l: any) => G.people.some((p: any) => Math.hypot(p.pos.x - l.matrix[12], p.pos.z - l.matrix[14]) < 0.5);
+      const seat = G.locators.find((l: any) => l.groupName.toLowerCase() === "sit" && !taken(l));
+      const { vm, player } = G.session;
+      vm.call("LAi_SetActorType", [player]);
+      vm.call("LAi_ActorSetSitMode", [player]);
+      vm.call("ChangeCharacterAddressGroup", [player, "Oxbay_tavern", seat.groupName, seat.name]);
+      G.status.dialog = { text: "Sit down, both of you.", links: [], speaker: "Barman", head: "" };
+    });
+    const sat = await ben.evaluate(async () => {
+      const { G, until, wait } = window as any;
+      const ok = await until(() => G.coop.seated, 5000);
+      await wait(900);
+      const [a] = G.coop.avatars.values();
+      return { ok, clip: G.character.animator.actionName, friend: a.character.animator.actionName, apart: Math.hypot(a.pos.x - G.player.pos.x, a.pos.z - G.player.pos.z), heard: document.querySelector("#together-heard")?.textContent };
+    });
+    await ben.screenshot({ path: `${out}/together-table.png` });
+    check("a scene that seats one seats the friend in the room, who reads what is said", sat.ok && /^sit/i.test(sat.clip) && /^sit/i.test(sat.friend) && sat.apart > 0.4 && sat.apart < 4 && sat.heard === "Barman: Sit down, both of you.", sat);
+    const up = await ann.evaluate(async () => {
+      const { G, wait } = window as any;
+      G.status.dialog = null;
+      G.session.vm.call("LAi_SetPlayerType", [G.session.player]);
+      await wait(600);
+      return G.seat;
+    });
+    const stood = await ben.evaluate(async () => { const { G, until } = window as any; return await until(() => !G.coop.seated, 4000); });
+    check("and both get up again", !up && stood, { up, stood });
+    // In hiding: no chair there, so side by side.
+    await inTown(ann, "Oxbay_shipyard", "reload1");
+    await inTown(ben, "Oxbay_shipyard", "reload1");
+    await Promise.all([ann, ben].map((p) => p.evaluate(async () => { const { G, until } = window as any; await until(() => G.coop.avatars.size === 1, 10000); })));
+    await ann.evaluate(() => {
+      const { G } = window as any;
+      const { vm, player } = G.session;
+      vm.call("LAi_SetActorType", [player]);
+      vm.call("LAi_ActorSetSitMode", [player]);
+      vm.call("ChangeCharacterAddress", [player, "Oxbay_shipyard", "goto9"]);
+    });
+    const hid = await ben.evaluate(async () => {
+      const { G, until, wait } = window as any;
+      const ok = await until(() => G.coop.seated, 5000);
+      await wait(900);
+      const [a] = G.coop.avatars.values();
+      return { ok, clip: G.character.animator.actionName, apart: Math.hypot(a.pos.x - G.player.pos.x, a.pos.z - G.player.pos.z), dy: Math.abs(a.pos.y - G.player.pos.y) };
+    });
+    await ben.screenshot({ path: `${out}/together-hiding.png` });
+    check("hiding in the shipyard they hide side by side", hid.ok && /^sit/i.test(hid.clip) && hid.apart > 0.4 && hid.apart < 1.5, hid);
+    await ann.evaluate(() => { const { G } = window as any; G.session.vm.call("LAi_SetPlayerType", [G.session.player]); });
+  });
+
+  await part("map", async () => {
+    await ann.evaluate(async () => {
+      const { G } = window as any;
+      await G.enterMap({ x: 0, z: 0, yaw: 0.6 });
+    });
+    await ben.evaluate(async () => {
+      const { G } = window as any;
+      await G.enterMap({ x: 900, z: 500, yaw: 2 });
+    });
+    const seen = await Promise.all([ann, ben].map((p) => p.evaluate(async () => {
+      const { G, until, wait } = window as any;
+      const ok = await until(() => G.coop.chart.mates.size === 1, 5000);
+      await wait(800);
+      const [m] = G.coop.chart.mates.values();
+      return { ok, at: m && [m.ship.x, m.ship.z], me: [G.mapShip.x, G.mapShip.z], sails: m && m.view.sails[0].toArray().map((v: number) => +v.toFixed(2)), labels: G.coop.chart.labels().map((l: any) => l.text) };
+    })));
+    const off = Math.hypot(seen[0].at[0] - seen[1].me[0], seen[0].at[1] - seen[1].me[1]);
+    check("the others' ships are on the world map, sails in their colours", seen[0].ok && seen[1].ok && off < 1.5 && seen[0].sails[2] >= 0.8 && seen[1].sails[0] >= 0.8 && seen[0].labels[0] === "Ben", { seen, off });
+    await ann.screenshot({ path: `${out}/together-map.png` });
+  });
+
+  await part("sea", async () => {
+    // Ann meets a ship; Ben sees the battle on the map and joins it.
+    await ann.evaluate(async () => {
+      const { G, until } = window as any;
+      const type = G.shops.randomShip();
+      await G.enterSea(null, "", { x: 0, z: 0, yaw: 0, originX: G.mapShip.x, originZ: G.mapShip.z }, [{ type, x: 260, z: 60, sails: "parus_pirate.tga" }]);
+      for (const e of G.enemies) e.hostile = true;
+      await until(() => G.coop.inBattle || G.inBattle, 2000);
+    });
+    const map = await ben.evaluate(async () => {
+      const { G, until, wait } = window as any;
+      const at = G.coop.link.others[0];
+      const battle = await until(() => G.coop.link.others[0].battle && G.coop.link.others[0].chart, 5000);
+      const { chart } = G.coop.link.others[0];
+      G.mapShip.x = chart.x + 5; G.mapShip.z = chart.z + 5; G.mapShip.goForward = false; G.mapShip.speed = 0;
+      await wait(4000);
+      return { battle, chart, prompt: G.status.prompt, place: G.coop.link.others[0].place, labels: G.coop.chart.labels().map((l: any) => l.text) };
+    });
+    await ben.screenshot({ path: `${out}/together-map-battle.png` });
+    check("a friend's battle shows on the map and can be joined", map.battle && /Join Ann's battle/.test(map.prompt) && /in battle/.test(map.labels[0]), map);
+    const joined = await ben.evaluate(async () => {
+      const { G, until } = window as any;
+      void G.interact();
+      const ok = await until(() => G.helm && !G.loading && G.enemies.length === 2, 25000);
+      return { ok, place: G.coop.place, guest: G.coop.guest, me: { x: G.helm?.x, z: G.helm?.z }, ships: G.enemies.map((e: any) => [e.key, e.by, !!e.friend, e.hostile, Math.round(e.war.helm.x), Math.round(e.war.helm.z)]) };
+    });
+    await ann.evaluate(async () => { const { G, until } = window as any; await until(() => G.enemies.length === 2, 8000); });
+    await ann.waitForTimeout(1500);
+    const both = await Promise.all([ann, ben].map((p) => p.evaluate(() => {
+      const { G } = window as any;
+      return { mine: [G.helm.x, G.helm.z], friend: G.enemies.filter((e: any) => e.friend).map((e: any) => [e.war.helm.x, e.war.helm.z])[0], foe: G.enemies.filter((e: any) => !e.friend).map((e: any) => [e.war.helm.x, e.war.helm.z, e.war.hp])[0] };
+    })));
+    const apart = (a?: number[], b?: number[]) => (a && b ? Math.hypot(a[0] - b[0], a[1] - b[1]) : NaN);
+    const gaps = [apart(both[0].mine, both[1].friend), apart(both[1].mine, both[0].friend), apart(both[0].foe, both[1].foe)];
+    check("both are in the same waters with the same enemy", joined.ok && joined.guest && gaps.every((g) => g < 8), { joined, both, gaps });
+    await ben.evaluate(async () => { const { G, wait } = window as any; const f = G.enemies.find((e: any) => e.friend); G.seaYaw = Math.atan2(f.war.helm.x - G.helm.x, f.war.helm.z - G.helm.z); await wait(400); });
+    await ben.screenshot({ path: `${out}/together-sea.png` });
+    const shot = await ben.evaluate(async () => {
+      const { G, until } = window as any;
+      const e = G.enemies.find((x: any) => !x.friend);
+      const hp = e.war.hp;
+      const charge = G.flagship.charge;
+      const hit = { hull: 0 };
+      for (let i = 0; i < 6; i++) hit.hull += e.war.hit(G.flagship.gun, charge).damage;
+      const side = G.flagship.gunCount(1) ? 1 : -1;
+      G.launch(G.flagship.fire(side, 100));
+      (window as any).foeKey = e.key;
+      return { key: e.key, hp, hull: hit.hull, sinking: e.war.sinking };
+    });
+    const felt = await ann.evaluate(async (s) => {
+      const { G, until } = window as any;
+      const shown = await until(() => G.shots.some((x: any) => x.shown), 3000);
+      const e = G.enemies.find((x: any) => x.key === s.key);
+      return { shown, hp: e?.war.hp, lost: await until(() => G.enemies.find((x: any) => x.key === s.key)?.war.hp < s.hp - s.hull * 0.6, 3000) };
+    }, shot);
+    check("a guest's guns hurt the enemy in both games, and their balls are seen", felt.shown && felt.lost, { shot, felt });
+  });
+
+  await part("board", async () => {
+    await ann.evaluate(async () => {
+      const { G, until } = window as any;
+      const e = G.enemies.find((x: any) => !x.friend);
+      e.war.hp = Math.max(e.war.hp, 200);
+      e.captain.set("Ship.Crew.Quantity", 12);
+      void G.startBoarding(e, true);
+      await until(() => G.boarding && !G.loading && G.people.length, 25000);
+    });
+    const marked = await ben.evaluate(async () => {
+      const { G, until, wait } = window as any;
+      const ok = await until(() => G.enemies.some((e: any) => e.boarded), 5000);
+      const e = G.enemies.find((x: any) => x.boarded);
+      if (!e) return { ok };
+      void G.startBoarding(e, true);
+      const aboard = await until(() => G.boarding && !G.loading && G.people.some((p: any) => p.side === 2 || p.def.locator.startsWith("aloc")), 25000);
+      await until(() => G.coop.avatars.size === 1, 8000);
+      await wait(1000);
+      return { ok, aboard, place: G.coop.place, guest: G.coop.guest, people: G.people.map((p: any) => G.coop.keyOf(p)).sort(), friends: G.coop.avatars.size };
+    });
+    await ben.screenshot({ path: `${out}/together-deck.png` });
+    const host = await ann.evaluate(() => {
+      const { G } = window as any;
+      return { place: G.coop.place, people: G.people.map((p: any) => G.coop.keyOf(p)).sort(), friends: G.coop.avatars.size };
+    });
+    check("a friend boards the same ship, and fights the same people", !!marked.ok && !!marked.aboard && marked.guest === true && marked.place === host.place && JSON.stringify(marked.people) === JSON.stringify(host.people) && marked.friends === 1 && host.friends === 1, { marked, host });
+    const won = await ann.evaluate(async () => {
+      const { G, until, wait } = window as any;
+      for (let round = 0; round < 6; round++) {
+        for (const p of G.people) if (p.def.locator.startsWith("aloc") && !p.dead) G.killPerson(p);
+        const ok = await until(() => G.boarding?.canLeave, 12000);
+        if (!ok) return { stuck: round };
+        void G.interact();
+        await wait(500);
+        await until(() => !G.loading, 20000);
+        if (!G.boarding) return { decks: round + 1, ransack: G.ransacking };
+      }
+      return { decks: -1 };
+    });
+    const back = await ben.evaluate(async () => {
+      const { G, until } = window as any;
+      const ok = await until(() => G.helm && !G.loading && !G.boarding, 25000);
+      return { ok, place: G.coop.place };
+    });
+    check("won by either, both go on from there", !!(won as any).decks && back.ok, { won, back });
+  });
+
+  await part("sunk", async () => {
+    const lost = await ben.evaluate(async () => {
+      const { G, until } = window as any;
+      if (!G.helm) return { nosea: true };
+      G.flagship.sinking = true;
+      await until(() => G.shipLost > 0, 3000);
+      G.shipLost = 0.1;
+      const ok = await until(() => !G.helm && !G.loading && G.mesh, 30000);
+      return { ok, over: G.over, at: G.location?.id, ship: G.shops.playerClass()?.model };
+    });
+    check("whose ship sinks comes ashore with a small one", !!(lost as any).ok && !(lost as any).over, lost);
+  });
+
+  await part("away", async () => {
+    await inTown(ann, "Oxbay_town", "reload1");
+    await inTown(ben, "Oxbay_town", "reload1");
+    const hide = (page: Page, hidden: boolean) => page.evaluate((h) => {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => h });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+    const before = await ben.evaluate(async () => { const { G, until } = window as any; await until(() => G.coop.guest && G.coop.avatars.size === 1 && G.people.length > 4, 10000); return G.coop.guest; });
+    await hide(ann, true);
+    const during = await ben.evaluate(async () => { const { G, until } = window as any; return { runs: await until(() => !G.coop.guest, 4000), people: G.people.length }; });
+    await hide(ann, false);
+    const after = await ann.evaluate(async () => { const { G, until } = window as any; return { back: await until(() => G.coop.guest && G.coop.avatars.size === 1, 6000), people: G.people.length }; });
+    check("when a page is hidden the other runs the place, until and after it is back", before && during.runs && after.back && Math.abs(after.people - during.people) <= 1, { before, during, after });
+  });
+
+  await part("captain", async () => {
+    const back = await ben.evaluate(async () => {
+      const { G, T, until } = window as any;
+      G.session.player.set("Money", 4321).set("Items.blade2", 1);
+      T.leave();
+      const alone = !G.coop;
+      await until(() => !T.link.lobby && T.link.lobbies.length === 1, 4000);
+      await T.show();
+      const offered = !!document.querySelector('#together input[name="bring"]');
+      T.joinLobby(T.link.lobbies[0].id);
+      await until(() => G.coop && !T.busy && !G.loading, 60000);
+      T.hide();
+      return { alone, offered, money: Number(G.session.player.get("Money")), blade: G.session.player.get("Items.blade2"), at: G.location?.id };
+    });
+    check("a captain comes back to the lobby with what they had", back.alone && back.offered && back.money === 4321 && Number(back.blade) === 1, back);
+  });
+
   await part("leave", async () => {
     await ben.evaluate(() => (window as any).T.leave());
     const alone = await ann.evaluate(async () => {

@@ -28,6 +28,7 @@ For in-game movies, install FFmpeg and put `ffmpeg` on your PATH before launchin
 ## Development
 
 - `npm test` runs the unit and script tests. Some suites read the original game files through `POTC_GAME_DIR`.
+- `npm run together` serves the game and its lobbies to the home network, for up to four players; F3 in the game opens the lobbies.
 - `npm run build` type-checks and bundles the TypeScript client.
 - With the dev server running, open the [guided tour](http://127.0.0.1:5180/?tour) or run `npm run test:tour` with Chrome installed at its standard Windows path.
 - [TODO.md](TODO.md) tracks reverse-engineering findings and remaining work.

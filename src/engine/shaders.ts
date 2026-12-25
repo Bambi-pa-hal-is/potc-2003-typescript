@@ -68,8 +68,10 @@ export const litVertex = /* glsl */ `
 /** WdmModelDrawStd and WdmModelDrawStdA: the texture and nothing else, with the ship's fade as alpha. */
 export const mapModelVertex = /* glsl */ `
   varying vec2 vUv;
+  varying float vHeight;
   void main() {
     vUv = uv;
+    vHeight = position.y;
     gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
   }
 `;
@@ -77,9 +79,17 @@ export const mapModelVertex = /* glsl */ `
 export const mapModelFragment = /* glsl */ `
   uniform sampler2D base;
   uniform float alpha;
+  uniform vec4 sails; // a player's colour, and whether there is one: not in the original
   varying vec2 vUv;
+  varying float vHeight;
   void main() {
-    gl_FragColor = vec4(texture2D(base, vUv).rgb, alpha);
+    vec3 c = texture2D(base, vUv).rgb;
+    if (sails.a > 0.0 && vHeight > 2.3) {
+      // Canvas is the light part of the one texture that hull and sails share.
+      float light = max(c.r, max(c.g, c.b));
+      c = mix(c, sails.rgb * light * 1.25, smoothstep(0.35, 0.55, light));
+    }
+    gl_FragColor = vec4(c, alpha);
   }
 `;
 
@@ -235,6 +245,7 @@ export const sailFragment = /* glsl */ `
   uniform sampler2D holeMap;
   uniform bool hasHoleMap;
   uniform float alphaCut;
+  uniform vec3 dye; // a player's colour, not in the original: white leaves the canvas as it is
   uniform vec3 fogColor;
   uniform float fogDensity;
   varying float vHoles;
@@ -257,7 +268,7 @@ export const sailFragment = /* glsl */ `
       }
     }
     if (t.a < alphaCut) discard;
-    vec3 c = clamp(t.rgb * vLight * 2.0, 0.0, 1.0);
+    vec3 c = clamp(t.rgb * dye * vLight * 2.0, 0.0, 1.0);
     float fog = exp(-fogDensity * vDepth);
     gl_FragColor = vec4(mix(fogColor, c, fog), 1.0);
   }

@@ -1,4 +1,5 @@
 import type { Game } from "../engine/game";
+import { bringCaptain, hasCaptain, keepCaptain } from "./captain";
 import { Link } from "./link";
 import { FIELDS, readRules, type Rules } from "./rules";
 import { Together } from "./together";
@@ -20,11 +21,15 @@ const STYLE = `
 #together .row small { display: block; color: #a99f88; font-size: 14px; }
 #together .foot { display: flex; gap: 10px; margin-top: 18px; flex-wrap: wrap; }
 #together .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 9px; }
+#together-heard { position: fixed; left: 50%; bottom: 7vh; transform: translateX(-50%); width: min(720px, 80vw); padding: 10px 18px; box-sizing: border-box; background: #0a1222c8; border-left: 3px solid #a8803a; color: #f2e6c9; font-size: 17px; line-height: 1.4; pointer-events: none; }
+#together-heard[hidden] { display: none; }
+#together-heard b { color: #e9c46a; font-weight: normal; }
 #together .word { color: #ffb397; min-height: 1.3em; margin-top: 10px; }
 `;
 
 const DOTS = { red: "#cd2d2d", blue: "#3255d7", green: "#32a54b", purple: "#913cc3" } as const;
 const NAME_KEY = "potc.player";
+const KEEP_MS = 10000;
 
 type Child = Node | string | false | null | undefined;
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, set: Partial<HTMLElementTagNameMap[K]> = {}, ...children: Child[]): HTMLElementTagNameMap[K] {
@@ -37,6 +42,7 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, set: Partial<HTMLElem
 export class TogetherPanel {
   readonly link = new Link();
   private readonly root = el("div", { id: "together", hidden: true });
+  private readonly heard = el("div", { id: "together-heard", hidden: true });
   private view: "list" | "rules" | "lobby" = "list";
   private draft: Rules | null = null;
   private lobbyName = "";
@@ -50,11 +56,14 @@ export class TogetherPanel {
     private readonly page: { release: () => void; resume: () => void; playing: () => boolean; begun: () => void },
   ) {
     document.head.append(el("style", { textContent: STYLE }));
-    document.body.append(this.root);
+    document.body.append(this.root, this.heard);
     this.root.addEventListener("keydown", (e) => {
       e.stopPropagation(); // what is typed here is not for the game
       if (e.code === "Escape" || e.code === "F3") this.hide();
     });
+    document.addEventListener("visibilitychange", () => this.coop?.away(document.hidden));
+    setInterval(() => this.keep(), KEEP_MS);
+    addEventListener("pagehide", () => this.keep());
     this.link.onChange = () => this.draw();
     this.link.onRefused = (why) => this.say(why);
     this.link.onGone = () => {
@@ -73,6 +82,8 @@ export class TogetherPanel {
   }
 
   private waiting = false;
+  /** Whether the captain kept from the last time comes along. */
+  private bring = true;
 
   get open(): boolean {
     return !this.root.hidden;
@@ -119,10 +130,15 @@ export class TogetherPanel {
       if (story || !this.page.playing()) await game.newGame(!story);
       this.page.begun();
       this.coop = new Together(game, link);
+      this.coop.onQuit = () => this.left();
+      this.coop.onHeard = (speaker, text) => {
+        this.heard.hidden = !text;
+        this.heard.replaceChildren(el("b", { textContent: speaker ? `${speaker}: ` : "" }), text);
+      };
       if (story) {
         this.coop.adopt(story);
         game.coop = this.coop;
-        await game.joinIn();
+        await game.joinIn(() => this.bring && bringCaptain(game, this.playerName));
       } else {
         game.coop = this.coop;
         this.coop.open();
@@ -139,7 +155,16 @@ export class TogetherPanel {
   }
 
   private leave(): void {
+    this.keep();
     this.coop?.stop();
+    this.left();
+  }
+
+  private keep(): void {
+    if (this.coop && !this.busy && !this.game.loading) keepCaptain(this.game, this.playerName);
+  }
+
+  private left(): void {
     this.coop = null;
     void this.game.setShirt(null);
     this.link.say({ t: "leave" });
@@ -164,6 +189,9 @@ export class TogetherPanel {
     const { link } = this;
     const name = el("input", { type: "text", name: "player", value: this.playerName, maxLength: 24, placeholder: "Your name" });
     name.oninput = () => localStorage.setItem(NAME_KEY, name.value);
+    const bring = el("input", { type: "checkbox", name: "bring", checked: this.bring });
+    bring.onchange = () => (this.bring = bring.checked);
+    const kept = hasCaptain(this.playerName) && el("label", { className: "row" }, el("div", {}, "Bring your captain along", el("small", { textContent: "Ship, money, things and skills from the last lobby you played in." })), bring);
     const rows = link.lobbies.map((l) => {
       const join = el("button", { textContent: "Join", disabled: l.players >= l.max });
       join.onclick = () => this.joinLobby(l.id);
@@ -178,7 +206,7 @@ export class TogetherPanel {
     };
     const back = el("button", { textContent: "Back" });
     back.onclick = () => this.hide();
-    return el("div", { className: "sheet" }, el("h1", { textContent: "Play together" }), el("p", { textContent: "Up to four players share one story." }), name,
+    return el("div", { className: "sheet" }, el("h1", { textContent: "Play together" }), el("p", { textContent: "Up to four players share one story." }), name, kept,
       el("h2", { textContent: "Lobbies" }), ...(rows.length ? rows : [el("p", { textContent: link.open ? "None yet. Open one, and the others see it here." : "Not connected." })]),
       el("div", { className: "foot" }, make, this.page.playing() && back));
   }

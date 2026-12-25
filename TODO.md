@@ -354,13 +354,13 @@ through a script call rather than the items screen. Both still want trying by ha
   - The sea mirrors a cube map drawn every frame: sky, sun, lightning, sails, flags and the island's own `_refl` model, but not hulls, as in the original.
   - Foam has both pictures now, `pena` and `pena1`, with `BigIslandMultiply`. Where a place has no depth map the port's own beach foam stays.
   - Ships leave a wake for twenty seconds (`ShipTrail`). Inferred: the wake is blended smoothly with the other foam, where the original ORs the two numbers.
+- **Massoni** now and then (1 run in 6 of `massoni-test`) snags 2.4 m short of the player outside Oxbay's gate and stands for some
+  seconds, until his talk begins by its time limit. Not looked into.
 - **Sound**: 3D music rules in `SoundService.dll` are in, but check the locations' ambient lists.
 - **`Lighter.dll`** is a tool for baking lighting: not needed.
 - **Options**: `DX8RENDER` settings have no use here. Keys could come from `CONTROLS` (914 lines) if anyone asks.
 
-## Long term: multiplayer
-
-Far in the future. The game needs all its mechanics first.
+## Multiplayer (branch `multiplayer`, until the user has tried it)
 
 - Up to 4 players, in place of recruiting officers: that option goes, and you play with other players instead.
 - Every player looks like the default player model, with the white shirt in their colour: red, blue, green or purple.
@@ -390,6 +390,37 @@ Far in the future. The game needs all its mechanics first.
   players and attack while moving. On by default in multiplayer, off in single player, and the host can change it.
 - **Pushing:** finished pieces go to main when their tests pass; multiplayer stays on its own branch until the user has
   tried it.
+
+### How it is built
+
+`npm run together` serves the game and the lobbies on this PC (port 5190) and prints the address for the home network;
+`--local` keeps it to this computer. F3 opens the lobbies in the game. `server/rules.json` has the rules a new lobby starts
+with, and the host can change them. `npm run test:together` plays it with two browsers (`--show` to watch).
+
+- **Server** (`server/`): lobbies, who runs which place, the story as it stands, and passing messages on. It knows
+  nothing of the game itself.
+- **Places** (`src/net/together.ts`): one of the players in a place runs its people, and the others show what that game
+  says. Whoever talks to someone or finishes a quest takes the place over, unless its owner is busy with the same.
+- **Story** (`storysource.ts`, `storysync.ts`): quests, people, places and nations as paths and values, sent as they
+  change. A quest is finished once, by one game, and its rewards go to everyone.
+- **Sea** (`fleet.ts`): each game sails its own player's ships and one of them all the rest. Whoever fires says what is
+  hit; the ship's own game takes the damage off her. A chance meeting in waters where a friend already is gets waters of
+  its own, which friends can still join from the map.
+- **Map** (`chart.ts`): friends' ships with coloured sails, names, and gun smoke over a battle. E beside one joins it.
+
+All of this is my own design: the original has no multiplayer to follow.
+
+- **Captains** (`captain.ts`): a player's ship, money, things and skills are kept in their browser, by name, and can come
+  along to the next lobby. The story itself is kept by the host's own save: load it, then open the lobby with F3.
+- Loading a save or starting a new game takes a player out of the lobby. A hidden page hands its place to the others.
+- What an NPC says to one player is shown to the others in the room.
+
+Known limits:
+
+- Weather can differ between players in the same place; only the wind at sea is shared.
+- Shots on forts are counted by each game for itself.
+- What floats up from a sunk ship is seen only by the player whose game ran her.
+- Nobody has played it for long yet: the test covers each part once, on one computer, not real network delays.
 
 ## Not wanted
 

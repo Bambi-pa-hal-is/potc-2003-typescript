@@ -95,6 +95,13 @@ export class ShipModel {
   deckPath: THREE.Mesh | null = null;
   deckStart: THREE.Vector3 | null = null;
   readonly group = new THREE.Group();
+  private readonly dye = new THREE.Color(1, 1, 1);
+
+  /** Sails in a player's colour. */
+  setSails([r, g, b]: readonly [number, number, number]): void {
+    this.dye.setRGB((r + 60) / 255, (g + 60) / 255, (b + 60) / 255);
+  }
+
   private readonly sails: Sail[] = [];
   /** When the canvas was last moved. */
   private sailTime: number | null = null;
@@ -150,6 +157,7 @@ export class ShipModel {
         holeMap: { value: holeMap },
         hasHoleMap: { value: !!holeMap },
         alphaCut: { value: 0.3 },
+        dye: { value: ship.dye },
         ambient: { value: lighting.ambient },
         sunColor: { value: lighting.sunColor },
         sunDirection: { value: lighting.sunDirection },

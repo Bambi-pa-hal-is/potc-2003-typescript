@@ -39,7 +39,7 @@ const FADE_IN = 1 / 3; // per second
 const FADE_OUT = 0.5;
 const HOURS_PER_SECOND = 4; // worldMap.date.hourPerSec
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
-const DAYS_IN_MONTH = 30; // the engine's calendar treats every month alike
+export const DAYS_IN_MONTH = 30; // the engine's calendar treats every month alike
 
 export interface MapIsland {
   /** The id in Islands[]. */

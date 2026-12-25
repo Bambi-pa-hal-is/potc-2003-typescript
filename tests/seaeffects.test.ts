@@ -53,6 +53,35 @@ describe("particle systems", () => {
   });
 });
 
+describe("fires on land", () => {
+  it("a torch keeps burning a hand's breadth high, from both its pictures", () => {
+    const s = new ParticleSystem(PRESETS.torch, 0, 2, 0);
+    run(s, 5000);
+    expect(s.done).toBe(false);
+    expect(s.particles.length).toBe(25); // one every other 20 ms frame, as it waits for 25 ms to pass
+    expect(new Set(s.particles.map((p) => p.frame))).toEqual(new Set([0, 1]));
+    for (const p of s.particles) {
+      expect(p.size).toBeLessThan(0.25);
+      expect(Math.abs(p.y - 2)).toBeLessThan(0.5);
+    }
+  });
+
+  it("a candle's flame stays on its wick", () => {
+    const s = new ParticleSystem(PRESETS.candle, 1, 2, 3);
+    run(s, 3000);
+    expect(s.particles.length).toBeGreaterThan(3);
+    for (const p of s.particles) expect([p.x, p.y, p.z]).toEqual([1, 2, 3]);
+  });
+
+  it("a chimney's smoke rises and thins", () => {
+    const s = new ParticleSystem(PRESETS.smoke, 0, 0, 0);
+    run(s, 20000);
+    const old = s.particles.reduce((a, b) => (a.age > b.age ? a : b));
+    expect(old.y).toBeGreaterThan(5);
+    expect(old.alpha).toBeLessThan(0.05);
+  });
+});
+
 describe("cargo afloat", () => {
   const rum: FloatingKind = { model: "barrel", minutes: 10, units: 20 };
   const kind = (good: string) => (good === "Rum" ? rum : null);

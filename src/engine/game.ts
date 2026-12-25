@@ -5661,6 +5661,7 @@ export class Game {
     if (loadPlace) {
       this.publishLocators(loadPlace);
       this.session.vm.globals.set("loadedlocation", loadPlace);
+      this.session.vm.call("CreateParticles", [loadPlace]); // smoke, hearths, candles and torches, by the game's own script
     }
     // Nowhere named to stand is the first entrance, and that door is the one to lock, or the player walks straight out of it.
     if (!this.findLocator(group, name)) this.reloadLock = def.reloads[0]?.name.toLowerCase() ?? "";
@@ -7075,7 +7076,7 @@ export class Game {
       if (this.afterSeaWorld.children.length || this.rain?.group.parent === this.afterSea) renderer.render(this.afterSea, camera);
       renderer.autoClear = true;
     } else if (this.particles?.systems.length) {
-      // A place without the sea: a quest's smoke is all there is to add.
+      // A place without the sea: its fires and candles, and a quest's smoke, are all there is to add.
       renderer.autoClear = false;
       this.afterSeaDepth.value = target.depthTexture;
       this.afterSeaViewport.value.set(target.width, target.height);

@@ -24,6 +24,9 @@ const ROLL_Y = 0.06; // ROLL_Y_VAL
 const ROLLED_SQUARE = [0.2, 0.8, 1, 0.8, 0.4, 1, 1.3, 1, 0.4, 0.8, 1, 0.8, 0.2]; // rollSSailForm
 const ROLLED_TRIANGLE = [0.15, 0.5, 0.25, 0.8, 0.15]; // rollTSailForm
 const YARD_TRIANGLE = 1.5; // tr_form_mul
+export const MAX_TURN = 0.6; // MAXTURNANGL
+const TURN_SPEED = 0.002 * 1000; // TURNSTEPANGL, a second
+const TURN_DISCRETE = 0.0001; // WINDANGLDISCRETE
 /** ROLLINGSPEED: how much of a sail is let out or taken in each second, for a perfect crew. */
 export const ROLLING_SPEED = 0.0003 * 1000;
 /** The wind speed the sails take for a full one: SAIL::Execute divides the weather's by 12. */
@@ -32,6 +35,49 @@ const FULL_WIND = 12;
 /** Rows across the yard and points down each, at the original's finest detail. */
 export const ROWS = 13;
 export const POINTS = 17;
+
+/** A rope from a sail's loose corner: the head it hangs from, and how far the corner is from there and from the far end. */
+export interface Sheet {
+  corner: number;
+  head: V3;
+  above: number;
+  below: number;
+}
+
+/** How far a yard may turn to each side. */
+export interface TurnLimits {
+  plus: number;
+  minus: number;
+}
+
+/**
+ * 0x100124c0: how far a square sail's yard can turn before its end comes against its own sheet. corner is the sail's
+ * first and sheet the far end of the rope, both on the yard's node, and room how far apart they are to keep.
+ */
+export function turnLimits(corner: V3, sheet: V3, room: number): TurnLimits {
+  const [ox, , oz] = sheet;
+  const [cx, , cz] = corner;
+  const apart = Math.hypot(ox, oz) * room;
+  const side = cx * oz - cz * ox >= 0 ? 1 : -1;
+  const most = (way: 1 | -1): number => {
+    for (let i = 0; i < 60; i++) {
+      const a = MAX_TURN - i * 0.01;
+      const cos = Math.cos(a);
+      const sin = Math.sin(a) * way;
+      if (((cx * cos - cz * sin) * oz - (cz * cos + cx * sin) * ox) * side > apart) return a;
+    }
+    return MAX_TURN;
+  };
+  return { plus: most(1), minus: most(-1) };
+}
+
+/** 0x1000f1e0: the yard's next angle, with the wind blowing this much along it. The angle runs from x towards z. */
+export function turnYard(angle: number, windAlong: number, limits: TurnLimits, dt: number): number {
+  const change = -windAlong * (windAlong > 0 ? limits.minus : limits.plus) - angle;
+  if (Math.abs(change) <= TURN_DISCRETE) return angle;
+  const step = TURN_SPEED * dt;
+  return angle + Math.max(-step, Math.min(step, change));
+}
 
 /** The third letter of the sail's locator group: "sailt" is three-cornered, "sailf" hangs fore and aft. */
 export type SailKind = "triangle" | "square" | "gaff";
@@ -124,6 +170,43 @@ export class SailCloth {
     this.wave = random() * WINDVECTOR_QNT;
     this.back = random() < 0.5;
     this.swing = random() * MAX_SUM_WIND * this.drop;
+  }
+
+  /** The first corner, on the yard. */
+  get head(): V3 {
+    return this.corners[0];
+  }
+
+  /** How much room the canvas takes in front of its yard, rolled up or full. */
+  get thickness(): number {
+    return ROLL_Z * this.drop * 1.3 + this.belly + this.footBelly;
+  }
+
+  /**
+   * The sheet at a loose corner: its rope's near end and far end, on the sail's node. Null if the rope ends at a
+   * corner on the yard. As the yard turns, trim() puts the corner between the head above it and the sheet's far end.
+   */
+  sheet(near: V3, far: V3): Sheet | null {
+    const p = this.corners;
+    let corner = 0;
+    for (let i = 1; i < p.length; i++) if (size(sub(p[i], near)) < size(sub(p[corner], near))) corner = i;
+    if (corner < 2) return null;
+    const below = size(sub(near, far));
+    if (this.kind !== "triangle") return { corner, head: p[3 - corner], above: size(sub(near, p[3 - corner])), below };
+    const leech = sub(p[2], p[1]);
+    const above = size(sub(near, p[0]));
+    return { corner, head: sub(near, mul(leech, above / (size(leech) || 1))), above, below };
+  }
+
+  /** 0x1000f7a4: moves a lower corner to where its sheet now holds it, and returns where that is. */
+  trim(sheet: Sheet, far: V3): V3 {
+    const { corner, head, above, below } = sheet;
+    const at = this.corners[corner];
+    const k = above / (above + below);
+    at[0] = head[0] + (far[0] - head[0]) * k;
+    if (this.kind === "triangle") at[1] = head[1] + (far[1] - head[1]) * k;
+    at[2] = head[2] + (far[2] - head[2]) * k;
+    return at;
   }
 
   /** Lets the sail out or takes it in, and runs the wave on. */

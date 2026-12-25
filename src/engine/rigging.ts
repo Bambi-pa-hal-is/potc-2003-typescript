@@ -4,11 +4,23 @@ import * as THREE from "three";
  * rigging.dll's ROPE and VANT (storm-engine's rope.cpp and vant.cpp) with rigging.ini: the ship's running rigging,
  * a rope from each "ropeb" locator to its "ropee", and her shrouds, a ladder of ratlines from a beam between the
  * hull's "vantNl" and "vantNr" up to a deadeye triangle under the mast's "vantNu", with five ropes down each side.
- * Built once in ship space: nothing in the port brings a mast down yet.
+ * The shrouds are built once in ship space, as no mast falls in the shipped game. The ropes are hung again each
+ * frame: they sag and swing, and their ends follow the yards.
  */
 
 const ROPE_WIDTH = 0.025; // [ROPES] fWIDTH
 const ROPE_TEX_HEIGHT = 0.2; // fTexHeight: rope length to one repeat of the texture
+const ROPE_SEGMENT = 2; // fSEG_LENGTH
+const ROPE_CONE = 0.01; // fEND_LENGTH: the point at each end
+const ROPE_SAG = 0.1; // fWAVE
+const ROPE_SHORT_SAG = 0.2; // of fWAVE, for a rope of one or two segments
+const ROPE_CLOCK = 0.02 * 1000; // ROPE::Execute's 0.02 a millisecond, a second
+const ROPE_DEEP_SPEED = 0.15 * ROPE_CLOCK; // fDeepChangeSpeed, radians a second
+const ROPE_ROTATE_SPEED = 0.08 * ROPE_CLOCK; // fRotateSpeed
+const ROPE_DEEP_MIN = 1; // fMinDeepMul
+const ROPE_DEEP_VAR = 0.7; // fVarDeepMul
+const ROPE_ROTATE_ANGLE = 0.5; // fRotateAng
+const ROPE_SIDES = 5;
 const VANT_WIDTH = 0.07; // [VANTS] fWidth
 const VANT_ROPES = 5; // fRopeQuant
 const H_ROPE_X: [number, number] = [0.5, 1]; // fHRopeXbeg, fHRopeXend: the ratlines' part of vant.tga
@@ -22,9 +34,17 @@ const H_ROPE_HEIGHT = 1; // fHRopeHeight
 const V_ROPE_HEIGHT = 1;
 const BALK_HEIGHT = 0.05; // fBalkHeight
 
-/** Ship-space points for one model's rigging: ropes by number and shrouds by number. */
+/** An end of a rope: a place on one of the ship's nodes, and the node's place in ship space. */
+export interface RopeEnd {
+  at: THREE.Vector3;
+  toShip: THREE.Matrix4;
+  /** The locator's group: "saild_1" when the rope is a sail's sheet. */
+  group: string;
+}
+
+/** One model's rigging: ropes by number, each end on its node, and shrouds by number, in ship space. */
 export interface RiggingPoints {
-  ropes: Map<number, { b?: THREE.Vector3; e?: THREE.Vector3 }>;
+  ropes: Map<number, { b?: RopeEnd; e?: RopeEnd }>;
   vants: Map<number, { l?: THREE.Vector3; r?: THREE.Vector3; u?: THREE.Vector3 }>;
 }
 
@@ -32,13 +52,13 @@ export function emptyRigging(): RiggingPoints {
   return { ropes: new Map(), vants: new Map() };
 }
 
-/** Sorts a locator into the rigging: ropebN, ropeeN, vantNl, vantNr, vantNu. */
-export function addRiggingLabel(points: RiggingPoints, name: string, at: THREE.Vector3): void {
+/** Sorts a locator, placed on its node, into the rigging: ropebN, ropeeN, vantNl, vantNr, vantNu. */
+export function addRiggingLabel(points: RiggingPoints, name: string, at: THREE.Vector3, toShip = new THREE.Matrix4(), group = ""): void {
   const rope = /^rope([be])(\d+)$/i.exec(name);
   if (rope) {
     const n = Number(rope[2]);
     const r = points.ropes.get(n) ?? {};
-    r[rope[1].toLowerCase() as "b" | "e"] = at;
+    r[rope[1].toLowerCase() as "b" | "e"] = { at, toShip, group: group.toLowerCase() };
     points.ropes.set(n, r);
     return;
   }
@@ -46,7 +66,7 @@ export function addRiggingLabel(points: RiggingPoints, name: string, at: THREE.V
   if (vant) {
     const n = Number(vant[1]);
     const v = points.vants.get(n) ?? {};
-    v[vant[2].toLowerCase() as "l" | "r" | "u"] = at;
+    v[vant[2].toLowerCase() as "l" | "r" | "u"] = at.clone().applyMatrix4(toShip);
     points.vants.set(n, v);
   }
 }
@@ -74,11 +94,119 @@ function strand(out: { pos: number[]; uv: number[]; index: number[] }, a: THREE.
   }
 }
 
-/** ROPE: every numbered rope with both its ends. */
-export function ropeGeometry(points: RiggingPoints): THREE.BufferGeometry | null {
-  const out = { pos: [] as number[], uv: [] as number[], index: [] as number[] };
-  for (const r of points.ropes.values()) if (r.b && r.e) strand(out, r.b, r.e, ROPE_WIDTH / 2, [0, 1], ROPE_TEX_HEIGHT);
-  return build(out);
+interface Rope {
+  b: RopeEnd;
+  e: RopeEnd;
+  segments: number;
+  /** The five corners round the rope, and the point at its end, set for the way it runs when built (0x10013d40). */
+  ring: Float32Array;
+  cone: THREE.Vector3;
+  sag: number;
+  /** Where the sag's depth and its swing from side to side are in their turns. */
+  deep: number;
+  rotate: number;
+  first: number;
+}
+
+/** ROPE: every numbered rope with both its ends, from 0.1 to 200 m long. */
+export class Ropes {
+  readonly geometry = new THREE.BufferGeometry();
+  readonly ropes: Rope[] = [];
+  private readonly from = new THREE.Vector3();
+  private readonly to = new THREE.Vector3();
+
+  constructor(points: RiggingPoints) {
+    const uv: number[] = [];
+    const index: number[] = [];
+    let first = 0;
+    for (const { b, e } of points.ropes.values()) {
+      if (!b || !e) continue;
+      const along = this.to.copy(e.at).applyMatrix4(e.toShip).sub(this.from.copy(b.at).applyMatrix4(b.toShip)).clone();
+      const length = along.length();
+      if (length < 0.1 || length > 200) continue;
+      const segments = Math.floor(length / ROPE_SEGMENT) + 1;
+      const flat = Math.hypot(along.x, along.z);
+      const [x, y, z] = [along.x / (flat || 1), along.y / length, along.z / (flat || 1)];
+      const ring = new Float32Array(ROPE_SIDES * 3);
+      for (let k = 0; k < ROPE_SIDES; k++) {
+        const c = Math.cos((k * Math.PI * 2) / ROPE_SIDES) * ROPE_WIDTH * 0.5;
+        const s = Math.sin((k * Math.PI * 2) / ROPE_SIDES) * ROPE_WIDTH * 0.5;
+        // Across the rope and up from it. The DLL's own sum leaves the ring a little askew on a sloping rope.
+        ring.set(flat < 1e-4 ? [s, 0, c] : [s * z - c * x * y, (c * flat) / length, -s * x - c * z * y], k * 3);
+      }
+      this.ropes.push({
+        b, e, segments, ring, first,
+        cone: along.clone().multiplyScalar(ROPE_CONE / length),
+        sag: -ROPE_SAG * (segments < 3 ? ROPE_SHORT_SAG : 1),
+        deep: 0,
+        rotate: 0,
+      });
+      // The point, a ring at each segment's end, and the other point.
+      const last = first + 1 + (segments + 1) * ROPE_SIDES;
+      const v = length / ROPE_TEX_HEIGHT;
+      const v0 = ROPE_CONE / ROPE_TEX_HEIGHT;
+      uv.push(0, 0);
+      for (let r = 0; r <= segments; r++)
+        for (let k = 0; k < ROPE_SIDES; k++) uv.push(k < 3 ? k * 0.5 : 1 - (k - 2) / 3, v0 + ((v - v0) * r) / segments);
+      uv.push(1, v);
+      for (let k = 0; k < ROPE_SIDES; k++) {
+        const next = (k + 1) % ROPE_SIDES;
+        index.push(first, first + 1 + k, first + 1 + next);
+        for (let r = 0; r < segments; r++) {
+          const i = first + 1 + r * ROPE_SIDES;
+          index.push(i + k, i + k + ROPE_SIDES, i + next, i + next, i + k + ROPE_SIDES, i + next + ROPE_SIDES);
+        }
+        index.push(last, last - ROPE_SIDES + k, last - ROPE_SIDES + next);
+      }
+      first = last + 1;
+    }
+    this.geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(first * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    this.geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+    this.geometry.setIndex(index);
+    this.update(0);
+    this.geometry.computeBoundingBox();
+  }
+
+  /** 0x10013960: hangs every rope between where its ends are now, and swings it on. */
+  update(dt: number): void {
+    const position = this.geometry.getAttribute("position") as THREE.BufferAttribute;
+    const out = position.array as Float32Array;
+    const { from, to } = this;
+    for (const r of this.ropes) {
+      const depth = (Math.sin(r.deep) * ROPE_DEEP_VAR + ROPE_DEEP_MIN) * r.sag;
+      const aside = Math.sin(Math.sin(r.rotate) * ROPE_ROTATE_ANGLE) * depth;
+      r.deep += dt * ROPE_DEEP_SPEED;
+      if (r.deep > Math.PI * 2) r.deep = 0;
+      r.rotate += dt * ROPE_ROTATE_SPEED;
+      if (r.rotate > Math.PI * 2) r.rotate = 0;
+      from.copy(r.b.at).applyMatrix4(r.b.toShip);
+      to.copy(r.e.at).applyMatrix4(r.e.toShip);
+      const n = r.segments;
+      let o = r.first * 3;
+      out[o++] = from.x;
+      out[o++] = from.y;
+      out[o++] = from.z;
+      from.add(r.cone);
+      const sx = (to.x - r.cone.x - from.x) / n;
+      const sy = (to.y - r.cone.y - from.y) / n;
+      const sz = (to.z - r.cone.z - from.z) / n;
+      for (let i = 0; i <= n; i++) {
+        const hang = (4 * i * (n - i)) / (n * n);
+        const x = from.x + sx * i + aside * hang;
+        const y = from.y + sy * i + depth * hang;
+        const z = from.z + sz * i;
+        for (let k = 0; k < ROPE_SIDES * 3; k += 3) {
+          out[o++] = x + r.ring[k];
+          out[o++] = y + r.ring[k + 1];
+          out[o++] = z + r.ring[k + 2];
+        }
+      }
+      out[o++] = to.x;
+      out[o++] = to.y;
+      out[o++] = to.z;
+    }
+    position.needsUpdate = true;
+  }
 }
 
 /** VANT_BASE::SetVertexes: the deadeye triangle, the ratlines, the beam, and the five ropes down each side. */

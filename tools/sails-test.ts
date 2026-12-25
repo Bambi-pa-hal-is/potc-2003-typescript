@@ -70,6 +70,40 @@ const moving = await page.evaluate(() => {
 });
 check("the foot of a sail shakes in the wind", moving.spread > 0.1, moving);
 check("cheap enough to move every frame", moving.ms < 3, moving.ms);
+const swing = await page.evaluate(() => {
+  const w = window as any;
+  const g = w.potc;
+  const model = g.shipModel;
+  const yards = model.sails.filter((s: any) => s.yard).map((s: any) => s.yard);
+  const ropes = model.ropes;
+  const p = ropes.geometry.getAttribute("position");
+  // The rope tied to a yard furthest from the mast, and where its end on the yard is.
+  const reach = (r: any) => Math.max(...[r.b, r.e].map((e: any) => (yards.some((y: any) => y.toShip === e.toShip) ? Math.hypot(e.at.x, e.at.z) : 0)));
+  const tied = [...ropes.ropes].sort((a: any, b: any) => reach(b) - reach(a))[0];
+  const long = [...ropes.ropes].sort((a: any, b: any) => b.segments - a.segments)[0];
+  const end = () => { const at = yards.some((y: any) => y.toShip === tied.b.toShip) ? tied.first : tied.first + 1 + (tied.segments + 1) * 5; return [p.getX(at), p.getY(at), p.getZ(at)]; };
+  const side = (angle: number) => {
+    g.wind = { angle: g.helm.yaw + angle, speed: 12 };
+    w.run(2);
+    return { angles: yards.map((y: any) => +y.angle.toFixed(2)), limits: yards.map((y: any) => [y.limits.minus, y.limits.plus].map((l: number) => +l.toFixed(2))), end: end() };
+  };
+  const right = side(Math.PI / 2);
+  const left = side(-Math.PI / 2);
+  const astern = side(0);
+  const middle = long.first + 1 + Math.floor(long.segments / 2) * 5;
+  const y: number[] = [];
+  for (let i = 0; i < 50; i++) { w.run(0.05); y.push(p.getY(middle)); }
+  return { right, left, astern, sway: Math.max(...y) - Math.min(...y) };
+});
+check("the yards turn with a wind on the beam", swing.right.angles.every((a: number, i: number) => a < 0 && Math.abs(a + swing.right.limits[i][0]) < 0.03), swing.right);
+check("and the other way with it on the other side", swing.left.angles.every((a: number, i: number) => a > 0 && Math.abs(a - swing.left.limits[i][1]) < 0.03), swing.left.angles);
+check("and stand square with it astern", swing.astern.angles.every((a: number) => Math.abs(a) < 0.03), swing.astern.angles);
+check("a rope's end goes with its yard", Math.hypot(...swing.right.end.map((v: number, i: number) => v - swing.left.end[i])) > 0.5, [swing.right.end, swing.left.end]);
+check("the ropes sway", swing.sway > 0.01, swing.sway);
+for (const [name, angle] of [["right", 1.3], ["left", -1.3]] as const) {
+  await page.evaluate((angle) => { const w = window as any; w.potc.wind = { angle: w.potc.helm.yaw + angle, speed: 12 }; w.potc.seaYaw = 0.9; w.run(2); }, angle);
+  await page.screenshot({ path: `${out}/sails-wind-${name}.png` });
+}
 check("no page errors", !errors.length, errors);
 console.log(failures ? `${failures} FAILED` : "all passed");
 await browser.close();

@@ -11,7 +11,7 @@ Brought up to date on 2026-12-25. Details are in the sections below.
 1. **Side quests from start to end.** All that the original lets a player finish are played by `npm run test:side-quest-play` (see "Side quests played" below), but for the ships the governors want hunted, the escort's time limit and Virginie's refusal when France is an enemy. **These cannot be finished in the real game either**, checked in its scripts: Clair Larrouse, Zaid Murro ("Nurro") and Vigila Mendes are placed nowhere (the line that would bring Clair in is commented out, `quests_reaction.c:641`); Nigel's errands end when he is seated at `sit12` in Conceicao's tavern, which has eight seats; Ogarrio's house has no door into it, as `Wifred_give_to_us_ship` points the house's own door at itself; O'Reily's contraband and his `first_job` wait for values (`100000000`, `100000`) that nothing sets.
 2. **See the talk distances in the side-by-side run.** The rule is in and tested in the port (see "How near a talk begins" below). The side-by-side run now logs `talk begins:` for both games, and notes a `talk-start` difference when the port talks from another floor, farther off or sooner. It has not been run with that yet.
 3. **On land, to see**: in. Smoke, hearths, candles, torches, the waterfall's mist and the alcove's stars (`npm run test:land-effects`; the port runs the game's own `CreateParticles`). Lizards, rats, the eagle, flies round the street lamps, the splash of a fall into the sea and the blue streak behind a swung blade (`npm run test:land-animals`), all by the numbers in `Location.dll` and `blade.dll`. **Not built, as nobody sees them in the shipped game:** the blood, flinders and smoke of `Location.dll` belong to a shotgun that only the `Cheat` event turns on, and no shipped module sends that event; `MSG_BLADE_BLOOD` is never sent either, so sword fights have no blood. Fountains are commented out, and the wind does not move the smoke on land. One reading of mine: `blade.dll` draws the streak with no picture set, which Direct3D 8 takes as white, so the streak shows its own colours.
-4. **At sea**: the yards turning with the wind and the ropes' sway and tearing; the bow's spray; how hard ramming hits.
+4. **At sea**: the bow's spray; how hard ramming hits.
 5. **Weather**: a changing sky and clouds, wind on the rain, the rainbow, the sun's glitter, land mirrored in the sea.
 6. **Story scenes**: the black bars of quest movies, and the artefact's plasma at the end.
 7. **People on land**: the guards' alarm for each group rather than one for all, and the original's own task system.
@@ -39,8 +39,8 @@ Checked against the shipped DLLs (REA/Ghidra), `PROGRAM` scripts and the port: a
 - Land alarm: one global value; the original has a level per group pair, decays it, and friends in range join (`Location.dll` 0x1000f8c0, 0x1000fd40, 0x100101c0).
 - Land AI: the task system, and the 17 `LAi` types and 10 templates, which the port has in its own simpler versions.
 - Sea AI: companions do not turn on a player who fires at them (`CompanionEnemyEnable`).
-- Ship details: ropes' sway and tearing, `sail.dll`'s own hole layout, the bow's particle spray.
-- **Yards that turn.** `SAILONE` (0x1000f1e0 in `rigging.dll`) turns each square yard up to 0.6 radians after the wind (`MAXTURNANGL`, `TURNSTEPANGL`), and the ropes tied to it follow (`MSG_SAIL_ROPE_TIE`). In the port the yards stand still. It belongs with the ropes' sway, since the ropes are built once and would hang in the air.
+- Ship details: `sail.dll`'s own hole layout, the bow's particle spray.
+- **Yards that turn, ropes that sway: in** (`sails.ts`, `rigging.ts`, `ship.ts`; `npm run test:sails`), from `rigging.dll`. Every `rey_` yard turns with the wind across her at two radians a second, 0.6 radians at most (0x1000f1e0), or as far as leaves its end clear of its own sheet (0x100124c0): under 0.2 on one side for a few yards of the largest ships. A sail's loose corner lies between the head above it and the far end of its sheet (0x1000f7a4), so big sails draw in at the foot. Ropes sag 3 to 17 cm, swing from side to side (0x10013960), and follow the yards. Ropes only tear when a mast falls, which never happens in the shipped game. The real game's picture of the lugger off Oxbay shows the same edge-on yards and curled sails. Inferred: the leech's direction for a triangular sail's sheet is taken as straight.
 - Weather: changing sky and clouds, wind on rain, rain splashes, rainbow, `WaterFlare`, land in sea reflections, the BigIslandMultiply foam composite.
 - Interface: save screenshots, quest guidance (`gen_hints`).
 
@@ -298,7 +298,7 @@ through a script call rather than the items screen. Both still want trying by ha
 
 - **Fleets**: done: companions, `AISeaGoods` and groups. Enemy groups start in line.
 - **Sea AI**: done, forts too.
-- **Ship details**: the ropes' sway and tearing, `sail.dll`'s own hole layout and torn edges,
+- **Ship details**: `sail.dll`'s own hole layout and torn edges,
   are left.
 - **Ramming balance.** A 24 knot head-on blow can cost a lugger 480 hull at once. `touch.dll`'s power was only partly
   decoded, so compare it with the original.

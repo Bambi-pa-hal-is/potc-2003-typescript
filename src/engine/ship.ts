@@ -1,9 +1,9 @@
 import type { GunPlaces, Side } from "./seabattle";
 import * as THREE from "three";
-import { addRiggingLabel, emptyRigging, ropeGeometry, vantGeometry } from "./rigging";
+import { addRiggingLabel, emptyRigging, Ropes, vantGeometry, type RopeEnd } from "./rigging";
 import { collisionGeometry, getTexture, loadStaticModel, type Lighting } from "./assets";
 import { sailFragment, sailVertex } from "./shaders";
-import { POINTS, ROWS, SailCloth, isSet, sailKind, sailLevel, type SailKind } from "./sails";
+import { POINTS, ROWS, SailCloth, isSet, sailKind, sailLevel, MAX_TURN, turnLimits, turnYard, type SailKind, type Sheet, type TurnLimits } from "./sails";
 import type { Wind } from "./sailing";
 import { MAX_HOLES, TRIANGLE_HOLES, SailDamage } from "./sailholes";
 import { parseGm, type GmLabel } from "../formats/gm";
@@ -11,8 +11,7 @@ import { gameFile } from "./vfs";
 
 /**
  * A ship from RESOURCE/MODELS/Ships. The hull names its masts in "geometry" labels and the masts their
- * yards, each a model of its own, and "sail" labels mark the corners of the canvas. Ropes and flags are
- * not built yet.
+ * yards, each a model of its own, and "sail" labels mark the corners of the canvas.
  */
 
 const deckPathMaterial = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
@@ -25,6 +24,22 @@ interface Sail {
   corners: THREE.Vector3[];
   /** The middle of the canvas in ship space, to tell which sail a ball went through. */
   centre: THREE.Vector3;
+  yard: Yard | null;
+}
+
+/** A "rey_" node, which turns on its mast with the wind, carrying its sail. */
+interface Yard {
+  group: string;
+  node: THREE.Group;
+  /** Its matrix in the model, before it turns. */
+  rest: THREE.Matrix4;
+  mast: THREE.Matrix4;
+  toShip: THREE.Matrix4;
+  /** The yard model's own size fore and aft. */
+  depth: number;
+  angle: number;
+  limits: TurnLimits;
+  sheets: { near: RopeEnd; far: RopeEnd; sheet: Sheet }[];
 }
 
 function position(label: GmLabel): THREE.Vector3 {
@@ -67,7 +82,7 @@ function makeSail(kind: SailKind, corners: THREE.Vector3[], node: string, parent
   const mesh = new THREE.Mesh(geometry, material);
   mesh.frustumCulled = false;
   const centre = corners.reduce((s, c) => s.add(c), new THREE.Vector3()).divideScalar(corners.length).applyMatrix4(toShip);
-  return { mesh, cloth, level: sailLevel(node, parent), corners, centre };
+  return { mesh, cloth, level: sailLevel(node, parent), corners, centre, yard: null };
 }
 
 /** Ship.Cannons.Borts, by the name of its locators. */
@@ -89,6 +104,7 @@ export class ShipModel {
   readonly flags: Record<string, THREE.Vector3>[] = [];
   /** Rope ends and shroud corners, gathered from every node. */
   private readonly rigging = emptyRigging();
+  private ropes: Ropes | null = null;
   /** Sail area in square sails, for sailForce. */
   squareShare = 0.8;
   /** The holes the ship's lost SP tears in her sails. */
@@ -127,6 +143,7 @@ export class ShipModel {
     const dir = `RESOURCE/MODELS/Ships/${name}`;
     const root = await ship.addNode(`${dir}/${stem}`, dir, stem, ship.group, new THREE.Matrix4(), material, lighting);
     if (!root) return null;
+    ship.tieSheets();
     await ship.addRigging(lighting);
     const area = (s: Sail) => s.corners[0].distanceTo(s.corners[1]) * s.corners[0].distanceTo(s.corners[s.corners.length >= 4 ? 3 : 2]);
     const total = ship.sails.reduce((n, s) => n + area(s), 0);
@@ -140,9 +157,59 @@ export class ShipModel {
     return ship;
   }
 
+  /** 0x10005e80: ropes whose ends are in a yard's sail group are its sheets, two at most, and the first limits its turn. */
+  private tieSheets(): void {
+    const at = new THREE.Vector3();
+    const onNode = (yard: Yard, end: RopeEnd): [number, number, number] =>
+      at.copy(end.at).applyMatrix4(end.toShip).applyMatrix4(yard.toShip.clone().invert()).toArray();
+    for (const { cloth, yard } of this.sails) {
+      if (!yard) continue;
+      for (const { b, e } of this.rigging.ropes.values()) {
+        if (!b || !e) continue;
+        for (const [near, far] of [[b, e], [e, b]]) {
+          if (near.toShip !== yard.toShip || near.group !== yard.group || yard.sheets.length === 2) continue;
+          const sheet = cloth.sheet(near.at.toArray(), onNode(yard, far));
+          if (sheet) yard.sheets.push({ near, far, sheet });
+        }
+      }
+      if (cloth.kind === "triangle" || !yard.sheets.length) continue;
+      yard.limits = turnLimits(cloth.head, onNode(yard, yard.sheets[0].far), cloth.thickness + yard.depth);
+    }
+  }
+
+  /** SAILONE's turn: the yards swing towards square with the wind, and the sheets hold the sails' loose corners. */
+  private turnYards(dt: number, east: number, north: number): void {
+    const turned: Sail[] = [];
+    for (const sail of this.sails) {
+      const { yard } = sail;
+      if (!yard) continue;
+      const m = yard.node.parent!.matrixWorld.elements;
+      const angle = turnYard(yard.angle, m[0] * east + m[2] * north, yard.limits, dt);
+      if (angle === yard.angle) continue;
+      yard.angle = angle;
+      turned.push(sail);
+      const { node, rest } = yard;
+      const [x, y, z] = [rest.elements[12], rest.elements[13], rest.elements[14]];
+      node.matrix.makeRotationY(-angle).multiply(rest).setPosition(x, y, z);
+      node.matrixWorldNeedsUpdate = true;
+      yard.toShip.multiplyMatrices(yard.mast, node.matrix);
+    }
+    const at = new THREE.Vector3();
+    const back = new THREE.Matrix4();
+    for (const { yard, cloth } of turned) {
+      back.copy(yard!.toShip).invert();
+      for (const { near, far, sheet } of yard!.sheets) {
+        at.copy(far.at).applyMatrix4(far.toShip).applyMatrix4(back);
+        near.at.fromArray(cloth.trim(sheet, at.toArray()));
+      }
+    }
+  }
+
   /** ROPE and VANT: the rigging between the nodes, once they are all in place. */
   private async addRigging(lighting: Lighting): Promise<void> {
-    const ropes = ropeGeometry(this.rigging);
+    const hung = new Ropes(this.rigging);
+    const ropes = hung.ropes.length ? hung.geometry : null;
+    if (ropes) this.ropes = hung;
     const vants = vantGeometry(this.rigging);
     const [ropeMap, vantMap] = await Promise.all([ropes ? getTexture("sail_rope.tga") : null, vants ? getTexture("vant.tga") : null]);
     for (const [geometry, map] of [[ropes, ropeMap], [vants, vantMap]] as const) {
@@ -152,6 +219,7 @@ export class ShipModel {
       const material = new THREE.MeshBasicMaterial({ map, color: lighting.ambient, side: THREE.DoubleSide, alphaTest: 0.5 });
       const mesh = new THREE.Mesh(geometry, material);
       mesh.name = "rigging";
+      mesh.frustumCulled = geometry !== ropes;
       this.group.add(mesh);
     }
   }
@@ -166,9 +234,11 @@ export class ShipModel {
     lighting: Lighting,
     node = "",
     above = "",
+    mast = toShip,
   ): Promise<boolean> {
     const model = await loadStaticModel(path, "", "Ships", lighting, "lit");
     if (!model) return false;
+    const depth = /^rey_/i.test(node) ? new THREE.Box3().setFromObject(model.group).getSize(new THREE.Vector3()).z : 0;
     parent.add(model.group);
     const sailGroups = new Map<string, THREE.Vector3[]>();
     const flagGroups = new Map<string, Record<string, THREE.Vector3>>();
@@ -185,7 +255,7 @@ export class ShipModel {
       if (group === "fireplace" || group === "fireplaces") this.firePlaces.push(position(label).applyMatrix4(toShip)); // ScanShipForFirePlaces
       const battery = BATTERY_GROUPS[group];
       if (battery) this.guns[battery].push(position(label).applyMatrix4(toShip));
-      addRiggingLabel(this.rigging, label.name, position(label).applyMatrix4(toShip));
+      addRiggingLabel(this.rigging, label.name, position(label), toShip, label.groupName);
       if (/^flag[0-9]*$/.test(group) && /^f[1-4]$/i.test(label.name)) {
         const key = `${path}|${group}`;
         let flag = flagGroups.get(key);
@@ -210,7 +280,7 @@ export class ShipModel {
       child.matrix.fromArray(label.matrix);
       parent.add(child);
       const next = toShip.clone().multiply(child.matrix);
-      await this.addNode(`${dir}/${stem}_${label.name.toLowerCase()}`, dir, stem, child, next, sailMaterial, lighting, label.name, node);
+      await this.addNode(`${dir}/${stem}_${label.name.toLowerCase()}`, dir, stem, child, next, sailMaterial, lighting, label.name, node, toShip);
     }
     for (const flag of flagGroups.values()) if (flag.f1 && flag.f2 && flag.f3) this.flags.push(flag);
     for (const [group, corners] of sailGroups) {
@@ -218,6 +288,10 @@ export class ShipModel {
       const points = corners.filter(Boolean);
       if (!kind || points.length < (kind === "triangle" ? 3 : 4)) continue;
       const sail = makeSail(kind, points, node, above, toShip, sailMaterial);
+      if (/^rey_/i.test(node)) {
+        const rest = parent.matrix.clone();
+        sail.yard = { group, node: parent, rest, mast, toShip, depth, angle: 0, limits: { plus: MAX_TURN, minus: MAX_TURN }, sheets: [] };
+      }
       parent.add(sail.mesh);
       this.sails.push(sail);
     }
@@ -279,11 +353,15 @@ export class ShipModel {
     this.sailTime = time;
     const east = Math.sin(wind.angle);
     const north = Math.cos(wind.angle);
-    for (const { mesh, cloth, level } of this.sails) {
+    // A ship just built has had her yards trimmed already.
+    this.turnYards(first ? 1 : dt, east, north);
+    this.ropes?.update(dt);
+    for (const { mesh, cloth, level, yard } of this.sails) {
       const set = isSet(level, order);
       if (first) cloth.out = set ? 1 : 0;
       cloth.step(dt, set, rolling);
-      const m = mesh.matrixWorld.elements;
+      // The wind is taken along the mast's axes, not the turned yard's (0x100114e0).
+      const m = (yard ? yard.node.parent! : mesh).matrixWorld.elements;
       const pos = mesh.geometry.getAttribute("position") as THREE.BufferAttribute;
       cloth.shape(pos.array as Float32Array, {
         x: m[0] * east + m[2] * north,

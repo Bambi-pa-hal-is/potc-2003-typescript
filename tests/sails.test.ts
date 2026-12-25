@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isSet, POINTS, ROWS, SailCloth, sailKind, sailLevel } from "../src/engine/sails";
+import { isSet, POINTS, ROWS, SailCloth, sailKind, sailLevel, turnLimits, turnYard } from "../src/engine/sails";
 
 type V3 = [number, number, number];
 const half = () => 0.5;
@@ -73,5 +73,43 @@ describe("SAILONE", () => {
     expect(sailLevel("rey_b2", "mast2")).toBe(1);
     expect([isSet(1, 0), isSet(1, 0.5), isSet(2, 0.5), isSet(2, 1)]).toEqual([false, true, false, true]);
     expect([sailKind("sailt1"), sailKind("saild_2"), sailKind("sailf1"), sailKind("sail")]).toEqual(["triangle", "square", "gaff", null]);
+  });
+});
+
+describe("the yards", () => {
+  const free = { plus: 0.6, minus: 0.6 };
+
+  it("turn towards square with the wind at two radians a second, 0.6 at most", () => {
+    expect(turnYard(0, 1, free, 0.05)).toBeCloseTo(-0.1);
+    expect(turnYard(0, -1, free, 0.05)).toBeCloseTo(0.1);
+    let angle = 0;
+    for (let t = 0; t < 1; t += 0.05) angle = turnYard(angle, 1, free, 0.05);
+    expect(angle).toBeCloseTo(-0.6);
+    expect(turnYard(angle, 1, free, 0.05)).toBe(angle);
+    expect(turnYard(0, 0.5, { plus: 0.6, minus: 0.2 }, 1)).toBeCloseTo(-0.1);
+  });
+
+  it("stop short of their own sheet", () => {
+    // The sheet runs aft and out from the mast to 8, -8; the yard's end is at 5 out.
+    const { plus, minus } = turnLimits([5, 0, 0], [8, -8, -8], 1.5);
+    // Turned towards the sheet, the end is 5 sin(45 degrees - angle) from its line.
+    expect(minus).toBeLessThan(Math.PI / 4 - Math.asin(1.5 / 5) + 0.0001);
+    expect(minus).toBeGreaterThan(Math.PI / 4 - Math.asin(1.5 / 5) - 0.011);
+    expect(plus).toBe(0.6);
+  });
+
+  it("leave a sail's foot between the head above it and the far end of its sheet", () => {
+    const corners = square.map((c) => [...c] as V3);
+    const cloth = new SailCloth("square", corners, true, half);
+    const sheet = cloth.sheet([-6, 0, 0], [-6, -10, 0])!;
+    expect(sheet.corner).toBe(3);
+    const at = cloth.trim(sheet, [-6, -10, 4]);
+    const k = Math.hypot(1, 10) / (Math.hypot(1, 10) + 10);
+    expect(at[0]).toBeCloseTo(-5 - k);
+    expect(at[1]).toBe(0);
+    expect(at[2]).toBeCloseTo(4 * k);
+    cloth.out = 1;
+    near(shape(cloth), POINTS - 1, corners[3]);
+    expect(cloth.sheet([-5, 10, 0], [0, 0, 0])).toBeNull();
   });
 });

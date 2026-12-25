@@ -183,6 +183,8 @@ export class XInterface {
   private helpOverride = "";
   /** quests_texts.txt. */
   questTexts = new Map<string, QuestText>();
+  /** The pictures of saved games, by the name of the save, as data URLs. */
+  readonly photos = new Map<string, string>();
   /** What QUESTTITLE lists, and the row picked. */
   questTitles: { title: string; complete: boolean }[] = [];
   questRow = 0;

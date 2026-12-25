@@ -51,6 +51,7 @@ import { DialogSession, type DialogLine } from "./dialog";
 import { loadGrass } from "./grass";
 import { indoors, islandKey, landing, nearest, nextDoors, WORLD, type LandMapState, type MapDoor } from "./landmap";
 import { liveModels, loadLocationTable, type LocationDef, type ModelSetup, type ReloadLink } from "./locations";
+import { bearing, destination, isDestination, nextStep } from "./hints";
 import { currentObjective, type Objective } from "./objectives";
 import { isOnDuty, loadPeople, type PersonDef } from "./people";
 import { cameraReach, followRadius, emptyInput, Player, SCENE_WALK_SPEED, START_PITCH, zoomBy, ZOOM_MIN, type PlayerInput } from "./player";
@@ -61,12 +62,12 @@ import { SeaMirror } from "./reflection";
 import { Heavens, LAST_LAYER, REFLECTED_LAYER, skySettings } from "./sky";
 import { Wakes } from "./wake";
 import {  compositeFragment, quadVertex, skyFragment, skyVertex } from "./shaders";
-import type { Order, Stage } from "./actors";
+import { also, type Order, type Stage } from "./actors";
 import { bootStory, doorOpen, LOCATION_LOAD, LOCATION_UNLOAD, location as storyLocation } from "./story";
 import { Obj, toNumber, toText, type Value } from "../script/vm";
 import { gameFile, gameText } from "./vfs";
 import { approach } from "./approach";
-import { Fright, Habit, type Body } from "./habits";
+import { Fright, Habit, TICK, type Body } from "./habits";
 import { CITIZEN_PACE, WALK_SPEED, Walker, partBodies } from "./walker";
 import { interiorAmbient, parseWeather, shadowSunDirection, sunDirection, type Weather } from "./weather";
 import { WalkMesh, type Vec3 } from "./walkmesh";
@@ -151,6 +152,7 @@ const PERSONAL_SPACE = 0.9;
 const AUDIBLE_DISTANCE = 30;
 const GUN_RANGE = 30;
 const REGEN_PER_SECOND = 0.1; // LAI_DEFAULT_DLTHP
+const POISON_PER_SECOND = 2;
 /** A swing coming at them makes a parry this much likelier: NPCharacter looks at what its enemy is doing. */
 const PARRY_ALERT = 12;
 /** LAi_CharacterDead: the game ends this long after the player falls. */
@@ -356,6 +358,10 @@ const TIMID: Record<string, { come: number; leave: number }> = {
   poor: { come: 5, leave: 5 },
   stay: { come: 5, leave: 5 },
 };
+/** Drawn at 128 on a canvas of 720 by 540, and so at about twice that. */
+const PICTURE_SIZE = 256;
+/** How long the way to the objective stays on the screen. */
+const GUIDE_SECONDS = 30;
 /** Ship_CheckMainCharacter runs on SHIP_CHECK_RELOAD_ENABLE's second, not every frame. */
 const ABORDAGE_CHECK_SECONDS = 1;
 const MAX_DECKS = 6; // BRDLT_MAXCREW / 4
@@ -376,6 +382,8 @@ interface Person {
   afraid?: boolean;
   /** Seconds until a guard looks again for a nearer enemy than the one at hand (LAi_guardian's etime). */
   pickIn?: number;
+  /** Seconds until an officer thinks of their potions again. */
+  drinkIn?: number;
   /** How close a chasing fighter was last time she made headway, and for how long she has not. */
   chaseMark?: { distance: number; time: number };
   /** Seconds since they fell. */
@@ -851,7 +859,10 @@ export class Game {
   /** InitGame: the scripts' own characters, locations and quests, from the top. */
   private async bootScripts(armed = true): Promise<void> {
     const { session } = this;
-    await bootStory(session, this.shops?.ui ?? null, (vm) => installGroups(vm, this.groups, (sheet) => this.memberOf(sheet)));
+    await bootStory(session, this.shops?.ui ?? null, (vm) => {
+      installGroups(vm, this.groups, (sheet) => this.memberOf(sheet));
+      also(vm, "AddQuestRecord", (_, [quest, record]) => this.noteRecord(toText(quest), toText(record)));
+    });
     session.onReload = (location, group, locator) => (this.travel = { location, group, locator });
     session.stage = this.stage;
     session.onMain = () => {
@@ -1084,6 +1095,7 @@ export class Game {
       if (target.dead || Math.abs(person.pos.y - target.pos.y) > 1.8) return;
       if (!inAttackArc(person.pos.x, person.pos.z, person.yaw, target.pos.x, target.pos.z)) return;
       this.bladeImpact(target.fighter.blocking, target.pos, false);
+      if (!target.fighter.blocking && this.typeOf(person) === "monkey") this.monkeyStrike(target.sheet);
       this.hurt(target, bladeHit(person.fighter, target.fighter, target.fighter.blocking).killed, person);
       return;
     }
@@ -1092,6 +1104,7 @@ export class Game {
     if (!inAttackArc(person.pos.x, person.pos.z, person.yaw, pos.x, pos.z)) return;
     const blocked = this.fighter.blocking;
     this.bladeImpact(blocked, pos, false);
+    if (!blocked && this.typeOf(person) === "monkey") this.monkeyStrike(this.session.player);
     this.groups.attack(person, this.me);
     this.playerHit(blocked, bladeHit(person.fighter, this.fighter, blocked).killed);
   }
@@ -1303,9 +1316,9 @@ export class Game {
   }
 
   /** The officers beside the player's portrait (SetOfficersIndex: Fellows.Passengers.Officers.id1 to id3): face and health. */
-  private officersHud(): { portrait: string; health: number }[] {
+  private officersHud(): { portrait: string; health: number; poison: boolean }[] {
     const { player, characters } = this.session;
-    const out: { portrait: string; health: number }[] = [];
+    const out: { portrait: string; health: number; poison: boolean }[] = [];
     for (let i = 1; i <= 3; i++) {
       const index = toNumber(player.get(`Fellows.Passengers.Officers.id${i}`) ?? -1);
       const officer = index > 0 ? characters[index] : undefined;
@@ -1313,7 +1326,7 @@ export class Game {
       // LandInterface.c: only those who are in the place (IsEntity). Indoors they mostly wait outside.
       if (!this.people.some((p) => p.sheet === officer)) continue;
       const max = Number(officer.get("chr_ai.hp_max")) || 1;
-      out.push({ portrait: `interfaces\\portraits\\64\\face_${toNumber(officer.get("FaceId"))}.tga`, health: Math.max(0, Math.min(1, Number(officer.get("chr_ai.hp")) / max)) });
+      out.push({ portrait: `interfaces\\portraits\\64\\face_${toNumber(officer.get("FaceId"))}.tga`, health: Math.max(0, Math.min(1, Number(officer.get("chr_ai.hp")) / max)), poison: officer.has("chr_ai.poison") });
     }
     return out;
   }
@@ -1336,10 +1349,12 @@ export class Game {
         health: Math.max(0, status.hp / status.maxHp),
         gun: this.session.player.get("equip.gun") ? this.gunReady : -1,
         alarm: this.groups.alarmActive,
+        poison: this.session.player.has("chr_ai.poison"),
         action: this.helm || this.mapShip ? -1 : this.nearbyDoor || this.boarding?.canLeave ? ACTION_RELOAD : this.nearbyPerson ? ACTION_TALK : this.shutDoor ? ACTION_CLOSED : -1,
         seaAction: this.seaAction(),
         ...this.seaHud(),
         prompt: status.prompt ?? "",
+        guide: this.guideLine,
         message: status.message ?? "",
         log: this.log.view(),
         labels: this.mapLabels(),
@@ -2869,16 +2884,57 @@ export class Game {
     this.session.player.set("chr_ai.hp", this.fighter.hp).set("chr_ai.hp_max", this.fighter.maxHp);
   }
 
-  /** LAi_AllCharactersUpdate's bottle: a potion heals at hp_dlt_bottle a second, 5 unless the sheet says, until it is drunk. */
-  private drinkBottle(dt: number): number {
-    const { player } = this.session;
-    const bottle = Number(player.get("chr_ai.hp_bottle"));
-    if (!(bottle > 0)) return 0;
-    const rate = player.has("chr_ai.hp_dlt_bottle") ? Number(player.get("chr_ai.hp_dlt_bottle")) : 5; // LAI_DEFAULT_DLTBLTHP
-    const sip = Math.min(bottle, rate * dt);
-    if (bottle - sip > 0) player.set("chr_ai.hp_bottle", bottle - sip);
-    else player.path("chr_ai", false)?.children.delete("hp_bottle");
-    return sip;
+  /**
+   * LAi_AllCharactersUpdate, over the hit points everyone gets back: a potion heals at hp_dlt_bottle a second, 5 unless
+   * the sheet says, until it is drunk, and poison takes 2 a second until it wears off. Talk stops the original's clock.
+   */
+  private physic(sheet: Obj, dt: number): number {
+    if (this.status.dialog) return 0;
+    let change = 0;
+    const bottle = Number(sheet.get("chr_ai.hp_bottle"));
+    if (bottle > 0) {
+      const rate = sheet.has("chr_ai.hp_dlt_bottle") ? Number(sheet.get("chr_ai.hp_dlt_bottle")) : 5; // LAI_DEFAULT_DLTBLTHP
+      const sip = Math.min(bottle, rate * dt);
+      if (bottle - sip > 0) sheet.set("chr_ai.hp_bottle", bottle - sip);
+      else sheet.path("chr_ai", false)?.children.delete("hp_bottle");
+      change += sip;
+    }
+    if (sheet.has("chr_ai.poison")) {
+      const left = Number(sheet.get("chr_ai.poison")) - dt;
+      if (left > 0) {
+        sheet.set("chr_ai.poison", left);
+        change -= POISON_PER_SECOND * dt;
+      } else sheet.path("chr_ai", false)?.children.delete("poison");
+    }
+    return change;
+  }
+
+  /** LAi_type_monkey_Attack: one blow in ten poisons, and one on another lasts longer. */
+  private monkeyStrike(sheet: Obj | null): void {
+    if (!sheet || this.habitRoll(1000) >= 100) return;
+    const poison = sheet.has("chr_ai.poison") ? Math.max(1, Number(sheet.get("chr_ai.poison"))) : 0;
+    sheet.set("chr_ai.poison", poison + 30 + this.habitRoll(20));
+    this.showMessage("You've been poisoned");
+  }
+
+  /** LAi_type_officer_CharacterUpdate: an officer's own potions and antidotes, when they have any and are hurt enough. */
+  private officerDrinks(person: Person): void {
+    const { sheet, fighter } = person;
+    const { vm } = this.session;
+    if (!sheet || fighter.hp <= 0) return;
+    const has = (item: string) => toNumber(vm.call("GetCharacterItem", [sheet, item])) > 0;
+    const use = (item: string) => void (item && vm.call("DoCharacterUsedItem", [sheet, item]));
+    const share = fighter.hp / fighter.maxHp;
+    if (sheet.has("chr_ai.poison") && share < 0.8) {
+      if (share < 0.6 && has("potion4")) use("potion4");
+      else if (has("potion3")) use("potion3");
+    }
+    const missing = fighter.maxHp - fighter.hp;
+    const heal = () => use(toText(vm.call("FindHealthForCharacter", [sheet, missing])));
+    const drinking = () => Number(sheet.get("chr_ai.hp_bottle")) > 0;
+    if (!drinking() && share < 0.4) heal();
+    if (!person.hostile || drinking() || this.habitRoll(100) >= 50 + 49 * fightLevel(fighter)) return;
+    if (share < 0.5 || toNumber(vm.call("MinHealthPotionForCharacter", [sheet])) <= missing) heal();
   }
 
   /** BI_LaunchCommand. */
@@ -5501,7 +5557,8 @@ export class Game {
   private syncHp(sheet: Obj, fighter: Fighter, last: number): number {
     const script = Number(sheet.get("chr_ai.hp"));
     // A body freshly in the world is alive, whatever a death left on its sheet.
-    if (sheet.get("chr_ai.hp") !== "" && script !== last && !(Number.isNaN(last) && script <= 0)) {
+    // Scripts also write back what they read, rounded: that is no change, and must not undo a blow of this frame.
+    if (sheet.get("chr_ai.hp") !== "" && !(Math.abs(script - last) < 1e-4) && !(Number.isNaN(last) && script <= 0)) {
       fighter.hp = script;
       const max = Number(sheet.get("chr_ai.hp_max"));
       if (max > 0) fighter.maxHp = max;
@@ -5620,6 +5677,21 @@ export class Game {
     else await this.loadGame(request.name);
   }
 
+  /** The scrshoter of interface.c: the screen as it is when the menu comes up, without the interface, for a save's picture. */
+  takePicture(): void {
+    this.picture = undefined;
+    if (!this.canSave) return;
+    this.draw(); // what was drawn is gone from the canvas once the browser has shown it
+    const small = document.createElement("canvas");
+    small.width = small.height = PICTURE_SIZE;
+    const context = small.getContext("2d");
+    if (!context) return;
+    context.imageSmoothingQuality = "high";
+    context.drawImage(this.renderer.domElement, 0, 0, PICTURE_SIZE, PICTURE_SIZE);
+    this.picture = small.toDataURL("image/jpeg", 0.85);
+  }
+  private picture: string | undefined;
+
   private async saveGame(name: string, describe: string): Promise<void> {
     const { shops, location, player } = this;
     if (!shops?.store || !location) return;
@@ -5661,7 +5733,7 @@ export class Game {
       mapSeen: shops.mapSeen,
     };
     const data = JSON.stringify(saved);
-    await shops.store.write({ name, describe, time: new Date().toLocaleString(), size: data.length }, data);
+    await shops.store.write({ name, describe, time: new Date().toLocaleString(), size: data.length, picture: this.picture }, data);
     this.showMessage("Game saved.");
   }
 
@@ -5812,7 +5884,10 @@ export class Game {
     const clip = this.character?.animator.actionName;
     f.blocking = clip === "block" || clip === "block_hit";
     this.gunReady = Math.min(1, this.gunReady + dt / gunReloadSeconds(f));
-    if (f.hp > 0) f.hp = Math.min(f.maxHp, f.hp + REGEN_PER_SECOND * dt + this.drinkBottle(dt));
+    if (f.hp > 0) {
+      f.hp = Math.min(f.maxHp, f.hp + REGEN_PER_SECOND * dt + this.physic(this.session.player, dt));
+      if (f.hp <= 0) this.playerHit(false, true); // of poison
+    }
     this.status.hp = f.hp;
     this.status.maxHp = f.maxHp;
     if (this.respawn > 0) {
@@ -6955,6 +7030,67 @@ export class Game {
     });
   }
 
+  /** The patch's QH_OnRecord: the entry just written in the logbook is what there is to do now. */
+  private noteRecord(quest: string, record: string): void {
+    this.session.player.set("qh.quest", quest).set("qh.text", record);
+    if (!this.loading) this.showObjective();
+  }
+
+  /** The newest logbook entry, while its quest is open. */
+  private hint(): { title: string; step: string; to: string } | null {
+    const { player } = this.session;
+    const quest = String(player.get("qh.quest") ?? "");
+    const entry = this.shops?.ui.questTexts.get(quest.toLowerCase());
+    const info = player.path(`QuestInfo.${quest}`, false);
+    if (!quest || !entry || !info || info.has("Complete")) return null;
+    const text = entry.texts.get(String(player.get("qh.text"))) ?? "";
+    return { title: entry.title, step: nextStep(text), to: destination(entry.title, text, (id) => this.table.get(id.toLowerCase())?.id) };
+  }
+
+  /** J: what the newest logbook entry asks for, and the way there. Without one, the main story's next step (the map's). */
+  showObjective(): void {
+    if (!this.location && !this.helm && !this.mapShip) return;
+    const hint = this.hint();
+    const story = this.objective();
+    if (hint) {
+      this.log.add(`Objective: ${hint.title}`);
+      if (hint.step && hint.step !== hint.title) this.log.add(hint.step);
+    } else this.log.add(`Objective: ${story.text}`);
+    this.guide = { to: hint?.to || (hint ? "" : story.to), left: GUIDE_SECONDS, clock: 0 };
+    this.guideLine = "";
+  }
+
+  private guide: { to: string; left: number; clock: number } | null = null;
+  private guideLine = "";
+
+  /** QH_Tick: the next door on the way there, how far it is and which way, twice a second. The patch shows it for good. */
+  private updateGuide(dt: number): void {
+    const { guide, location } = this;
+    if (!guide) return;
+    guide.left -= dt;
+    if (guide.left <= 0) {
+      this.guide = null;
+      this.guideLine = "";
+      return;
+    }
+    guide.clock -= dt;
+    if (guide.clock > 0) return;
+    guide.clock = 0.5;
+    this.guideLine = "";
+    if (!guide.to || !location || !this.onFoot || this.status.dialog || isDestination(guide.to, location.id)) return;
+    const doorsOf = (id: string) => this.mapDoors(id);
+    const to = guide.to.startsWith("*") ? nearest(doorsOf, location.id, (id) => (isDestination(guide.to, id) ? id : null)) : guide.to;
+    const { pos, viewYaw } = this.player;
+    const doors = (to ? nextDoors(doorsOf, location.id, to) : []).flatMap((door) => {
+      const spot = this.findLocator("reload", door.name)?.matrix;
+      if (!spot) return [];
+      const [dx, dz] = [spot[12] - pos.x, spot[14] - pos.z];
+      return [{ door, dx, dz, away: Math.hypot(dx, dz) }];
+    });
+    const next = doors.sort((a, b) => a.away - b.away)[0];
+    if (next) this.guideLine = `To ${next.door.label}: ${next.away < 2 ? "here" : `${Math.round(next.away)} m ${bearing(next.dx, next.dz, viewYaw)}`}`;
+  }
+
   /** The map one step out from a map: a room's street, a street's island, the world. Null, there is none. */
   mapParent(id: string): string | null {
     if (id === WORLD) return null;
@@ -7373,7 +7509,12 @@ export class Game {
       const { walker, character } = person;
       const distance = Math.hypot(person.pos.x - pos.x, person.pos.z - pos.z);
       if (!person.dead) {
-        person.fighter.hp = Math.min(person.fighter.maxHp, person.fighter.hp + REGEN_PER_SECOND * dt);
+        const { fighter, sheet } = person;
+        fighter.hp = Math.min(fighter.maxHp, fighter.hp + REGEN_PER_SECOND * dt + (sheet ? this.physic(sheet, dt) : 0));
+        if (sheet && (person.drinkIn = (person.drinkIn ?? 0) - dt) <= 0) {
+          person.drinkIn = TICK;
+          if (this.isOfficer(person)) this.officerDrinks(person);
+        }
       }
       const order = person.sheet ? this.orders.get(person.sheet) : undefined;
       if (order?.kind === "attack" && !person.dead) {
@@ -7685,6 +7826,7 @@ export class Game {
       if (this.messageTimer <= 0) this.status.message = null;
     }
     this.log.update(dt);
+    this.updateGuide(dt);
     this.draw();
   }
 

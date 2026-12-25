@@ -15,7 +15,7 @@ Brought up to date on 2026-12-25. Details are in the sections below.
 5. **Weather**: in (see "The sky, the sun and the sea's mirror" below).
 6. **Story scenes**: in (`npm run test:scene`). While a scene runs (`questmovieprocess`), doors stay shut and the game cannot be saved; a shut door shows the closed icon and knocks. The artefact's plasma is in (`plasma.ts`). The black bars are never shown in the shipped game: every live `StartQuestMovie` passes false for the lock, and the only call that passes true sits in `ExecuteAfterDialogTask`, whose body is commented out.
 7. **People on land: in.** The alarm for each pair of groups (`groups.ts`), and what people do by their `LAi` type (`habits.ts`; `npm run test:habits`). See "The groups and their alarm" and "What people do all day" below.
-8. **Interface**: pictures in the save list, and the patch's quest guidance.
+8. **Interface: in.** A save keeps a picture of the screen as the menu came up, and the save list shows it; older saves show the disk. `J` says what the newest logbook entry asks for, and for half a minute the foot of the screen names the next door on the way, how far it is and which way (`hints.ts`). The patch wrote a table of all entries beforehand and never took the line away; the port reads the game's own text as it goes. Checked by `npm run test:physic`.
 9. **Needs a person to judge**: how hard land fights are, how often raiders come, how dark mornings are, chests in forts, the rivers.
 10. **Multiplayer**: long term, once the rest is in.
 
@@ -31,6 +31,7 @@ From `PROGRAM/Loc_ai/types` and `templates`, asked twice a second as `Location.d
 - Patrols walk to any goto point. One time in five, less with Sneak, a patrol stops the player for a word, once in a game for each of them.
 - A citizen without a blade walks or runs off from an enemy, flees straight away when it is close, and cowers now and then with a wall behind (`Fright`). Shopkeepers stay where they are and shake.
 - The dead fall by what they were at: fighting, standing, sitting, cowering or on the ground.
+- Poison: a monkey's blow poisons one time in ten, for 30 to 50 seconds at 2 hit points a second, and the portrait blinks green (`LAi_monkey.c`, `LAi_AllCharactersUpdate`, battle_interface.dll 0x1000b8b7). Officers drink their own potions and antidotes when hurt (`LAi_officer.c`). The port had none of this.
 - A weapon held for five minutes with nothing done is put away.
 - Slips of the original that are kept: `LAi_SetPriestType` makes a governor of a priest, so no priest tells beads or fears anyone. No script sets the map and window `LAi_huberstay` would walk to. A waitress who means to stand aside asks for `stay1` among the tables, where there is none, and stays at the bar until someone talks to her.
 
@@ -68,7 +69,7 @@ Checked against the shipped DLLs (REA/Ghidra), `PROGRAM` scripts and the port: a
 - **The bow's spray: in** (`BowSpray` in `seafoam.ts`; `npm run test:sea-effects`), from `seafoam.dll` 0x10002680 and `RESOURCE/INI/particles.ini`: a puff either side of the stem all the time, further ahead the faster she goes, and in a storm a burst of drops with the `ship_bow` sound whenever the water climbs the stem faster than half a metre a second. The original keeps one last waterline for all ships together, which can only be a slip; the port keeps one for each.
 - **Yards that turn, ropes that sway: in** (`sails.ts`, `rigging.ts`, `ship.ts`; `npm run test:sails`), from `rigging.dll`. Every `rey_` yard turns with the wind across her at two radians a second, 0.6 radians at most (0x1000f1e0), or as far as leaves its end clear of its own sheet (0x100124c0): under 0.2 on one side for a few yards of the largest ships. A sail's loose corner lies between the head above it and the far end of its sheet (0x1000f7a4), so big sails draw in at the foot. Ropes sag 3 to 17 cm, swing from side to side (0x10013960), and follow the yards. Ropes only tear when a mast falls, which never happens in the shipped game. The real game's picture of the lugger off Oxbay shows the same edge-on yards and curled sails. Inferred: the leech's direction for a triangular sail's sheet is taken as straight.
 - **Weather: in** (`sky.ts`, `wake.ts`, `reflection.ts`; `npm run test:weather`), from `WEATHER.dll` and `SEA.dll`. See "The sky, the sun and the sea's mirror" under section 8.
-- Interface: save screenshots, quest guidance (`gen_hints`).
+- Interface: save pictures and quest guidance, in.
 
 **Not in the shipped game, do not build:** tornadoes, the black bars of quest movies (`WideScreen`), the map's event window, falling masts, `CameraDialog` (no script uses it), `Teleport` (debug), `Lighter` (a baking tool), rain splashes (no code for them), `WaterFlare` (never created), the glow's `Overflow` (off in every weather), `SunRoad.Special` (in no weather).
 
@@ -338,8 +339,8 @@ through a script call rather than the items screen. Both still want trying by ha
 - **Screens not reachable**: `transfer_characters` needs companions. `helpscreen` and its `HELPCHOOSER` are not reachable on PC: the `Help` key is commented out in `init_pc.c`. `option_screen` and `option_sl` are not wanted. `selectCharacter` is not shown either: `ISTART_SelCharacter` skips it and picks Blaze. `ransack_join`, `ransack_crew`, `ransack_captain`, `endgame` and `playgame` are not reached in the shipped game either: nothing but dead code calls them, so they stay out.
 - **Grids in `TradeBook`** and the other lists the patch leaves alone stay as they are.
 - **Battle interface** (`battle_interface.dll`: 70 names, 34 used): the command menu is in; SailTo to locators and forts, and companions' orders, wait on companions. The spyglass is done; `ships_list` and `island_descr` are engine helpers the port covers in its own way.
-- **Save and load**: screenshots (`scrshoter`), and everything above once it holds state.
-- **The patch's other features**: quest guidance (`tools/gen_hints.py`), `J` for the objective, the tutorial skip.
+- **Save and load**: in, with pictures (`Game.takePicture`), 256 pixels square and about 20 to 40 kB each.
+- **The patch's other features**: quest guidance and `J`, in (`hints.ts`). Not in: the tutorial skip.
 - **Teleport** (`TMPTELEPORT`) is a debug tool: leave it.
 
 ## 8. World and weather

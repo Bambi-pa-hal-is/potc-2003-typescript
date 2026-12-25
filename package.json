@@ -53,6 +53,7 @@
     "sbs:visual": "tsx tools/sidebyside.ts --visual",
     "sbs": "tsx tools/sidebyside.ts",
     "test:habits": "tsx tools/habits-test.ts shots",
+    "test:physic": "tsx tools/physic-test.ts shots",
     "test:ai": "tsx tools/ai-test.ts",
     "watch:ai": "tsx tools/ai-test.ts --follow auto"
   },

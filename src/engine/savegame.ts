@@ -133,6 +133,8 @@ export interface SaveEntry {
   describe: string;
   time: string;
   size: number;
+  /** What was on the screen, as a data URL. Saves from before pictures have none, and show the disk. */
+  picture?: string;
 }
 
 export interface SaveStore {

@@ -54,6 +54,7 @@ const steps: Step[] = [
   { name: "Side quests, step by step", command: "npx tsx tools/side-quests-test.ts --show", browser: true },
   { name: "Side quests, played", command: "npx tsx tools/side-quest-play-test.ts --show", browser: true },
   { name: "What people do all day", command: "npx tsx tools/habits-test.ts shots", browser: true },
+  { name: "Poison, the way on J, and pictures of saves", command: "npx tsx tools/physic-test.ts shots", browser: true },
   { name: "Massoni", command: "npx tsx tools/massoni-test.ts --show", browser: true },
   { name: "The main quest walk", command: "npx tsx tools/walkthrough-test.ts shots --show", browser: true },
 ];

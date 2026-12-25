@@ -82,7 +82,7 @@ export interface Stage {
 const NO_TIMEOUT = 60;
 
 /** Adds to a script function: the script still runs, and then this does. */
-function also(vm: Vm, name: string, hook: Native): void {
+export function also(vm: Vm, name: string, hook: Native): void {
   const key = name.toLowerCase();
   const script = vm.functions.get(key);
   if (!script) return;

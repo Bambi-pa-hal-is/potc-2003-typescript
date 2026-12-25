@@ -418,13 +418,15 @@ export class Shops {
     this.backToMenu = false;
     await this.session.loadScript("INTERFACE/save_load.c", true);
     vm.entry("InitInterface_B", ["save_load.ini", isSave ? 1 : 0]);
-    // The screenshot read would fill these in. Without one, the entry shows the disk.
+    // The screenshot read fills these in. An entry without one shows the disk.
+    this.ui.photos.clear();
     const list = this.ui.root.path("saveslist", true)!;
     for (const pic of list.children.values()) {
       const entry = this.saves.find((s) => s.name === pic.get("descr"));
       if (!entry) continue;
       pic.set("savestr", entry.describe);
       pic.set("img1", "");
+      if (entry.picture) this.ui.photos.set(entry.name, entry.picture);
     }
   }
 

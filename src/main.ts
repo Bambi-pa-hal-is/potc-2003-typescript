@@ -95,6 +95,7 @@ async function main(): Promise<void> {
   const openMenu = () => {
     if (!game.shops || inMenu || screen?.open) return;
     inMenu = true;
+    if (started) game.takePicture();
     void game.shops.openMenu(started, started && game.canSave).catch(showError);
   };
 
@@ -387,6 +388,9 @@ async function main(): Promise<void> {
         break;
       case "Tab":
         game.toggleCamera();
+        break;
+      case "KeyJ":
+        game.showObjective();
         break;
       case "KeyM":
         if (!game.onFoot) void game.openWorldMap().catch(showError);

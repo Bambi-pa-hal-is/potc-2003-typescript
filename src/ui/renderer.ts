@@ -150,7 +150,11 @@ export interface DialogView {
 export interface HudView {
   portrait: string;
   /** The player's officers, beside the player's own portrait: a face and how much health is left. */
-  officers?: { portrait: string; health: number }[];
+  officers?: { portrait: string; health: number; poison?: boolean }[];
+  /** The way to the objective, at the foot of the screen. */
+  guide?: string;
+  /** Poisoned: the portrait blinks green. */
+  poison?: boolean;
   /** MessageIcons.tga: 0 level up, 1 logbook (the feather), 2 item. */
   icons?: number[];
   /** 0..1 */
@@ -425,6 +429,26 @@ export class UiRenderer<T = unknown> {
     return null;
   }
 
+  /** A picture the port took itself. */
+  private photo(url: string): T | null {
+    if (this.textures.has(url)) return this.textures.get(url)!;
+    this.textures.set(url, null);
+    this.loading.push(
+      (async () => {
+        const image = new Image();
+        image.src = url;
+        await image.decode();
+        const canvas = document.createElement("canvas");
+        [canvas.width, canvas.height] = [image.width, image.height];
+        const context = canvas.getContext("2d")!;
+        context.drawImage(image, 0, 0);
+        const { data } = context.getImageData(0, 0, canvas.width, canvas.height);
+        this.textures.set(url, this.device.upload(canvas.width, canvas.height, new Uint8Array(data.buffer)));
+      })().catch(() => console.warn("a save's picture could not be read")),
+    );
+    return null;
+  }
+
   /** Four corners in the order top-left, bottom-left, top-right, bottom-right. */
   private corners(texture: T, rect: Rect, uv: number[], colors: number[][], gain: number): void {
     const { scale, originX, originY } = this;
@@ -614,6 +638,13 @@ export class UiRenderer<T = unknown> {
       const rect: Rect = [x, t, x + w, t + h];
       for (let layer = 1; layer <= layers; layer++) {
         const image = pic.get(`img${layer}`);
+        const taken = !image && layer === 1 ? ui.photos.get(pic.get("descr")) : undefined;
+        const photo = taken && this.photo(taken);
+        if (photo) {
+          const color = argb(n.value("dwnormalcolorargb1"));
+          this.corners(photo, rect, [0, 0, 0, 1, 1, 0, 1, 1], [color, color, color, color], 2);
+          continue;
+        }
         if (!image) {
           // BadPicture1: a save with no screenshot shows the disk.
           const bad = layer === 1 ? list.get("BadPicture1") : "";
@@ -1303,6 +1334,7 @@ export class UiRenderer<T = unknown> {
     const below = hud.log?.length ? 16 + Math.max(...hud.log.map((l) => l.y)) + 28 : 56;
     if (hud.prompt) this.text("interface_normal", hud.prompt, 88 * sx, Math.max(56, below) * sy, [255, 255, 200, 100], 0, fontScale);
 
+    if (hud.guide) this.text("interface_normal", hud.guide, w / 2, h - 34 * sy, [255, 255, 200, 100], 2, fontScale);
     this.drawMapLabels(hud.labels, w, h, fontScale);
 
     const left = 16 * sx;
@@ -1331,6 +1363,8 @@ export class UiRenderer<T = unknown> {
     // AlarmColorLight and AlarmColorDark, blinking while the player is wanted.
     const beat = 0.5 + 0.5 * Math.sin(this.time * Math.PI);
     const tint = hud.alarm ? [255, 128 + 20 * beat, 128 - 90 * beat, 128 - 90 * beat] : neutral;
+    // PoisonColorLight and PoisonColorDark, in the same beat and over the alarm's (battle_interface.dll 0x1000b8b7).
+    const green = [255, 38 + 90 * beat, 148 - 20 * beat, 38 + 90 * beat];
     // LandInterface.c places a 16px state strip above each portrait, with a 4px gap.
     const width = size * sx;
     const portrait = (x: number, face: string, health: number, charge: number, color: number[]) => {
@@ -1348,8 +1382,8 @@ export class UiRenderer<T = unknown> {
         this.sprite("battle_interface\\officerstate.tga", { rect: [x, y, x + width * share, bottom], uv: [0, v, share, v + 0.25], color: neutral });
       }
     };
-    portrait(left, hud.portrait, hud.health, hud.gun >= 0 ? Math.min(1, hud.gun) : 1, tint);
-    hud.officers?.forEach((officer, i) => portrait(left + (i + 1) * (size + 8) * sx, officer.portrait, officer.health, 1, neutral));
+    portrait(left, hud.portrait, hud.health, hud.gun >= 0 ? Math.min(1, hud.gun) : 1, hud.poison ? green : tint);
+    hud.officers?.forEach((officer, i) => portrait(left + (i + 1) * (size + 8) * sx, officer.portrait, officer.health, 1, officer.poison ? green : neutral));
     // BLI's MessageIcons: stacked over the portrait, blinking between argbLowBlind and argbHighBlind.
     const blink = 98 + 30 * Math.sin((this.time * Math.PI * 2) / 1.5);
     hud.icons?.forEach((pic, i) => {

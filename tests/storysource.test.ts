@@ -73,4 +73,35 @@ describe.runIf(existsSync(GAME))("the story of two running games", () => {
     expect(most).toBeLessThan(100_000);
     expect(there.flush() || here.flush()).toBe(false);
   }, 60000);
+
+  it("leaves each player's own sheet alone while one of them is Danielle", async () => {
+    const [a, b] = await Promise.all([game(), game()]);
+    const over: Patch[] = [];
+    const [here, there] = [new StorySync(a.source, (p) => over.push(p)), new StorySync(b.source, () => {})];
+    const send = () => { for (const p of over.splice(0)) (here.acknowledged(), there.receive(p)); };
+    a.session.player.set("Money", 111);
+    b.session.player.set("Money", 5432).set("Items.blade1", 1);
+    here.open();
+    send();
+    const quests = b.session.player.path("quest")!.children.size;
+    const blaze = a.session.mainIndex;
+    for (const who of [a.session.indexOf("Danielle"), blaze]) {
+      a.session.setMain(who);
+      here.flush();
+      send();
+      const mine = b.session.player;
+      expect([mine.get("id"), mine.get("Money"), mine.get("Items.blade1")]).toEqual(["Blaze", "5432", "1"]);
+      expect(mine.path("quest")!.children.size).toBe(quests);
+      expect(b.session.characterAt(b.session.indexOf("Danielle")).get("id").toLowerCase()).toBe("danielle");
+    }
+  }, 60000);
+
+  it("keeps a player's own way to a scene to themselves, and Muelle's officers for all", async () => {
+    const { session, source } = await game();
+    session.vm.globals.set("squestnameafterreload", "somewhere");
+    session.player.set("Temp.Officer.idx1", 7).set("Temp.Companion.idx1", 8);
+    const story = source.read();
+    expect([...story.keys()].filter((k) => /squestnameafterreload|companion/i.test(k) && k.startsWith("f:") || /player\.temp\.companion/i.test(k))).toEqual([]);
+    expect([...story].find(([k]) => /player\.temp\.officer\.idx1/i.test(k))?.[1]).toBe("7");
+  }, 60000);
 });

@@ -1,12 +1,21 @@
 import type { DialogSession } from "../engine/dialog";
 import type { CharacterGroups } from "../engine/groups";
-import { QUEST_FLAGS, QUEST_TABLES } from "../engine/savegame";
+import { QUEST_FLAGS as SAVED_FLAGS, QUEST_TABLES } from "../engine/savegame";
 import { Obj, toNumber, type Value } from "../script/vm";
+import { questItems } from "./captain";
 import type { StoryMap } from "./protocol";
 import type { StorySource } from "./storysync";
 
 /** What of a player's own sheet is the story's: the rest, money and skills and ship, is each player's own. */
 const PLAYER = ["quest", "questinfo", "qh"];
+/** And, deeper down, whom the story has made its officers in Muelle's tavern: it goes on with whoever talks to them. */
+const PLAYER_DEEP = ["Temp.Officer"];
+/**
+ * What of the flags is about one player's own way there, and not the story's: the quest at the end of their reload, which
+ * would keep the others from any of their own (DoQuestReloadToLocation), and the menu after their film.
+ */
+const OWN_FLAGS = new Set(["squestnameafterreload", "bmainmenulaunchaftervideo"]);
+const QUEST_FLAGS = SAVED_FLAGS.filter((f) => !OWN_FLAGS.has(f));
 /** What a character's sheet holds that is no story: clips, skills, what a fight or a template is counting. */
 const NOT_OF_CHARACTERS = new Set(["actions", "skill", "experience", "quests", "seaai", "perks", "activity_begin", "activity_end", "tmpperks", "act", "luck"]);
 const OF_SHIPS = new Set(["type", "name", "cannons"]);
@@ -22,6 +31,12 @@ export function storySource(session: DialogSession, groups?: CharacterGroups<obj
   const { vm } = session;
   /** Beyond these are the nameless ones each place and sea makes up for itself. */
   const known = Number(vm.defines.get("max_characters") ?? 850);
+  /**
+   * The sheet the story is on: Blaze's, also while a quest has someone else as this game's player (dagger_3: Danielle).
+   * Read off that player's, all the quests would be gone for the others, and Blaze's purse would be put on theirs.
+   */
+  const home = () => session.characters.find((c) => c?.get("id") === "Blaze") ?? session.player;
+  let things: Set<string> | null = null;
   const table = (name: string) => (vm.globals.get(name) as unknown as Obj[] | undefined) ?? [];
 
   const flatten = (o: Obj, path: string, out: Map<string, string>) => {
@@ -56,12 +71,12 @@ export function storySource(session: DialogSession, groups?: CharacterGroups<obj
     const dot = path.indexOf(".");
     const head = dot < 0 ? path : path.slice(0, dot);
     const rest = dot < 0 ? "" : path.slice(dot + 1);
-    if (head === "player") return [session.player, rest];
+    if (head === "player") return [home(), rest];
     const match = /^([cl])(\d+)$/.exec(head) ?? /^t:([^:]+):(\d+)$/.exec(head);
     if (!match) return null;
     const list = match[1] === "c" ? session.characters : match[1] === "l" ? table("locations") : match[0].startsWith("t:") ? tableRows(match[1]) : [];
     const o = list[Number(match[2])];
-    return o instanceof Obj ? [o, rest] : null;
+    return o instanceof Obj && o !== home() ? [o, rest] : null; // nobody writes on another player's own sheet
   };
 
   const tableRows = (name: string): Obj[] => {
@@ -92,12 +107,18 @@ export function storySource(session: DialogSession, groups?: CharacterGroups<obj
   return {
     read() {
       const out = new Map<string, string>();
-      const sheet = session.player;
-      // A quest can have someone else as the player for a while (Danielle): then the story is on their sheet.
+      const sheet = home();
       for (const key of PLAYER) {
         const child = sheet.children.get(key);
         if (child) flatten(child, `player.${sheet.names.get(key) ?? key}`, out);
       }
+      for (const key of PLAYER_DEEP) {
+        const child = sheet.path(key, false);
+        if (child) flatten(child, `player.${key}`, out);
+      }
+      // What a quest needs is everyone's, whoever picked it up: any of them can hand it in, and none can leave with it.
+      if (!things?.size) things = questItems(vm);
+      for (const [key, item] of sheet.children.get("items")?.children ?? []) if (things.has(key)) out.set(`player.Items.${key}`, item.value);
       const info = sheet.children.get("questinfo");
       if (info) out.set(ORDER, [...info.children.keys()].join("|"));
       session.characters.forEach((c, i) => {
@@ -142,7 +163,7 @@ export function storySource(session: DialogSession, groups?: CharacterGroups<obj
         }
       }
       const order = set[ORDER];
-      const info = session.player.children.get("questinfo");
+      const info = home().children.get("questinfo");
       if (order !== undefined && info) {
         const kids = new Map(info.children);
         info.children.clear();

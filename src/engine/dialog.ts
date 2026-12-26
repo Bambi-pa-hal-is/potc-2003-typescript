@@ -243,7 +243,24 @@ export class DialogSession {
    * runs. Camilo Machado's goodbye sets main_line after it, and that is the value that stays.
    */
   onEnd: () => void = () => {};
+  /** An answer that is not to be offered. */
+  withheld: (go: string) => boolean = () => false;
   private readonly everything = new Set<string>();
+  private readonly stories = new Map<string, string>();
+
+  /**
+   * Whether someone's dialog file has a part in the main quest, or in the very step of it that `line` (quest.main_line)
+   * names. No until the file has been looked at, which the first question sees to.
+   */
+  tellsStory(file: string, line = ""): boolean {
+    const key = file.toLowerCase();
+    if (file && !this.stories.has(key)) {
+      this.stories.set(key, "");
+      void this.read(`DIALOGS/${file}`).then((source) => this.stories.set(key, /main_line|\bStory_/i.test(source ?? "") ? source!.toLowerCase() : ""));
+    }
+    const source = this.stories.get(key) ?? "";
+    return !!source && (!line || source.includes(`"${line.toLowerCase()}"`));
+  }
 
   /** Loads another script into this VM. `fresh` replaces it, as LoadSegment does for each screen. */
   async loadScript(path: string, fresh = false): Promise<boolean> {
@@ -341,7 +358,7 @@ export class DialogSession {
     const links: DialogLine["links"] = [];
     const node = this.dialog.path("Links", false);
     for (const link of node?.children.values() ?? []) {
-      if (link.value) links.push({ text: lineBreaks(link.value), go: link.get("go") });
+      if (link.value && !this.withheld(link.get("go"))) links.push({ text: lineBreaks(link.value), go: link.get("go") });
     }
     const text = lineBreaks(this.dialog.get("Text"));
     if (!text || !links.length) {

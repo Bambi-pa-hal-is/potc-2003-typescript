@@ -11,6 +11,8 @@ export class Link {
   id = 0;
   lobby: { id: string; name: string } | null = null;
   lobbies: LobbyInfo[] = [];
+  /** Where the others at home open the game. */
+  addresses: string[] = [];
   /** The server's own rules, to begin a new lobby with. */
   usual: Rules = TOGETHER;
   rules: Rules = TOGETHER;
@@ -144,6 +146,7 @@ export class Link {
       case "lobbies":
         this.lobbies = m.lobbies;
         this.usual = m.rules;
+        this.addresses = m.addresses;
         break;
       case "joined":
         this.lobby = { id: m.lobby, name: m.name };

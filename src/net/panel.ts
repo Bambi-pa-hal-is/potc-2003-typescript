@@ -1,12 +1,15 @@
 import type { Game } from "../engine/game";
 import { bringCaptain, hasCaptain, keepCaptain } from "./captain";
 import { Link } from "./link";
+import { autosaves, checkpoints, goToStart, type Start } from "./starts";
 import { FIELDS, readRules, type Rules } from "./rules";
+import { COLOUR_CODES as DOTS } from "./protocol";
 import { Together } from "./together";
 
 const STYLE = `
 #together { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #000b; z-index: 5; font-size: 17px; }
 #together[hidden] { display: none; }
+#together:focus { outline: none; }
 #together .sheet { width: min(620px, 92vw); max-height: 88vh; overflow: auto; background: #101c33; border: 2px solid #a8803a; border-radius: 4px; padding: 20px 26px; box-sizing: border-box; }
 #together h1 { font-size: 26px; font-weight: normal; margin: 0 0 4px; color: #e9c46a; }
 #together h2 { font-size: 18px; font-weight: normal; margin: 18px 0 8px; color: #e9c46a; }
@@ -15,19 +18,18 @@ const STYLE = `
 #together button:hover:not(:disabled), #together button:focus-visible { background: #34508a; outline: none; }
 #together button:disabled { opacity: 0.45; cursor: default; }
 #together input[type=text], #together input[type=number] { font: inherit; color: #f2e6c9; background: #0a1222; border: 1px solid #56688f; border-radius: 3px; padding: 6px 9px; }
+#together select { font: inherit; color: #f2e6c9; background: #0a1222; border: 1px solid #56688f; border-radius: 3px; padding: 6px 9px; width: 300px; max-width: 55%; }
 #together input[type=number] { width: 74px; }
 #together input[type=checkbox] { width: 19px; height: 19px; accent-color: #a8803a; }
 #together .row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 7px 0; border-bottom: 1px solid #ffffff14; }
 #together .row small { display: block; color: #a99f88; font-size: 14px; }
+#together .choice { display: block; width: 100%; text-align: left; padding: 13px 18px !important; margin-top: 10px; }
+#together .choice small { display: block; color: #c9bfa5; font-size: 14px; margin-top: 3px; }
 #together .foot { display: flex; gap: 10px; margin-top: 18px; flex-wrap: wrap; }
 #together .dot { display: inline-block; width: 12px; height: 12px; border-radius: 50%; margin-right: 9px; }
-#together-heard { position: fixed; left: 50%; bottom: 7vh; transform: translateX(-50%); width: min(720px, 80vw); padding: 10px 18px; box-sizing: border-box; background: #0a1222c8; border-left: 3px solid #a8803a; color: #f2e6c9; font-size: 17px; line-height: 1.4; pointer-events: none; }
-#together-heard[hidden] { display: none; }
-#together-heard b { color: #e9c46a; font-weight: normal; }
 #together .word { color: #ffb397; min-height: 1.3em; margin-top: 10px; }
 `;
 
-const DOTS = { red: "#cd2d2d", blue: "#3255d7", green: "#32a54b", purple: "#913cc3" } as const;
 const NAME_KEY = "potc.player";
 const KEEP_MS = 10000;
 
@@ -38,12 +40,19 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, set: Partial<HTMLElem
   return node;
 }
 
-/** The lobbies: a list to join from, a form for the rules, and who is in. F3 brings it up, and Esc or Back puts it away. */
+/**
+ * New Game's choice between playing alone and together, and the lobbies: a list to join from, a form for the rules, and
+ * who is in. The main menu's New Game brings up the first, F3 the lobbies, and Esc or Back goes a step back.
+ */
 export class TogetherPanel {
   readonly link = new Link();
-  private readonly root = el("div", { id: "together", hidden: true });
-  private readonly heard = el("div", { id: "together-heard", hidden: true });
-  private view: "list" | "rules" | "lobby" = "list";
+  private readonly root = el("div", { id: "together", hidden: true, tabIndex: -1 });
+  private view: "new" | "list" | "rules" | "lobby" = "list";
+  /** Come here from New Game: a lobby opened now begins the story afresh, whatever is being played. */
+  private anew = false;
+  /** Where a new game can begin besides the beginning, and which of them it is to be. */
+  private starts: { saved: Start[]; steps: Start[] } = { saved: [], steps: [] };
+  private start = "";
   private draft: Rules | null = null;
   private lobbyName = "";
   private word = "";
@@ -53,13 +62,13 @@ export class TogetherPanel {
   constructor(
     private readonly game: Game,
     /** The page's own part of beginning to play: the menu and the overlay away, the mouse taken when this is put away. */
-    private readonly page: { release: () => void; resume: () => void; playing: () => boolean; begun: () => void },
+    private readonly page: { release: () => void; resume: () => void; playing: () => boolean; begun: () => void; alone: () => void; menu: () => void },
   ) {
     document.head.append(el("style", { textContent: STYLE }));
-    document.body.append(this.root, this.heard);
+    document.body.append(this.root);
     this.root.addEventListener("keydown", (e) => {
       e.stopPropagation(); // what is typed here is not for the game
-      if (e.code === "Escape" || e.code === "F3") this.hide();
+      if ((e.code === "Escape" || e.code === "F3") && !e.repeat) this.back();
     });
     document.addEventListener("visibilitychange", () => this.coop?.away(document.hidden));
     setInterval(() => this.keep(), KEEP_MS);
@@ -75,13 +84,23 @@ export class TogetherPanel {
     };
     this.link.onJoined = (m) => {
       if (m.host === this.link.id && !m.ready) return void this.begin(null);
-      if (m.ready) return void this.begin(m.story);
-      this.say("Waiting for the host's game...");
-      this.waiting = true;
+      const { story } = m;
+      let begun = m.ready;
+      // The host may still be loading, and the story goes on while this game does: nothing of it may be missed.
+      this.link.onStory = ({ set, del, whole }) => {
+        if (whole) for (const path of Object.keys(story)) delete story[path];
+        for (const path of del) delete story[path];
+        Object.assign(story, set);
+        if (whole && !begun) {
+          begun = true;
+          void this.begin(story);
+        }
+      };
+      if (begun) void this.begin(story);
+      else this.say("Waiting for the host's game...");
     };
   }
 
-  private waiting = false;
   /** Whether the captain kept from the last time comes along. */
   private bring = true;
 
@@ -89,18 +108,62 @@ export class TogetherPanel {
     return !this.root.hidden;
   }
 
-  async show(): Promise<void> {
+  /** New Game: alone, or with others? */
+  choose(): void {
+    this.anew = true;
+    this.view = "new";
+    this.word = "";
+    this.reveal();
+    this.draw();
+    this.root.querySelector<HTMLButtonElement>(".choice")?.focus();
+  }
+
+  private reveal(): void {
     this.root.hidden = false;
+    this.game.held = true;
     this.page.release();
+  }
+
+  private conceal(): void {
+    this.root.hidden = true;
+    this.game.held = false;
+  }
+
+  private alone(): void {
+    this.conceal();
+    this.anew = false;
+    this.page.alone();
+  }
+
+  /** A step back: from the rules to the list, from there to the choice if it came from New Game, and then to the menu. */
+  private back(): void {
+    if (this.busy) return;
+    if (this.link.lobby && !this.anew) return this.hide();
+    if (this.view === "rules") this.view = "list";
+    else if (this.view === "list" && this.anew) this.view = "new";
+    else if (this.view === "new") {
+      this.anew = false;
+      this.conceal();
+      return this.page.menu();
+    } else return this.hide();
+    this.say("");
+  }
+
+  async show(): Promise<void> {
+    this.reveal();
+    if (this.view === "new") this.view = "list";
+    if (this.anew && this.link.lobby) this.link.say({ t: "list" }); // told by itself only to those in no lobby
     this.draw();
     if (!this.link.open && !(await this.link.connect())) this.say("No lobby server here. Start one with: npm run together, and open the address it prints.");
     this.draw();
   }
 
   hide(): void {
-    if (this.busy || !this.page.playing()) return;
-    this.root.hidden = true;
-    this.page.resume();
+    if (this.busy) return;
+    this.conceal();
+    this.anew = false;
+    if (this.page.playing()) this.page.resume();
+    else this.page.menu();
   }
 
   private say(word: string): void {
@@ -113,10 +176,12 @@ export class TogetherPanel {
   }
 
   create(name: string, rules: Rules | null = null): void {
+    if (this.coop) this.leave(); // New Game from inside a lobby: the others go on without this player
     this.link.say({ t: "create", name, player: this.playerName, rules: rules ?? this.link.usual });
   }
 
   joinLobby(id: string): void {
+    if (this.coop) this.leave();
     this.link.say({ t: "join", lobby: id, player: this.playerName });
   }
 
@@ -127,16 +192,15 @@ export class TogetherPanel {
     this.say("Getting the game ready...");
     try {
       const { game, link } = this;
-      const fresh = !story && !this.page.playing();
-      if (story || fresh) await game.newGame(false);
-      if (fresh || (!story && game.location?.id === "Tutorial_Deck")) await game.skipTutorial();
+      const fresh = !story && (this.anew || !this.page.playing());
+      const start = fresh ? this.start : "";
+      if (start) await goToStart(game, start);
+      else if (story || fresh) await game.newGame(false);
+      if ((fresh && !start) || (!story && game.location?.id === "Tutorial_Deck")) await game.skipTutorial();
+      this.anew = false;
       this.page.begun();
       this.coop = new Together(game, link);
       this.coop.onQuit = () => this.left();
-      this.coop.onHeard = (speaker, text) => {
-        this.heard.hidden = !text;
-        this.heard.replaceChildren(el("b", { textContent: speaker ? `${speaker}: ` : "" }), text);
-      };
       if (story) {
         this.coop.adopt(story);
         game.coop = this.coop;
@@ -175,16 +239,36 @@ export class TogetherPanel {
   }
 
   private draw(): void {
-    if (this.waiting && this.link.lobby && Object.keys(this.link.owners).length) this.waiting = false;
     if (this.root.hidden) return;
     // Typing goes on where it was.
     const typed = document.activeElement instanceof HTMLInputElement && this.root.contains(document.activeElement) ? document.activeElement.name : "";
-    const sheet = this.link.lobby ? this.lobbySheet() : this.view === "rules" ? this.rulesSheet() : this.listSheet();
+    const sheet = this.view === "new" ? this.newSheet() : this.link.lobby && !(this.anew && this.coop) ? this.lobbySheet() : this.view === "rules" ? this.rulesSheet() : this.listSheet();
     sheet.append(el("div", { className: "word", textContent: this.word }));
     sheet.setAttribute("role", "dialog");
     this.root.replaceChildren(sheet);
     const field = typed && this.root.querySelector<HTMLInputElement>(`input[name="${typed}"]`);
     if (field) field.focus();
+    else if (!this.root.contains(document.activeElement)) this.root.focus(); // or Esc would not be heard
+  }
+
+  private newSheet(): HTMLElement {
+    const choice = (title: string, help: string, act: () => void) => {
+      const button = el("button", { className: "choice" }, title, el("small", { textContent: help }));
+      button.onclick = act;
+      return button;
+    };
+    const back = el("button", { textContent: "Back" });
+    back.onclick = () => this.back();
+    return el("div", { className: "sheet" }, el("h1", { textContent: "New Game" }),
+      choice("Play alone", "The game as it was.", () => this.alone()),
+      choice("Play together", "Up to four players share one story, from the beginning. Open a lobby or join one.", () => void this.show()),
+      el("div", { className: "foot" }, back));
+  }
+
+  /** How the others get here, which only a server they can reach has an answer to. */
+  private invite(): HTMLElement {
+    const { addresses } = this.link;
+    return el("p", {}, addresses.length ? `The others at home open ${addresses.join(" or ")}` : "Only this computer can reach these lobbies. For players on other computers, start the game with: npm run together");
   }
 
   private listSheet(): HTMLElement {
@@ -204,27 +288,44 @@ export class TogetherPanel {
       this.draft = { ...link.usual };
       this.lobbyName = `${this.playerName || "Captain"}'s crew`;
       this.view = "rules";
+      this.start = "";
+      void this.findStarts();
       this.say("");
     };
     const back = el("button", { textContent: "Back" });
-    back.onclick = () => this.hide();
-    return el("div", { className: "sheet" }, el("h1", { textContent: "Play together" }), el("p", { textContent: "Up to four players share one story." }), name, kept,
+    back.onclick = () => this.back();
+    return el("div", { className: "sheet" }, el("h1", { textContent: "Play together" }), el("p", { textContent: "Up to four players share one story." }), name, kept, link.open && this.invite(),
       el("h2", { textContent: "Lobbies" }), ...(rows.length ? rows : [el("p", { textContent: link.open ? "None yet. Open one, and the others see it here." : "Not connected." })]),
-      el("div", { className: "foot" }, make, this.page.playing() && back));
+      el("div", { className: "foot" }, make, back));
+  }
+
+  private async findStarts(): Promise<void> {
+    const [saved, steps] = await Promise.all([autosaves(), checkpoints()]);
+    this.starts = { saved, steps };
+    this.draw();
+  }
+
+  /** The beginning, the last games as they were kept, or any step of the main quest. */
+  private startField(): HTMLElement {
+    const { saved, steps } = this.starts;
+    const list = el("select", { name: "start" }, el("option", { value: "", textContent: "The beginning" }),
+      ...[["Autosaves", saved] as const, ["Main quest checkpoints", steps] as const].map(([label, all]) =>
+        all.length > 0 && el("optgroup", { label }, ...all.map(({ id, title }) => el("option", { value: id, textContent: title })))));
+    list.value = this.start;
+    list.onchange = () => (this.start = list.value);
+    return el("label", { className: "row start" }, el("div", {}, "Start from", el("small", { textContent: "The game is kept by itself as you play. After a crash, take the newest autosave." })), list);
   }
 
   private rulesSheet(): HTMLElement {
+    const chooses = this.anew || !this.page.playing();
     const rules = this.draft!;
     const name = el("input", { type: "text", name: "lobby", value: this.lobbyName, maxLength: 24 });
     name.oninput = () => (this.lobbyName = name.value);
-    const go = el("button", { textContent: this.page.playing() ? "Open with this game" : "Open with a new game" });
+    const go = el("button", { textContent: chooses ? "Open the lobby" : "Open with this game" });
     go.onclick = () => this.create(this.lobbyName, readRules(rules));
     const back = el("button", { textContent: "Back" });
-    back.onclick = () => {
-      this.view = "list";
-      this.draw();
-    };
-    return el("div", { className: "sheet" }, el("h1", { textContent: "Open a lobby" }), name, el("h2", { textContent: "Rules" }), ...this.fields(rules, () => {}), el("div", { className: "foot" }, go, back));
+    back.onclick = () => this.back();
+    return el("div", { className: "sheet" }, el("h1", { textContent: "Open a lobby" }), name, chooses && this.startField(), el("h2", { textContent: "Rules" }), ...this.fields(rules, () => {}), el("div", { className: "foot" }, go, back));
   }
 
   private fields(rules: Rules, changed: () => void, fixed = false): HTMLElement[] {
@@ -259,7 +360,7 @@ export class TogetherPanel {
     play.onclick = () => this.hide();
     const leave = el("button", { textContent: "Leave the lobby", disabled: this.busy });
     leave.onclick = () => this.leave();
-    return el("div", { className: "sheet" }, el("h1", { textContent: link.lobby!.name }), ...rows, el("div", { className: "foot" }, play, leave),
+    return el("div", { className: "sheet" }, el("h1", { textContent: link.lobby!.name }), ...rows, this.invite(), el("div", { className: "foot" }, play, leave),
       el("h2", { textContent: host ? "Rules" : "Rules, set by the host" }), ...this.fields(rules, () => link.say({ t: "rules", rules }), !host));
   }
 }

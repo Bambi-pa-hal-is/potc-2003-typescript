@@ -54,6 +54,17 @@ export interface LandMapState {
   goal: { x: number; z: number } | null;
 }
 
+/** Another player, for the maps. With neither a spot nor a door they are somewhere this map does not show. */
+export interface MapFriend {
+  name: string;
+  colour: string;
+  /** In a word or two, for the list. */
+  where: string;
+  spot?: { x: number; z: number; yaw: number };
+  /** The reload locator they are behind. */
+  door?: string;
+}
+
 /** The nearest place, starting with `from` itself, that `found` says yes to. Shut doors count: this is where things lie. */
 export function nearest<T>(doorsOf: (id: string) => MapDoor[], from: string, found: (id: string, doors: MapDoor[]) => T | null): T | null {
   const queue = [from.toLowerCase()];

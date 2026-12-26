@@ -132,6 +132,7 @@ export class FleetSync {
   hearFleet(from: number, { place, ships, wind }: Fleet): void {
     const { game, coop } = this;
     if (place !== coop.place || !game.helm || game.loading) return;
+    this.settle(); // what was shot here since the last look, before their word of her puts it back
     const owner = coop.link.owners[place];
     if (wind && from === owner) game.windBase = wind;
     const missing: string[] = [];

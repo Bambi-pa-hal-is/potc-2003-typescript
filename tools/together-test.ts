@@ -99,7 +99,7 @@ try {
   const skies = () => Promise.all([ann, ben].map((p) => p.evaluate(() => {
     const { G } = window as any;
     const at = [0, 40, 90].map((x) => G.sea.waves.sample(x, x * 2).y);
-    return { behind: G.coop.link.clock - G.time.value, clock: performance.timeOrigin + performance.now() - G.time.value * 1000, id: G.skies.num, minutes: G.minutes, storm: G.stormy, fog: G.weather.fogColor, base: G.windBase, light: G.lightingName, harmonics: G.sea.waves.harmonics.length, waves: at };
+    return { behind: G.coop.behind, clock: performance.timeOrigin + performance.now() - (G.coop.link.clock - G.coop.behind) * 1000, id: G.skies.num, minutes: G.minutes, storm: G.stormy, fog: G.weather.fogColor, base: G.windBase, light: G.lightingName, harmonics: G.sea.waves.harmonics.length, waves: at };
   })));
   const sameSkies = async (name: string) => {
     await ann.waitForTimeout(1500);
@@ -162,10 +162,14 @@ try {
   });
 
   await part("fight", async () => {
+    // Ann's game is to run the town here: after the parts before, it may be either's.
+    await ann.evaluate(async () => { const { G, until } = window as any; for (let i = 0; i < 10 && !(await G.coop.take()); i++) await new Promise((r) => setTimeout(r, 300)); });
+    await ben.evaluate(async () => { const { G, until } = window as any; await until(() => G.coop.guest, 5000); });
     const start = await ann.evaluate(async () => {
       const { G, wait, until } = window as any;
       const s = G.people.find((p: any) => p.armed && !p.dead && G.typeOf(p) !== "citizen" && p.walker);
       (window as any).soldier = s;
+      setInterval(() => { if (s.foe?.def.name === "Ben") (window as any).wentForBen = true; }, 30); // later on he may turn to whoever is nearer
       return { key: G.coop.keyOf(s), id: s.def.id, hp: s.fighter.hp, pos: s.pos };
     });
     const hit = await ben.evaluate(async (s) => {
@@ -188,10 +192,10 @@ try {
     }, start);
     const owner = await ann.evaluate(() => {
       const { G, soldier } = window as any;
-      return { hp: soldier.fighter.hp, foe: soldier.foe?.def.name, hostile: soldier.hostile, alarm: G.groups.alarmActive };
+      return { hp: soldier.fighter.hp, foe: soldier.foe?.def.name, went: !!(window as any).wentForBen, hostile: soldier.hostile, alarm: G.groups.alarmActive };
     });
     check("a guest's blow lands in the game that runs the place", hit.fell && owner.hp < start.hp, { start, hit, owner });
-    check("the soldier goes for the guest, and hurts them", hit.angry && hit.hurt && owner.foe === "Ben", { hit, owner });
+    check("the soldier goes for the guest, and hurts them", hit.angry && hit.hurt && owner.went, { hit, owner });
     await ben.screenshot({ path: `${out}/together-fight.png` });
     // Down, and helped up.
     const down = await ben.evaluate(async () => {
@@ -317,7 +321,7 @@ try {
       const p = G.people.find((x: any) => G.canTalkTo(x));
       G.nearbyPerson = p;
       await G.interact();
-      return { was, dialog: !!G.status.dialog, message: G.status.message };
+      return { was, dialog: !!G.status.dialog && !G.coop.sharing, message: G.status.message };
     });
     check("a guest who talks to someone takes the place over", !!(spoke as any).ok && spoke.guest === false, { talk, spoke });
     check("and nobody else is spoken to meanwhile", refused.was === true && !refused.dialog, refused);
@@ -350,7 +354,7 @@ try {
       const ok = await until(() => G.coop.seated, 5000);
       await wait(900);
       const [a] = G.coop.avatars.values();
-      return { ok, alarm: G.groups.alarmActive, talk: G.status.dialog?.text, clip: G.character.animator.actionName, friend: a.character.animator.actionName, apart: Math.hypot(a.pos.x - G.player.pos.x, a.pos.z - G.player.pos.z), heard: document.querySelector("#together-heard")?.textContent };
+      return { ok, alarm: G.groups.alarmActive, talk: G.status.dialog?.text, clip: G.character.animator.actionName, friend: a.character.animator.actionName, apart: Math.hypot(a.pos.x - G.player.pos.x, a.pos.z - G.player.pos.z), heard: G.coop.heard };
     });
     await ben.screenshot({ path: `${out}/together-table.png` });
     check("a scene that seats one seats the friend in the room, who reads what is said", sat.ok && /^sit/i.test(sat.clip) && /^sit/i.test(sat.friend) && sat.apart > 0.4 && sat.apart < 4 && sat.heard === "Barman: Sit down, both of you.", sat);
@@ -566,9 +570,13 @@ try {
       void G.startBoarding(e, true);
       const aboard = await until(() => G.boarding && !G.loading && G.people.some((p: any) => p.side === 2 || p.def.locator.startsWith("aloc")), 25000);
       await until(() => G.coop.avatars.size === 1, 8000);
+      // They come aboard one by one, as they are loaded: all that the other game last told of have to be here in the end.
+      const t0 = performance.now();
       await wait(1000);
-      return { ok, aboard, place: G.coop.place, guest: G.coop.guest, people: G.people.map((p: any) => G.coop.keyOf(p)).sort(), friends: G.coop.avatars.size };
+      const all = await until(() => G.coop.loading.size === 0 && G.people.length >= 6, 10000);
+      return { ok, aboard, all, ms: Math.round(performance.now() - t0), place: G.coop.place, guest: G.coop.guest, people: G.people.map((p: any) => G.coop.keyOf(p)).sort(), friends: G.coop.avatars.size };
     });
+    console.log("  all aboard after", marked.ms, "ms", marked.people?.length);
     await ben.screenshot({ path: `${out}/together-deck.png` });
     const host = await ann.evaluate(() => {
       const { G } = window as any;

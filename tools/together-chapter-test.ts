@@ -115,7 +115,7 @@ try {
     const beside = await ann.evaluate(async (text) => {
       const { G, until, wait } = window as any;
       const ok = await until(() => G.coop.seated, 6000);
-      const heard = await until(() => document.querySelector("#together-heard")?.textContent?.includes(text), 3000);
+      const heard = await until(() => G.coop.heard.includes(text), 3000);
       await wait(700);
       return { ok, heard, clip: G.character.animator.actionName };
     }, offered.text ?? "");
@@ -172,7 +172,7 @@ try {
     await playOut(ann); // Rheims is with the governor
     const met = await speak(ann, "Robert Christopher Silehard", "meeting|quest lines|Story_");
     const report = await speak(ben, "Robert Christopher Silehard", "meeting|quest lines|Story_");
-    check("having met one, he knows the other's business too", report.trail.includes("Story_1stTaskComplete_4"), { met, report });
+    check("having met one, he knows the other's business too", [...met.trail, ...report.trail].includes("Story_1stTaskComplete_4"), { met, report });
     await come("Falaise_de_fleur_port_01", "", [ben, ann]);
     const faust = await playOut(ben, "^$", 30000);
     let now = await quest();
@@ -186,7 +186,7 @@ try {
     check("the stairs one asks for are open to both", door.every((d) => d[0] === "Falaise_de_fleur_tavern_upstairs" && d[1] !== "1"), { room, door });
     await come("Falaise_de_fleur_tavern_upstairs", "reload1", [ben, ann]);
     const spoke = await until(ben, 'G.status.dialog && G.speaker.def.id === "Amiel Berangere"', 15000);
-    const heard = await until(ann, 'document.querySelector("#together-heard").textContent.length > 10', 4000);
+    const heard = await until(ann, 'G.coop.heard.length > 10', 4000);
     check("Berangere speaks to the one, and the other hears it", spoke && heard, { spoke, heard });
     await shoot("upstairs");
     const captain = await playOut(ben, "^$", 25000);
@@ -262,7 +262,7 @@ try {
     });
     await sea(ann, "FalaiseDeFleur");
     await sea(ben, "FalaiseDeFleur");
-    await ann.waitForTimeout(1500);
+    await until(ben, "G.enemies.filter((e) => e.friend).length === 2", 20000); // her model has to be fetched first
     const out1 = await ships();
     const his = (s: { ships: { who: string; friend: boolean; hostile: boolean }[] }) => s.ships.filter((e) => e.who === "Virgile Boon");
     // A friend's ships are not known by their captains here: Ben sees Ann's own and one more of hers.

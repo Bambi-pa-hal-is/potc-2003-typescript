@@ -85,7 +85,7 @@ async function main(): Promise<void> {
   };
 
   const map = new LandMapView(
-    { state: () => game.landMap(), name: (id) => game.placeName(id), doors: (id) => game.mapDoors(id), route: (id) => game.mapRoute(id), parent: (id) => game.mapParent(id), here: (id) => game.mapHere(id) },
+    { state: () => game.landMap(), name: (id) => game.placeName(id), doors: (id) => game.mapDoors(id), route: (id) => game.mapRoute(id), parent: (id) => game.mapParent(id), here: (id) => game.mapHere(id), friends: (id) => game.coop?.friendsOn(id) ?? [] },
     () => closeMap(),
   );
   const closeMap = () => {
@@ -108,6 +108,13 @@ async function main(): Promise<void> {
       overlay.hidden = true;
       game.restoreMusic();
     },
+    alone: () => {
+      void game.newGame().catch(showError);
+      started = true;
+      game.restoreMusic();
+      if (!busy()) lock();
+    },
+    menu: () => openMenu(),
   });
   (window as unknown as { potcTogether: TogetherPanel }).potcTogether = together;
   addEventListener("keydown", (e) => {
@@ -581,7 +588,7 @@ async function main(): Promise<void> {
       }
       inMenu = false;
       if (result !== "new" && game.over) return openMenu(); // ProcessBreakExit: with no game to go back to, the menu stays
-      if (result === "new") void game.newGame().catch(showError);
+      if (result === "new") return together.choose(); // alone, or with others?
       started = true;
       game.restoreMusic();
     }

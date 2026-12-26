@@ -370,7 +370,13 @@ through a script call rather than the items screen. Both still want trying by ha
 - Quests are shared, and progress any player makes is shared with all of them.
 - A section belongs to whoever is in it. A player joining loads that section as it is, with every character in the
   same state.
-- Only one player can talk to an NPC at a time, to keep it less buggy.
+- Talks are for all (changed by the user on 2026-12-25; before, one player talked and the others read along). Whoever has something to
+  say goes to the nearest player, everyone in the place is in on it, and anyone can answer: the first answer counts. When a player
+  goes up to someone, those within 10 m are in on it. **Only talks of the main quest open by themselves for the others.** Of any
+  other, those within 10 m read "E  Join ...'s talk" where the game always says what E does. Still one talk at a time in a place.
+- A lobby's new game begins at the beginning, at any checkpoint of the main quest, or at an autosave (`src/net/starts.ts`).
+- The map on M shows the friends.
+- Hiding in the shipyard: everyone is at the hiding place, and sees the scene through its own camera.
 
 ### Decided by the user, 2026-12-25
 
@@ -398,9 +404,24 @@ through a script call rather than the items screen. Both still want trying by ha
 `npm run together` serves the game and the lobbies on this PC (port 5190) and prints the address for the home network;
 `--local` keeps it to this computer. F3 opens the lobbies in the game. `server/rules.json` has the rules a new lobby starts
 with, and the host can change them. `npm run test:together` plays it with two browsers (`--show` to watch).
+**New Game asks: alone or together** (`npm run test:new-game`). Together leads to the lobbies, and one opened there begins the story
+afresh. The dev server has lobbies as well (`server/sockets.ts`), which only this computer can reach.
 
 - **Server** (`server/`): lobbies, who runs which place, the story as it stands, and passing messages on. It knows
   nothing of the game itself.
+- **Talks** (`together.ts`, "Talks everyone is in on"): the game that runs the place runs the talk, and tells the others each line. An
+  answer picked there is sent to it with that player's own sheet, which stands in while it is carried out: they pay, their skills
+  count, and a shop or a ship it brings is theirs. Esc leaves a friend's talk to the others. What belongs to the main quest is told by
+  `storyTalk` in `game.ts`: a scene, a `Story_` quest, someone the logbook sends the players to, or whose dialog names `main_line`.
+- **Starting points**: the server lists `sbs-checkpoints/`, the states the side-by-side runs saved at each step (`server/checkpoints.ts`).
+  They were played with all the money there is, so whoever starts from one gets 10000 instead. **Autosaves** are made in every player's
+  page on coming to another place and every two minutes on land, ten of them, apart from the player's own saves, and in the browser:
+  the same address has to be opened again to find them. As in the original nothing is kept at sea, in a fight or in a scene.
+- **The map on M** has an arrow for each friend where they stand, a ring at the door they are behind, and their ship on the world's.
+- **On the world map** the friends' ships and battles are the same for all. The other ships and the storms on it are each player's own.
+- **Quest things** (those without a price) are part of the shared story: all have them, whoever found them or hands them in.
+- **Companions**: a ship that joins sails with the player who asked for her, and with whoever goes on if that player leaves the lobby.
+  Officers are not to be had unless the rule allows them, and the ones on the road do not offer themselves for money then.
 - **Places** (`src/net/together.ts`): one of the players in a place runs its people, and the others show what that game
   says. Whoever talks to someone or finishes a quest takes the place over, unless its owner is busy with the same.
 - **Story** (`storysource.ts`, `storysync.ts`): quests, people, places and nations as paths and values, sent as they
@@ -417,8 +438,25 @@ All of this is my own design: the original has no multiplayer to follow.
 - Loading a save or starting a new game takes a player out of the lobby. A hidden page hands its place to the others.
 - What an NPC says to one player is shown to the others in the room.
 
+Where the main quest leans on there being one player (`npm run test:together-story`):
+
+- **Danielle's turn** (`dagger_3` to `exit_after_speak_with_rheims`): the story is always read off and written to Blaze's sheet. Read off
+  whoever is the player, it put one player's purse and things on the others', and then took them away. Blaze lying there is a
+  stand-in in the friends' games, as he is themselves.
+- **A quest at the end of a reload** (`sQuestNameAfterReload`) belongs to the player on the way: shared, it kept the others from
+  scenes of their own meanwhile.
+- **What only one game holds** (errands, `LAi_QuestDelay`, `LAi_group_SetCheck`, a scene on its way) is told to the others as it
+  changes. If that player is gone, whoever is in the place goes on with it, or else the host. Taking a place over brings the
+  group checks along too, so a fight's end is noticed.
+- **A delayed quest** due in a game that does not run the place waits until it does, as only then its people carry it out.
+- **Ship and purse put away** (the storm to Muelle, and Rabel's ship): whoever ends the chapter, they go back to the player they
+  were taken from, and nobody else's are touched.
+- **The ending** plays for everyone.
+
 Known limits:
 
+- A talk goes on from the line it was at if the player whose game ran it drops out. What a line itself gives may then be given twice.
+- Which answers a line offers goes by the one who gave the last: only what an answer does is about whoever picks it.
 - **One clock and one weather for all.** The lobby server gives everyone its clock; the waves, their ripples, the wavering of
   the wind and the lightning are worked out from that alone, so they are the same everywhere. Whoever comes to a place
   first brings its weather, and the server gives it to those who come after. Single drops of rain still differ, and on the
@@ -429,7 +467,7 @@ Known limits:
 - **The main quest with two players** has two tests. `npm run test:together-quest` takes both to 38 stops of the main quest and asks
   that both games hold the same story to the last value, and that either can do the talking (`--part=1/4` to share it out).
   `npm run test:together-chapter` plays three stretches through the scripts' own scenes: `scout`, `papers` and `convoy`, `arrest`.
-  Between them the road from Glover to the arrest, and all after the jail, is only visited stop by stop, not played.
+  Between them the road from Glover to the arrest, and all after the jail but the scenes above, is only visited stop by stop, not played.
 - Weapons taken for the cell are taken from all who are there, and given back to all. A story companion who parts from the
   players leaves whoever they sail with, whichever player brings that on. Both are this port's own rules: the game has one player.
 - **A new lobby begins on Oxbay's dock**, by the original's own `Tut_SkipTutorialOnShip`; guests get the same kit.

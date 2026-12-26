@@ -52,7 +52,7 @@ import { loadGrass } from "./grass";
 import { indoors, islandKey, landing, nearest, nextDoors, WORLD, type LandMapState, type MapDoor } from "./landmap";
 import { liveModels, loadLocationTable, type LocationDef, type ModelSetup, type ReloadLink } from "./locations";
 import { bearing, destination, isDestination, nextStep } from "./hints";
-import { currentObjective, type Objective } from "./objectives";
+import { currentObjective, peopleAwaited, type Objective, type StoryState } from "./objectives";
 import { isOnDuty, loadPeople, type PersonDef } from "./people";
 import { cameraReach, followRadius, emptyInput, Player, SCENE_WALK_SPEED, START_PITCH, zoomBy, ZOOM_MIN, type PlayerInput } from "./player";
 import { schemesFor, SoundSystem, type Point } from "./sound";
@@ -1314,7 +1314,7 @@ export class Game {
   }
 
   /** The original stops the world with SetTimeScale(0). Here only the person spoken to stops. */
-  private async talk(person: Person): Promise<void> {
+  private async talk(person: Person, asked = false): Promise<void> {
     if (!person.sheet) return;
     // The dialog file may take a moment to fetch: until the first line is up, the conversation is still to begin, and the
     // quest that waits for it to end (afterTalk) must not take the empty screen for an end.
@@ -1333,12 +1333,61 @@ export class Game {
       return;
     }
     const greeting = person.sheet.get("greeting");
-    if (greeting) {
-      this.status.speaking = true;
-      this.sound.say(greeting, () => (this.status.speaking = false));
-    }
+    if (greeting) this.greet(greeting);
     this.speaker = person;
+    this.talkNow = { asked, greeting };
     this.status.dialog = { ...line, speaker: this.nameOf(person), head: `h_${person.def.model}` }; // rCharacter.headModel
+  }
+
+  /** Whether the player asked for the talk that is on, or it came to them, and what it was opened with. */
+  talkNow = { asked: false, greeting: "" };
+
+  greet(greeting: string): void {
+    this.status.speaking = true;
+    this.sound.say(greeting, () => (this.status.speaking = false));
+  }
+
+  /** With others in the place, whoever has something to say goes to the nearest of them: all of them are in on the talk. */
+  private nearestPlayer(from: Vec3): Vec3 {
+    let best = this.player.pos;
+    const far = (p: Vec3) => Math.hypot(p.x - from.x, p.y - from.y, p.z - from.z);
+    for (const mate of this.coop?.avatars.values() ?? []) if (!mate.down && far(mate.pos) < far(best)) best = mate.pos;
+    return best;
+  }
+
+  /** Whether what someone comes to say belongs to the main quest. */
+  storyTalk(person: Person | null, quest = ""): boolean {
+    if (this.inScene || /^story/i.test(quest)) return true;
+    const sheet = person ? person.sheet : this.session.player;
+    if (!sheet) return false;
+    return this.awaited(sheet) || !!this.session.tellsStory(sheet.get("Dialog.Filename"));
+  }
+
+  /** Whether the main quest has something with them now. */
+  awaited(who: Obj): boolean {
+    const now = performance.now();
+    if (now > this.next.until) this.next = { who: peopleAwaited(this.storyState()), until: now + 1000 };
+    const line = this.session.player.get("quest.main_line");
+    return this.next.who.has(who.get("id").toLowerCase()) || (line.length > 3 && this.session.tellsStory(who.get("Dialog.Filename"), line));
+  }
+
+  /** Whom the story waits for, looked up once a second at most. */
+  private next = { who: new Set<string>(), until: 0 };
+
+  /** The talk a friend's game was running, from the node it had got to: they are gone, and the quest at its end still waits. */
+  async resumeTalk(person: Person | null, node: string, quest: string): Promise<void> {
+    const sheet = person ? person.sheet : this.session.player;
+    this.afterTalk = quest;
+    if (!sheet) return;
+    const usual = sheet.get("Dialog.CurrentNode");
+    if (node) sheet.set("Dialog.CurrentNode", node);
+    await (person ? this.talk(person) : this.talkToSelf());
+    if (node && sheet.get("Dialog.CurrentNode") === node) sheet.set("Dialog.CurrentNode", usual);
+  }
+
+  /** What the talk that is on needs to go on in another game. */
+  get talkState(): { person: Person | null; node: string; quest: string } {
+    return { person: this.speaker, node: this.session.dialog.get("CurrentNode"), quest: this.afterTalk };
   }
 
   /** SelfDialog in dialog.c: the player thinks aloud (Rheims's journal, Artois missing), with their own face and dialog file. */
@@ -1349,6 +1398,7 @@ export class Game {
       const line = await this.session.start(me);
       if (!line || this.respawn > 0) return;
       const speaker = `${me.get("name")} ${me.get("lastname")}`.trim();
+      this.talkNow = { asked: false, greeting: "" };
       this.status.dialog = { ...line, speaker, head: me.get("headModel") || `h_${me.get("model")}` };
     } finally {
       this.talkStarting--;
@@ -3005,7 +3055,7 @@ export class Game {
           this.showMessage(this.convertString("Rush"));
           return;
         }
-        if (order.id === "DialogStart" && this.nearbyPerson) return this.talk(this.nearbyPerson);
+        if (order.id === "DialogStart" && this.nearbyPerson) return this.talk(this.nearbyPerson, true);
         // Taking, placing, opening and going through a door are what the action key does where the player stands.
         await this.interact();
         return;
@@ -3761,7 +3811,7 @@ export class Game {
     this.status.prompt = null;
     if (this.shops?.ui.open) this.shops.ui.close();
     // The story's own end: the quest shows its films (the ending, the credits) and then calls for the main menu.
-    if (kind.toLowerCase() === "finish") return;
+    if (kind.toLowerCase() === "finish") return void this.coop?.finale();
     const movies = GAME_OVER_MOVIES[kind.toLowerCase()];
     const finish = () => this.onGameOver?.();
     if (!movies || !this.onVideo) return finish();
@@ -3773,6 +3823,8 @@ export class Game {
   onGameOver: (() => void) | null = null;
   /** GameOver has run. */
   over = false;
+  /** One of the page's own menus is up, which stops the sea and the map as the game's do. */
+  held = false;
   private lastAttack = 0;
   /** Seconds until the game ends with the player's ship. */
   private shipLost = 0;
@@ -5058,7 +5110,6 @@ export class Game {
     this.sound.setMusic(this.alarmed ? "music_bitva" : this.peacefulMusic);
   }
 
-  /** New Game from the menu: the start of the game, with nothing remembered. */
   /** A lobby's game, already playing, from here on: with what a captain sets out with, where the host is. */
   async joinIn(captain?: () => void): Promise<void> {
     this.shops?.outfitPlayer(true);
@@ -5089,6 +5140,7 @@ export class Game {
     await this.enter("Oxbay_port", "reload", "Reload2");
   }
 
+  /** New Game from the menu: the start of the game, with nothing remembered. */
   async newGame(begin = true): Promise<void> {
     this.coop?.quit(); // another story than the lobby's
     this.groups.forget();
@@ -5173,6 +5225,12 @@ export class Game {
   /** locCameraToPos: where the scene holds the camera (it looks at the player from there), and where it is on its way. */
   private cameraSpot: Vec3 | null = null;
   private cameraEye: THREE.Vector3 | null = null;
+  /** The camera of a scene a friend is in, and whom it looks at: whoever hides with them sees it as they do. */
+  friendCamera: { eye: Vec3; at: Vec3 } | null = null;
+  /** Where a scene holds this player's camera. */
+  get sceneCamera(): Vec3 | null {
+    return this.cameraSpot;
+  }
   /** Conversations whose first line is still being fetched. */
   talkStarting = 0;
   /** Seconds an actor with an order has been missing from the place they are addressed to. */
@@ -5718,8 +5776,12 @@ export class Game {
   /** What a quest has someone do, instead of their ordinary life. */
   private updateOrder(person: Person, order: Order, distance: number, dt: number): void {
     const { walker, character } = person;
-    const { pos } = this.player;
     const sheet = person.sheet!;
+    // The main quest's people go to whoever is nearest, as all are in on it. Others come to the player they have business with.
+    const company = !!this.coop?.avatars.size;
+    if (order.kind === "dialog" && company) order.story ||= this.storyTalk(person, order.quest);
+    const forAll = order.kind === "dialog" ? order.story : order.kind !== "follow" || this.storyTalk(person, order.quest);
+    const pos = company && forAll ? this.nearestPlayer(person.pos) : this.player.pos;
     if (order.kind === "dialog" && order.to && order.to !== this.session.player && order.to !== sheet) {
       // A talk with another character (a French soldier to the shipyard owner): walks up, talks for a while, and that is the
       // whole of it. There is no conversation on the screen: only the player's own have one.
@@ -5816,7 +5878,8 @@ export class Game {
       return;
     }
     if (order.kind === "follow") {
-      const target = this.whereIs(order.to);
+      // On the way to a word with the player any of them will do; an escort keeps to the one it goes with.
+      const target = Number.isFinite(order.left) && order.to === this.session.player ? pos : this.whereIs(order.to);
       order.left -= dt;
       if (!target || !walker || order.left <= 0) return this.orderDone(sheet, order);
       const step = approach((order.way ??= {}), person.pos, target);
@@ -5924,7 +5987,7 @@ export class Game {
     // LAi_group_UpdateAlarm
     this.session.vm.globals.set("lai_grp_playeralarm", this.groups.playerAlarm).set("lai_grp_alarmactive", this.groups.alarmActive ? 1 : 0);
     this.session.events?.update(dt);
-    this.session.events?.run("LAi_QuestDelayProcess", [dt]);
+    if (!this.coop?.holdsStory()) this.session.events?.run("LAi_QuestDelayProcess", [dt]);
     const trip = this.travel;
     if (!trip || this.loading || this.status.dialog || this.shops?.ui.open) return;
     this.travel = null;
@@ -6008,8 +6071,17 @@ export class Game {
   private picture: string | undefined;
 
   private async saveGame(name: string, describe: string): Promise<void> {
+    const { shops } = this;
+    const data = this.saveData();
+    if (!shops?.store || !data) return;
+    await shops.store.write({ name, describe, time: new Date().toLocaleString(), size: data.length, picture: this.picture }, data);
+    this.showMessage("Game saved.");
+  }
+
+  /** The game as it stands, as a save holds it. */
+  saveData(): string | null {
     const { shops, location, player } = this;
-    if (!shops?.store || !location) return;
+    if (!shops || !location) return null;
     const defIndex = new Map(this.peopleDefs.map((d, i) => [d, i]));
     const wounds = new Map<number, number>();
     for (const [def, hp] of this.wounds) wounds.set(defIndex.get(def) ?? -1, hp);
@@ -6047,17 +6119,21 @@ export class Game {
       script: this.dumpScript(),
       mapSeen: shops.mapSeen,
     };
-    const data = JSON.stringify(saved);
-    await shops.store.write({ name, describe, time: new Date().toLocaleString(), size: data.length, picture: this.picture }, data);
-    this.showMessage("Game saved.");
+    return JSON.stringify(saved);
   }
 
   private async loadGame(name: string): Promise<void> {
+    const data = await this.shops?.store?.read(name);
+    if (!data) return this.showMessage("That save could not be read.");
+    if (await this.loadData(data)) this.showMessage("Game loaded.");
+    else this.showMessage("That save is from another version.");
+  }
+
+  /** Goes on from what saveData gave. False if it is another version's. */
+  async loadData(data: string): Promise<boolean> {
     const { shops } = this;
-    const data = await shops?.store?.read(name);
-    if (!shops || !data) return this.showMessage("That save could not be read.");
     const saved = JSON.parse(data) as SavedGame;
-    if (saved.version !== SAVE_VERSION) return this.showMessage("That save is from another version.");
+    if (!shops || saved.version !== SAVE_VERSION) return false;
     this.coop?.quit(); // another story than the lobby's
     const { world } = saved;
     this.flagship = null; // or enter would write the ship left behind over the one just loaded
@@ -6126,7 +6202,7 @@ export class Game {
       person.yaw = yaw;
     }
     if (this.mesh) this.player.place(this.mesh, { x: world.x, y: world.y, z: world.z }, world.yaw);
-    this.showMessage("Game loaded.");
+    return true;
   }
 
   /** XI_ConvertString, for the interface. */
@@ -6135,7 +6211,7 @@ export class Game {
   }
 
   /** The script asked for a shop while it ran, and the shopkeeper stays put until it is closed. */
-  private async openPendingShop(): Promise<void> {
+  async openPendingShop(): Promise<void> {
     if (!this.shops) return;
     this.shopOpening = true;
     try {
@@ -6179,12 +6255,14 @@ export class Game {
 
   /** Leaves a conversation whatever state its script is in. */
   closeDialog(): void {
+    if (this.coop?.leaveTalk()) return;
     this.session.exit();
     this.status.dialog = null;
   }
 
   /** Follows answer `index`. The dialog closes itself on the script's DialogExit. */
-  chooseAnswer(index: number): void {
+  chooseAnswer(index: number, from = 0): void {
+    if (this.coop && !from && !this.coop.mayAnswer(index)) return;
     const link = this.status.dialog?.links[index];
     const next = link ? this.session.choose(link.go) : null;
     const speaker = this.status.dialog?.speaker ?? "";
@@ -6467,6 +6545,7 @@ export class Game {
   async enter(locationId: string, group: string, name: string): Promise<void> {
     const def = this.table.get(locationId.toLowerCase());
     if (!def) throw new Error(`no location ${locationId}`);
+    if (this.status.dialog) this.closeDialog(); // a talk stays where it was: open, it would hold up every scene from here on
     this.coop?.leaving();
     this.loading = true;
     this.loggedOff.clear();
@@ -7376,12 +7455,16 @@ export class Game {
   }
 
   private objective(): Objective {
+    return currentObjective(this.storyState());
+  }
+
+  private storyState(): StoryState {
     const { session } = this;
     const sheet = (id: string) => {
       const index = toNumber(session.vm.call("GetCharacterIndex", [id])); // the first of that id, as the scripts find them
       return index >= 0 ? session.characterAt(index) : null;
     };
-    return currentObjective({
+    return {
       player: session.player,
       here: this.location?.id ?? "",
       locationOf: (id) => sheet(id)?.get("location") ?? "",
@@ -7390,7 +7473,7 @@ export class Game {
         return !!hp && Number(hp) <= 0;
       },
       door: (from, to) => this.mapDoors(from).some((d) => d.open && d.go.toLowerCase() === to.toLowerCase()),
-    });
+    };
   }
 
   /** The patch's QH_OnRecord: the entry just written in the logbook is what there is to do now. */
@@ -7484,6 +7567,13 @@ export class Game {
     return island.reloads.find((r) => r.go.toLowerCase() === coast.at.toLowerCase())?.name ?? null;
   }
 
+  /** Of a map, the door that leads to where someone is, or on an island's or the world's the mark they are behind. */
+  mapDoorTo(id: string, place: string): string | null {
+    if (id === WORLD || id.startsWith(islandKey(""))) return this.mapSpot(id, place);
+    if (id.toLowerCase() === place.toLowerCase()) return null;
+    return nextDoors((at) => this.mapDoors(at), id, place)[0]?.name ?? null;
+  }
+
   /** The mark the player is behind, on an island's or the world's map. */
   mapHere(id: string): string | null {
     return this.location && (id === WORLD || id.startsWith(islandKey(""))) ? this.mapSpot(id, this.location.id) : null;
@@ -7529,6 +7619,7 @@ export class Game {
   /** E: use the door or path the player is standing at. */
   async interact(): Promise<void> {
     if (this.loading || this.respawn > 0) return;
+    if (this.coop?.joinOffer(!!(this.nearbyDoor || this.nearbyPerson || this.nearbyBox || this.nearbyItem))) return;
     // On a deck a chest comes first, as its action replaces the Reload one while the player stands at it.
     if (this.boarding && !this.nearbyBox) {
       if (this.boarding.canLeave) await this.leaveDeck();
@@ -7537,8 +7628,8 @@ export class Game {
     if (this.coop?.fallen) return; // the key is held to help them up
     const person = this.nearbyPerson;
     if (person) {
-      if (this.coop && !(await this.coop.take())) return this.showMessage("Someone else is being spoken to here.");
-      await this.talk(person);
+      if (this.coop && !(await this.coop.takeForTalk())) return this.showMessage("Someone else is being spoken to here.");
+      await this.talk(person, true);
       return;
     }
     if (this.mapShip) {
@@ -7629,6 +7720,12 @@ export class Game {
   /** In a fight on the water or on a deck, for the others' maps. */
   get inBattle(): boolean {
     return !!this.boarding || (!!this.helm && this.enemies.some((e) => e.hostile && !e.war.sinking));
+  }
+
+  /** Where the player stands, or their ship in an island's waters. */
+  spotPoint(): { x: number; z: number; yaw: number } | null {
+    const at = this.helm ? (this.seaIsland ? this.helm : null) : this.mesh && !this.mapShip && !this.boarding ? { ...this.player.pos, yaw: this.player.viewYaw } : null;
+    return at && !this.loading ? { x: round1(at.x), z: round1(at.z), yaw: Math.round(at.yaw * 10) / 10 } : null;
   }
 
   /** Where the player is on the world map. */
@@ -7728,6 +7825,13 @@ export class Game {
     const ahead = ship.group.localToWorld(localEye.add(look));
     this.camera.position.copy(eye);
     this.camera.lookAt(ahead);
+  }
+
+  /** Blade away, whatever the hands are at. */
+  sheathe(): void {
+    if (!this.player.fighting) return;
+    this.player.fighting = false;
+    this.playOnce("Fight to normal");
   }
 
   toggleFight(): void {
@@ -7835,8 +7939,10 @@ export class Game {
     const g = character.group;
     g.position.set(player.pos.x, player.pos.y, player.pos.z);
     g.rotation.y = player.bodyYaw;
+    // Out of sight only for the camera that follows the player: a scene's own stands elsewhere, and has them in the picture.
+    const scene = !!(this.cameraSpot ?? this.friendCamera);
     const close = this.cameraGap <= CHARACTER_FADE_DISTANCE;
-    character.setVisible(!player.firstPerson && !close, player.firstPerson || !close);
+    character.setVisible(scene || (!player.firstPerson && !close), scene || player.firstPerson || !close);
 
   }
 
@@ -7943,7 +8049,7 @@ export class Game {
         } else this.fightEnemy(person, enemy, dt);
       } else if (person === this.speaker && !person.hostile) {
         if (walker && !isLying(person)) {
-          walker.faceToward(pos, dt);
+          walker.faceToward(this.nearestPlayer(person.pos), dt);
           person.yaw = walker.yaw;
         }
         if (person.acting && character.animator.finished) person.acting = false;
@@ -8008,10 +8114,13 @@ export class Game {
 
     let eye: THREE.Vector3;
     let target: THREE.Vector3;
-    if (this.cameraSpot) {
+    const spot = this.cameraSpot ?? this.friendCamera?.eye;
+    if (!spot) this.cameraEye = null;
+    if (spot) {
       // The scene's own camera (a locator of the place): held there, and turned to the player.
-      target = new THREE.Vector3(x, y + CHARACTER_HEIGHT * LOOK_HEIGHT, z);
-      const goal = new THREE.Vector3(this.cameraSpot.x, this.cameraSpot.y, this.cameraSpot.z);
+      const at = (!this.cameraSpot && this.friendCamera?.at) || player.pos;
+      target = new THREE.Vector3(at.x, at.y + CHARACTER_HEIGHT * LOOK_HEIGHT, at.z);
+      const goal = new THREE.Vector3(spot.x, spot.y, spot.z);
       this.cameraEye = this.cameraEye ? this.cameraEye.lerp(goal, 1 - Math.exp(-4 * dt)) : this.camera ? new THREE.Vector3(this.camera.position.x, this.camera.position.y, -this.camera.position.z).lerp(goal, 1 - Math.exp(-4 * dt)) : goal;
       eye = this.cameraEye;
     } else if (player.firstPerson) {
@@ -8228,11 +8337,11 @@ export class Game {
       this.updateAlarm();
       this.updateMoveSounds();
       this.followWorld(dt);
-    } else if (this.helm && !this.loading && (!ui?.open || this.coop?.mates)) {
+    } else if (this.helm && !this.loading && ((!ui?.open && !this.held) || this.coop?.mates)) {
       // A screen stops the sea and the map, as it does everywhere in the original. Only a conversation on land does not.
       this.updateSea(dt);
       this.followWorld(dt);
-    } else if (this.mapShip && !this.loading && !ui?.open) {
+    } else if (this.mapShip && !this.loading && !ui?.open && !this.held) {
       this.updateMap(dt);
       this.followWorld(dt);
     }

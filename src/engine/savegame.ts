@@ -169,9 +169,11 @@ const DB_STORE = "saves";
 
 /** IndexedDB, as a save can run past what localStorage will hold. */
 export class BrowserStore implements SaveStore {
+  constructor(private readonly database = DB_NAME) {}
+
   private open(): Promise<IDBDatabase> {
     return new Promise((resolve, reject) => {
-      const request = indexedDB.open(DB_NAME, 1);
+      const request = indexedDB.open(this.database, 1);
       request.onupgradeneeded = () => request.result.createObjectStore(DB_STORE, { keyPath: "entry.name" });
       request.onsuccess = () => resolve(request.result);
       request.onerror = () => reject(request.error);

@@ -4,6 +4,8 @@ import type { Rules } from "./rules";
 
 export type Colour = "red" | "blue" | "green" | "purple";
 export const COLOURS: Colour[] = ["red", "blue", "green", "purple"];
+/** As the page writes them. */
+export const COLOUR_CODES: Record<Colour, string> = { red: "#cd2d2d", blue: "#3255d7", green: "#32a54b", purple: "#913cc3" };
 
 /** The shared story: every attribute quests turn on, as path and value. */
 export type StoryMap = Record<string, string>;
@@ -24,6 +26,8 @@ export interface PlayerInfo {
   place: string;
   /** Their point on the world map, wherever they are. */
   chart: { x: number; z: number; yaw: number } | null;
+  /** Where they stand in their place, or lie in an island's waters: for the map on M. */
+  spot: { x: number; z: number; yaw: number } | null;
   /** In a talk or a scene, which must not be broken into. */
   busy: boolean;
   /** Fighting at sea or on a deck, for the others' maps. */
@@ -51,7 +55,7 @@ export type FromClient =
   | { t: "rules"; rules: unknown }
   /** What changed in the story here. `whole` from the host as the lobby opens: everything there is. */
   | { t: "story"; set: StoryMap; del: string[]; whole?: boolean }
-  | { t: "here"; place?: string; chart?: PlayerInfo["chart"]; busy?: boolean; battle?: boolean; down?: boolean }
+  | { t: "here"; place?: string; chart?: PlayerInfo["chart"]; spot?: PlayerInfo["spot"]; busy?: boolean; battle?: boolean; down?: boolean }
   /** May I run this place? Granted unless who runs it is busy. */
   | { t: "take"; place: string }
   /** May I be the one to finish this? The first to ask is, for a few seconds. */
@@ -65,7 +69,8 @@ export type FromClient =
 
 export type FromServer =
   | { t: "hello"; id: number }
-  | { t: "lobbies"; lobbies: LobbyInfo[]; rules: Rules }
+  /** `addresses`: where the others at home open the game. None if only this computer can reach the server. */
+  | { t: "lobbies"; lobbies: LobbyInfo[]; rules: Rules; addresses: string[] }
   | { t: "joined"; lobby: string; name: string; rules: Rules; host: number; players: PlayerInfo[]; owners: Record<string, number>; story: StoryMap; by: Record<string, number>; ready: boolean }
   | { t: "refused"; why: string }
   | { t: "left" }

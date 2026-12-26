@@ -1,4 +1,4 @@
-import { islandKey, onPicture, type LandMapState, type MapDoor, type MapIndex, type MapPicture } from "../engine/landmap";
+import { islandKey, onPicture, type LandMapState, type MapDoor, type MapFriend, type MapIndex, type MapPicture } from "../engine/landmap";
 
 /**
  * The map on M: the location from above, with the player, every door, and the way the story goes. Click a door to see
@@ -15,6 +15,8 @@ export interface MapSource {
   parent(id: string): string | null;
   /** On an island's or the world's map, the mark the player is behind. */
   here(id: string): string | null;
+  /** The other players, where this map can show them. */
+  friends(id: string): MapFriend[];
 }
 
 const REFRESH_MS = 400;
@@ -49,6 +51,13 @@ const STYLE = `
   @keyframes landmap-bob { 50% { transform: translateY(-5px); } }
   #landmap .you { z-index: 4; pointer-events: none; }
   #landmap .you svg { position: absolute; left: -13px; top: -13px; width: 26px; height: 26px; filter: drop-shadow(0 0 2px #000); }
+  #landmap .friend { position: absolute; width: 0; height: 0; z-index: 4; pointer-events: none; }
+  #landmap .friend svg { position: absolute; left: -12px; top: -12px; width: 24px; height: 24px; filter: drop-shadow(0 0 2px #000); }
+  #landmap .friend .ring { position: absolute; left: -11px; top: -11px; width: 18px; height: 18px; border-radius: 50%; border: 2px solid; box-shadow: 0 0 4px #000; }
+  #landmap .friend b { position: absolute; bottom: 13px; left: 0; transform: translateX(-50%); white-space: nowrap; font-size: 14px; color: #fff; text-shadow: 0 0 3px #000, 0 0 3px #000, 0 1px 2px #000; }
+  #landmap .crew { margin-top: 18px; padding-top: 12px; border-top: 1px solid #8a6b3588; font-size: 15px; line-height: 1.5; }
+  #landmap .crew:empty { display: none; }
+  #landmap .crew i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 8px; }
   #landmap .right { width: clamp(200px, 21vw, 300px); padding: 16px 18px; box-sizing: border-box; align-self: flex-start; }
   #landmap .right h2 { margin: 0 0 10px; font-size: 18px; font-weight: normal; color: #f0d796; }
   #landmap .right p { margin: 0; font-size: 18px; line-height: 1.4; }
@@ -70,6 +79,8 @@ export class LandMapView {
   private readonly room: HTMLElement;
   private readonly task: HTMLElement;
   private readonly way: HTMLElement;
+  private readonly crew: HTMLElement;
+  private mates = new Map<string, HTMLElement>();
   private sheet: HTMLElement | null = null;
   private you: HTMLElement | null = null;
   private goal: HTMLElement | null = null;
@@ -96,6 +107,7 @@ export class LandMapView {
     element(right, "", "h2").textContent = "Next task";
     this.task = element(right, "task", "p");
     this.way = element(right, "way", "p");
+    this.crew = element(right, "crew");
     document.body.appendChild(this.root);
     this.root.addEventListener("click", (e) => e.target === this.root && onClose());
     this.root.addEventListener("contextmenu", (e) => {
@@ -154,6 +166,7 @@ export class LandMapView {
         this.drawn = looks;
       }
     }
+    this.drawFriends(this.source.friends(id), picture);
     const here = id === state.id;
     if (this.you) {
       this.you.hidden = !here;
@@ -163,6 +176,51 @@ export class LandMapView {
     if (this.goal) {
       this.goal.hidden = !here || !state.goal;
       if (state.goal) this.put(this.goal, picture!, state.goal.x, state.goal.z);
+    }
+  }
+
+  /** The other players in their colours: an arrow where they stand, or a ring at the mark they are behind. And where each is, in words. */
+  private drawFriends(friends: MapFriend[], picture: MapPicture | null): void {
+    const { sheet } = this;
+    const words = friends.map((f) => `${f.name}: ${f.where}`).join("\n");
+    if (this.crew.dataset.words !== words) {
+      this.crew.dataset.words = words;
+      this.crew.replaceChildren(...friends.map(({ name, colour, where }) => {
+        const row = document.createElement("div");
+        element(row, "", "i").style.background = colour;
+        row.append(`${name}: ${where}`);
+        return row;
+      }));
+    }
+    const shown = new Set<string>();
+    const behind = new Map<string, number>();
+    for (const f of friends) {
+      const door = f.door && picture?.doors[f.door.toLowerCase()];
+      const at = f.spot ?? (door ? { x: door[0], z: door[1], yaw: 0 } : null);
+      if (!at || !sheet || !picture) continue;
+      const key = `${f.name}|${f.spot ? "at" : "behind"}`;
+      shown.add(key);
+      let e = this.mates.get(key);
+      if (!e?.isConnected) {
+        e = element(sheet, "friend");
+        if (f.spot) e.innerHTML = '<svg viewBox="0 0 26 26"><path d="M13 1 L22 24 L13 18 L4 24 Z" stroke="#fff" stroke-width="1.8" stroke-linejoin="round"/></svg>';
+        else element(e, "ring").style.borderColor = f.colour;
+        e.querySelector("path")?.setAttribute("fill", f.colour);
+        element(e, "", "b").textContent = f.name;
+        this.mates.set(key, e);
+      }
+      this.put(e, picture, at.x, at.z);
+      const arrow = e.querySelector("svg");
+      if (arrow) arrow.style.transform = `rotate(${at.yaw}rad)`;
+      // Several behind one door: their names over each other.
+      const n = f.spot ? 0 : behind.get(f.door!) ?? 0;
+      if (!f.spot) behind.set(f.door!, n + 1);
+      e.querySelector("b")!.style.marginBottom = `${n * 15}px`;
+    }
+    for (const [key, e] of this.mates) {
+      if (shown.has(key)) continue;
+      e.remove();
+      this.mates.delete(key);
     }
   }
 

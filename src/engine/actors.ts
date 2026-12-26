@@ -8,7 +8,7 @@ import { Obj, toNumber, toText, type Native, type Vm } from "../script/vm";
  */
 export type Order =
   /** talk: the seconds a talk with another character lasts (LAi_ActorDialog's last argument); with the player it lasts as long as they like. way: how far their walk up to the other has got; met: they are talking. */
-  | { kind: "dialog"; to: Obj | null; quest: string; left: number; sit?: boolean; talk?: number; way?: Approach; met?: boolean }
+  | { kind: "dialog"; to: Obj | null; quest: string; left: number; sit?: boolean; /** Part of the main quest: any of the players will do. */ story?: boolean; talk?: number; way?: Approach; met?: boolean }
   | {
       kind: "goto";
       group: string;

@@ -6,14 +6,17 @@ import { makeFighter } from "../engine/combat";
 import type { Game, Person, SeaEnemy } from "../engine/game";
 import type { PersonDef } from "../engine/people";
 import { SHIRT_COLOURS } from "../engine/shirt";
+import { islandKey, WORLD, type MapFriend } from "../engine/landmap";
 import type { Vec3 } from "../engine/walkmesh";
 import { Obj, toNumber, toText, type Value, type Vm } from "../script/vm";
+import { dumpOwn, restoreOwn, STASH, storage } from "./captain";
 import { nameTag } from "./nametag";
 import type { Boarding } from "../engine/boarding";
 import { ChartMates } from "./chart";
 import { FleetSync } from "./fleet";
 import type { Link } from "./link";
-import type { FromServer, PlayerInfo } from "./protocol";
+import { COLOUR_CODES, type FromServer, type PlayerInfo } from "./protocol";
+import { Autosaver } from "./starts";
 import { storySource } from "./storysource";
 import { StorySync } from "./storysync";
 
@@ -28,6 +31,8 @@ interface MyState {
   gun: string;
   /** Seated or hidden by a scene, and where. */
   seat: { group: string; locator: string } | null;
+  /** Where the scene holds the camera. */
+  camera: Vec3 | null;
 }
 
 /** What a game that stops running a place hands to the one that goes on with it. */
@@ -35,6 +40,26 @@ interface Handover {
   place: string;
   people: Record<string, BodyState>;
   orders: [number, PackedOrder][];
+  /** The quests that wait for the last of a group to fall (LAi_group_SetCheck). */
+  groups: SavedObj | null;
+}
+
+/**
+ * What of the story only one game holds, told to the others as it changes: if that player is gone, one of them goes on
+ * with it. Without this the story would wait for ever on an errand or a scene that went with them.
+ */
+interface Will {
+  place: string;
+  orders: Handover["orders"];
+  groups: SavedObj | null;
+  /** LAi_QuestDelay: what is to happen, and in how many seconds. */
+  delays: [string, number][];
+  /** A scene they were on their way to, or were in as someone else. */
+  scene: QuestScene | null;
+  /** Whom the story has sailing with them. */
+  companions: number[];
+  /** Who their player is, by the index in Characters[]. */
+  main: number;
 }
 
 /** Someone another game wants to show: a sheet of the scripts', or a sailor made for a boarding. */
@@ -49,11 +74,16 @@ interface Scene {
   locator: string;
 }
 
+/** With the quest that runs there on arrival. */
+type QuestScene = Scene & { quest: string };
+
 const SELF_SECONDS = 0.08;
 const CAST_SECONDS = 0.12;
 const STORY_SECONDS = 0.5;
 const HERE_SECONDS = 1;
 const DATE_SECONDS = 5;
+const WILL_SECONDS = 1;
+const TALK_TRIES = 8;
 /** Calendars this far apart, in minutes, are brought together: the later one holds. */
 const DATE_SLACK = 30;
 const OWNER_WAIT_MS = 1500;
@@ -67,7 +97,50 @@ const OWN_CONDITIONS = new Set(["exitfromlocation"]);
 /** Quest rewards and their undoing, which everyone gets: the script's functions, whose first argument is the player. */
 const REWARDS = ["AddMoneyToCharacter", "AddPartyExp", "AddCharacterExp", "GiveItem2Character", "TakeItemFromCharacter", "TakeNItems", "ChangeCharacterReputation"];
 
+/** A talk as the others in the place take part in it: the game it runs in says each line, and hears the answers. */
+interface SharedTalk {
+  /** Counts the talks, and the lines of all of them. */
+  talk: number;
+  line: number;
+  dialog: NonNullable<Game["status"]["dialog"]>;
+  /** Of the main quest: it opens for the others by itself. Into any other they are let in, if they ask. */
+  main: boolean;
+  /** The player went up to them, so it is for those standing by. What comes to the players by itself is for all here. */
+  asked: boolean;
+  greeting: string;
+  /** Who picked the answer that led here, and what it was. */
+  by: number;
+  said: string;
+  /** To go on with it if the player whose game runs it is gone: who speaks, at what node, and the quest at the end. */
+  person: string;
+  node: string;
+  quest: string;
+}
+
+/** Those within this of a player who has gone up to someone are in on the talk. */
+const EARSHOT = 10;
+/** After a friend's answer nobody's click counts for this long, or it would go to a line nobody has read. */
+const ANSWER_PAUSE_MS = 500;
+/** What an answer can open: for the player who picked it. */
+const LAUNCHES = ["LaunchStore", "LaunchItemsTrade", "LaunchShipyard", "LaunchHireCrew", "LaunchCannons"];
+
+/** A quest due within this many seconds keeps the place with the game it is due in. */
+const SOON = 3;
+/** What is taken over gets this much longer, so that whoever goes on with it sees it. */
+const INHERIT_SECONDS = 0.5;
+/** Quests that put the ship, and the purse, of whoever plays them away... */
+const PUT_AWAY = new Set(["storm_complete", "counterspy_talk_aftertavern_exit"]);
+/** ...and those that give them back, with the port the ship then lies in. Another player may be the one to get that far. */
+const GIVEN_BACK = new Map([["story_blazeleavesdanielleroom", "Muelle_port"], ["story_blazewithrabelandcounterspyreturn", "Redmond_port"]]);
+const LAST_QUEST = "Story_KillTheFinalBoss_2";
+
 const round = (n: number, by = 1000) => Math.round(n * by) / by;
+
+/** Places round someone, nearest first: at either side, behind, before, and then farther out. In radians from where they look. */
+const ROUND = [Math.PI / 2, -Math.PI / 2, Math.PI, (Math.PI * 3) / 4, (-Math.PI * 3) / 4, Math.PI / 4, -Math.PI / 4, 0];
+const SPOT_APART = 0.75;
+/** Nobody sits nearer to anyone than this. */
+const SPOT_ROOM = 0.6;
 
 /** Puts `hook` round a function of the scripts: it is given the arguments and a way to call the original. */
 export function around(vm: Vm, name: string, hook: (args: Value[], call: () => Value | void) => Value | void): void {
@@ -97,16 +170,19 @@ export class Together {
   readonly chart: ChartMates;
   readonly fleet: FleetSync;
   private readonly sync: StorySync;
+  readonly saver: Autosaver;
   private readonly targets = new Map<Person, BodyState>();
   private readonly loading = new Set<string>();
   private handover: Handover | null = null;
-  private clocks = { self: 0, cast: 0, story: 0, here: 0, date: 0 };
+  private clocks = { self: 0, cast: 0, story: 0, here: 0, date: 0, will: 0 };
+  private updated = performance.now();
   private lastHere = "";
+  private saidBusy = false;
   private storyDepth = 0;
   private readonly finishing = new Set<string>();
   private stopped = false;
   /** A scene the others are in, and how long there is to answer. */
-  invitation: { scene: Scene; from: number; left: number } | null = null;
+  invitation: { scene: Scene; from: number; left: number; begun: boolean } | null = null;
   /** Where a scene of this player's own is taking them. */
   private leading = "";
   /** Lying, and for how much longer. */
@@ -119,6 +195,7 @@ export class Together {
   constructor(readonly game: Game, readonly link: Link) {
     this.chart = new ChartMates(game, link);
     this.fleet = new FleetSync(game, this);
+    this.saver = new Autosaver(game, () => link.lobby?.name ?? "");
     this.sync = new StorySync(storySource(game.session, game.groups), (patch) => link.say({ t: "story", ...patch }));
     link.onStory = (m) => this.hearStory(m);
     link.onTold = (m) => this.hear(m);
@@ -135,6 +212,11 @@ export class Together {
 
   /** The lobby is opened with the story as it stands in this game. */
   open(): void {
+    // A game from the middle of a chapter that has the ship put away: it is this player's.
+    const { vm, player } = this.game.session;
+    const kept = storage(this.game)?.get("Ship.Type");
+    if (kept && toNumber(kept) !== toNumber(vm.defines.get("ship_notused") ?? -1)) player.set(STASH, 1);
+    else player.path("Temp", false)?.children.delete("stash");
     this.sync.open();
     if (this.placeNow() !== "map") this.link.say({ t: "skies", place: this.placeNow(), skies: this.game.skies });
     this.arrive(this.placeNow());
@@ -161,7 +243,10 @@ export class Together {
   /** A hidden page is not drawn, so its game stands still: the others go on without it until it is back. */
   away(hidden: boolean): void {
     if (this.stopped || this.game.loading) return;
-    if (hidden) this.leaving();
+    if (hidden) {
+      this.handDelays();
+      this.leaving();
+    }
     else if (!this.place) void this.arriving(this.placeNow());
   }
 
@@ -171,9 +256,9 @@ export class Together {
     this.fleet.stop();
     if (this.guest) this.takeOver();
     this.guest = false;
+    this.talkOver();
     if (this.downFor > 0) this.game.stand(this.link.rules.reviveHealth);
     this.downFor = 0;
-    this.onHeard("", "");
     this.game.coop = null;
   }
 
@@ -204,8 +289,10 @@ export class Together {
     this.loading.clear(); // an answer that never came must not keep anyone out of the next place
     this.handover = null;
     this.seated = null;
+    this.game.friendCamera = null;
     this.seatOf.clear();
-    this.onHeard("", "");
+    this.talkOver();
+    this.standIns.clear();
     for (const id of [...this.avatars.keys()]) this.dropAvatar(id);
     this.sync.flush();
     this.place = "";
@@ -230,10 +317,19 @@ export class Together {
   /** The game's time as the lobby's clock has it, without a jump unless it is far off: the waves and the wind go by it. */
   clock(time: number, dt: number): number {
     const shared = this.stopped ? null : this.link.clock;
+    const passed = shared !== null && this.lastClock !== null ? shared - this.lastClock : dt;
+    this.lastClock = shared;
     if (shared === null) return time;
-    const off = shared - time;
-    return Math.abs(off) > 1 ? shared : time + off * Math.min(1, dt * 3);
+    // A frame counts for no more than so much, however long it took: here all of it does, or a slow page would run behind.
+    const now = time - dt + passed;
+    const off = shared - now;
+    this.behind = Math.abs(off) > 1 ? 0 : off - off * Math.min(1, dt * 3);
+    return shared - this.behind;
   }
+
+  private lastClock: number | null = null;
+  /** How far this game was off the lobby's clock at its last frame, in seconds. */
+  behind = 0;
 
   /** On the map everyone is on their own: it has nobody for one game to run. */
   private get runElsewhere(): boolean {
@@ -300,7 +396,8 @@ export class Together {
 
   private sayHere(more: { place?: string } = {}): void {
     const { game, link } = this;
-    const now = { place: more.place ?? this.place, chart: game.chartPoint(), busy: this.busy, battle: game.inBattle, down: this.downFor > 0 };
+    this.saidBusy = this.busy;
+    const now = { place: more.place ?? this.place, chart: game.chartPoint(), spot: game.spotPoint(), busy: this.saidBusy, battle: game.inBattle, down: this.downFor > 0 };
     const text = JSON.stringify(now);
     if (text === this.lastHere) return;
     this.lastHere = text;
@@ -311,6 +408,12 @@ export class Together {
   private get busy(): boolean {
     const { game } = this;
     if (game.status.dialog || game.talkStarting || game.inScene || this.finishing.size) return true;
+    if (this.delays().some(([, left]) => left <= SOON)) return true;
+    // Between two talks of a scene: what hangs on the end of the last one, and what the scene has this player do.
+    const { player } = game.session;
+    if (game.talkState.quest || player.has("DialogExitQuests")) return true;
+    const mine = game.orders.get(player);
+    if (mine && "quest" in mine && mine.quest) return true;
     if (this.guest) return false;
     for (const person of game.people) {
       const order = person.sheet && !person.dead ? game.orders.get(person.sheet) : undefined;
@@ -321,18 +424,30 @@ export class Together {
 
   private playersChanged(): void {
     const { link } = this;
+    this.inheritFromGone();
     const was = this.guest;
     this.guest = this.runElsewhere;
     if (!this.game.loading) this.fleet.playersChanged();
     if (was && !this.guest) this.takeOver();
+    this.talkerGone();
     if (!was && this.guest) this.targets.clear();
     const here = new Set(link.others.filter((p) => p.place === this.place && this.place).map((p) => p.id));
     for (const id of [...this.avatars.keys()]) if (!here.has(id)) this.dropAvatar(id);
+    const company = [...here].join();
+    if (company !== this.listeners) {
+      this.listeners = company;
+      this.told = null; // whoever has just come in is told of the talk that is on
+    }
     for (const p of link.others) {
       const avatar = this.avatars.get(p.id);
       if (avatar) avatar.down = p.down;
     }
-    if (this.invitation && !link.player(this.invitation.from)) this.invitation = null;
+    if (this.invitation) {
+      // Once they have been there and gone on, the scene is over, and nobody should be taken to an empty room.
+      const at = link.player(this.invitation.from)?.place;
+      if (at === this.invitation.scene.place.toLowerCase()) this.invitation.begun = true;
+      else if (at === undefined || (at && this.invitation.begun)) this.invitation = null;
+    }
   }
 
   /** To run this place from here on. Not while whoever does is in the middle of something. */
@@ -347,7 +462,23 @@ export class Together {
     return this.place === place;
   }
 
+  /** To run this place, for a word with someone in it: tried again for a moment, unless a talk is what keeps the other busy. */
+  async takeForTalk(): Promise<boolean> {
+    const { place } = this;
+    for (let i = 0; i < TALK_TRIES && this.place === place && !this.theirs; i++) {
+      if (await this.take()) return true;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    return false;
+  }
+
   private handOver(): Handover {
+    const { game } = this;
+    return { place: this.place, people: this.castState(), orders: this.errands(), groups: this.groupQuests ? dumpObj(this.groupQuests) : null };
+  }
+
+  /** What the people here have been told to do. */
+  private errands(): Handover["orders"] {
     const { game } = this;
     const { characters } = game.session;
     const orders: Handover["orders"] = [];
@@ -356,7 +487,29 @@ export class Together {
       const index = person.sheet ? characters.indexOf(person.sheet) : -1;
       if (order && index >= 0) orders.push([index, packOrder(order, characters)]);
     }
-    return { place: this.place, people: this.castState(), orders };
+    return orders;
+  }
+
+  /** The quests waiting here for the last of a group to fall. */
+  private get groupQuests(): Obj | null {
+    return (this.game.session.vm.globals.get("lai_grp_relations") as Obj | undefined)?.path("quests") ?? null;
+  }
+
+  /** The place is another game's now, with all that was under way in it: done here too, it would be done twice. */
+  private handedOver(): void {
+    const { game } = this;
+    for (const person of game.people) if (person.sheet) game.orders.delete(person.sheet);
+    this.groupQuests?.clear();
+  }
+
+  private takeGroupQuests(saved: SavedObj | null): void {
+    const { groupQuests } = this;
+    if (!saved?.c || !groupQuests) return;
+    let n = 0;
+    for (const quest of Object.values(saved.c)) {
+      while (groupQuests.has(`coop${n}`)) n++;
+      restoreObj(groupQuests.child(`coop${n}`), quest);
+    }
   }
 
   /** The people here are this game's to run now: from where they stand, at what they were at. */
@@ -376,6 +529,7 @@ export class Together {
         const who = game.session.characters[index];
         if (who && game.people.some((p) => p.sheet === who)) game.orders.set(who, unpackOrder(packed, game.session.characters));
       }
+      this.takeGroupQuests(handover!.groups);
     }
     this.targets.clear();
     this.handover = null;
@@ -392,10 +546,195 @@ export class Together {
     person.bladeOut = !!(flags & BLADE_OUT);
   }
 
+  // ---- What goes on when a player is gone
+
+  private readonly wills = new Map<number, Will>();
+  private lastWill = "";
+  /** The scene this player was last taken to by the story. */
+  private lastScene: QuestScene | null = null;
+
+  /** What the story has due in this game: LAi_QuestDelay's quests, and how long each has left. */
+  private delays(): [string, number][] {
+    const due = this.game.session.vm.globals.get("lai_questdelays");
+    return due instanceof Obj ? [...due.children.values()].map((d) => [d.get("quest"), toNumber(d)]) : [];
+  }
+
+  private will(): Will {
+    const { session } = this.game;
+    const away = !!this.leading || session.player.get("id") !== "Blaze";
+    return {
+      place: this.place, orders: this.guest ? [] : this.errands(), groups: this.guest || !this.groupQuests?.children.size ? null : dumpObj(this.groupQuests),
+      companions: [1, 2, 3].map((i) => toNumber(session.player.get(`Fellows.Companions.id${i}`) || -1)).filter((i) => i > 0),
+      delays: this.delays(), scene: away ? this.lastScene : null, main: session.mainIndex,
+    };
+  }
+
+  private sayWill(): void {
+    if (!this.company) return;
+    const will = this.will();
+    // What only runs down is not news.
+    const news = JSON.stringify({ ...will, orders: will.orders.map(([who, { left: _, ...order }]) => [who, order]), delays: will.delays.map(([quest]) => quest) });
+    if (news === this.lastWill) return;
+    this.lastWill = news;
+    this.link.tell("all", "will", will);
+  }
+
+  /** Whoever is there, or else the host. */
+  private goesOn(place: string, but = 0): boolean {
+    const left = this.link.players.filter((p) => p.id !== but);
+    const there = left.filter((p) => p.place === place && place).map((p) => p.id);
+    const heir = there.length ? Math.min(...there) : left.some((p) => p.id === this.link.host) ? this.link.host : Math.min(...left.map((p) => p.id));
+    return heir === this.link.id;
+  }
+
+  private inheritFromGone(): void {
+    for (const id of new Set([...this.wills.keys(), ...this.met])) {
+      if (this.link.player(id)) continue;
+      const will = this.wills.get(id);
+      this.wills.delete(id);
+      this.met.delete(id);
+      if (!will) continue;
+      // Their place is run by one of those there from now on, with what its people were at.
+      if (will.place === this.place && this.place) this.handover ??= { place: this.place, people: {}, orders: will.orders, groups: will.groups };
+      if (this.goesOn(will.place)) this.inherit(will);
+    }
+    for (const { id } of this.link.others) {
+      if (this.met.has(id)) continue;
+      this.met.add(id);
+      this.lastWill = ""; // someone new has not heard it yet
+    }
+  }
+
+  private readonly met = new Set<number>();
+
+  private inherit({ place, delays, scene, main, companions }: Will): void {
+    const { game } = this;
+    const { session } = game;
+    this.takeCompanions(companions);
+    if (!delays.length && !scene) return;
+    game.showMessage("The story goes on with you.", true);
+    if (scene) {
+      if (main !== session.mainIndex && session.characters[main]) {
+        session.setMain(main);
+        session.vm.globals.set("pchar", session.player);
+      }
+      session.events?.run("DoQuestReloadToLocation", [scene.place, scene.group, scene.locator, scene.quest]);
+    } else if (place !== this.place && game.locationIds.some((id) => id.toLowerCase() === place)) this.goTo({ place, group: "reload", locator: "" });
+    for (const [quest, left] of delays) session.events?.run("LAi_QuestDelay", [quest, Math.max(0, left) + INHERIT_SECONDS]);
+  }
+
+  /** The story's ships have to sail with someone: with whoever goes on for the one who is gone. */
+  private takeCompanions(indexes: number[]): void {
+    const { vm, player, characters } = this.game.session;
+    for (const index of indexes) {
+      const who = characters[index];
+      if (!who || (who.has("chr_ai.hp") && toNumber(who.get("chr_ai.hp")) <= 0)) continue;
+      vm.call("SetCompanionIndex", [player, -1, index]);
+      this.game.showMessage(`${who.get("name")} ${who.get("lastname")} sails with you now.`, true);
+    }
+  }
+
+  /** A hidden page stands still: whoever is here goes on with what is due. */
+  private handDelays(): void {
+    if (!this.mates || !this.delays().length || this.game.status.dialog) return;
+    this.link.tell("place", "inherit", { ...this.will(), scene: null, companions: [] });
+    (this.game.session.vm.globals.get("lai_questdelays") as Obj).clear();
+  }
+
+  private taking = false;
+  /**
+   * Something of the story is due here in a place another game runs, which would not carry out what it asks of people. True
+   * while this game waits to have the place.
+   */
+  holdsStory(): boolean {
+    if (this.stopped || !this.guest || !this.delays().some(([, left]) => left <= INHERIT_SECONDS)) return false;
+    if (!this.taking) {
+      this.taking = true;
+      void this.take().then((ok) => (ok ? undefined : new Promise((r) => setTimeout(r, 250)))).finally(() => (this.taking = false));
+    }
+    return true;
+  }
+
+  /** The last quest of all is done: everyone sees how it ends. */
+  finale(): void {
+    if (!this.ended) this.link.tell("all", "finale");
+    this.ended = true;
+  }
+
+  private ended = false;
+  private endDue = false;
+
+  // ---- What the story puts away and gives back
+
+  /** Nothing the quest that is running gives goes to the others: the script puts the old purse over it at once. */
+  private unshared = false;
+
+  /**
+   * QuestComplete, where a player's ship and purse are put away and where they come back. Whoever gets the story that far
+   * without having had theirs put away keeps what they have, and the one it belongs to has it back.
+   */
+  private withBelongings(quest: string, call: () => Value | void): Value | void {
+    const { player } = this.game.session;
+    if (PUT_AWAY.has(quest)) {
+      const back = call();
+      player.set(STASH, 1);
+      return back;
+    }
+    if (!GIVEN_BACK.has(quest)) return call();
+    if (player.has(STASH) || !this.company) {
+      this.unshared = true;
+      const back = call();
+      this.unshared = false;
+      player.path("Temp")?.children.delete("stash");
+      return back;
+    }
+    const kept = storage(this.game);
+    const [ship, stored, money] = [dumpObj(player.child("Ship")), kept && dumpObj(kept.child("Ship")), toNumber(player.get("Money"))];
+    this.unshared = true;
+    try {
+      return call();
+    } finally {
+      this.unshared = false;
+      restoreObj(player.child("Ship"), ship);
+      if (kept && stored) restoreObj(kept.child("Ship"), stored);
+      player.set("Money", money);
+      this.link.tell("all", "belongings", quest);
+    }
+  }
+
+  private belongings = "";
+  /** Once ashore, as a ship under sail cannot be changed for another. */
+  private takeBelongings(): void {
+    const { game, belongings } = this;
+    const { vm, player } = game.session;
+    if (!belongings || !game.mesh || game.boarding || player.get("id") !== "Blaze") return;
+    this.belongings = "";
+    const port = GIVEN_BACK.get(belongings);
+    const kept = storage(game);
+    if (!port || !kept || !player.has(STASH)) return;
+    player.set("Ship.Type", toNumber(vm.defines.get("ship_notused") ?? 0));
+    vm.call("ExchangeCharacterShip", [player, kept]);
+    if (belongings === "story_blazeleavesdanielleroom") {
+      if (player.has("tempmoney")) player.set("Money", toNumber(player.get("tempmoney")));
+      for (const i of [1, 2, 3]) {
+        const index = toNumber(player.get(`Temp.Companion.idx${i}`));
+        if (index > 0) vm.call("SetCompanionIndex", [player, i, index]);
+      }
+      player.path("Temp")?.children.delete("companion");
+    }
+    player.path("Temp")?.children.delete("stash");
+    vm.call("SetCharacterShipLocation", [player, port]);
+    game.showMessage(`Your ship is yours again. She lies in ${game.placeName(port)}.`);
+  }
+
   // ---- Bodies
+
+  /** Blaze lying there while a friend is Danielle: in this game he is the player, so a sheet of his own stands for him. */
+  private readonly standIns = new Map<string, PersonDef>();
 
   private keyOf(person: Person): string {
     const { game } = this;
+    for (const [key, def] of this.standIns) if (def === person.def) return key;
     if (person.def.id.startsWith("boarder_")) return `b${person.def.locator}`;
     const index = person.sheet ? game.session.characters.indexOf(person.sheet) : -1;
     return index >= 0 ? `c${index}` : `d${game.peopleDefs.indexOf(person.def)}`;
@@ -456,7 +795,17 @@ export class Together {
       try {
         let def: PersonDef | undefined;
         if (key.startsWith("d")) def = game.peopleDefs[Number(key.slice(1))];
-        else {
+        else if (saved && key.startsWith("c") && characters[Number(key.slice(1))]?.get("id") === "Blaze") {
+          def = this.standIns.get(key);
+          if (!def) {
+            const sheet = new Obj();
+            restoreObj(sheet, saved);
+            def = game.fantomDef(sheet, game.location?.id ?? "");
+            game.sheets.set(def, sheet);
+            game.fantomDefs.push(def);
+            this.standIns.set(key, def);
+          }
+        } else {
           const sheet = characters[Number(key.slice(1))];
           def = game.peopleDefs.find((d) => game.sheets.get(d) === sheet) ?? game.fantomDefs.find((d) => game.sheets.get(d) === sheet);
           if (sheet && saved && !game.peopleDefs.some((d) => game.sheets.get(d) === sheet)) {
@@ -481,6 +830,8 @@ export class Together {
         if (!person || this.place !== place || !this.guest || game.people.some((p) => p.def === def)) continue;
         game.people.push(person);
         game.bindPerson(person);
+      } catch (e) {
+        console.warn(key, e); // the others are still to come, and this one is asked for again
       } finally {
         this.loading.delete(key);
       }
@@ -546,7 +897,7 @@ export class Together {
     const flags = (game.bladeDrawn ? BLADE_OUT : 0) | (fighter.blocking ? BLOCKING : 0) | (game.pistolOut ? GUN_OUT : 0) | (this.downFor > 0 ? DOWN : 0);
     return {
       body: this.bodyState(player.pos, player.bodyYaw, character, fighter.hp, flags),
-      max: fighter.maxHp, blade: session.player.get("equip.blade"), gun: session.player.get("equip.gun"), seat: game.seat,
+      max: fighter.maxHp, blade: session.player.get("equip.blade"), gun: session.player.get("equip.gun"), seat: game.seat, camera: game.sceneCamera,
     };
   }
 
@@ -570,7 +921,7 @@ export class Together {
     avatar.character.setSlot("gun", state.body[9] & GUN_OUT ? "Gun_Hand" : "Gun_Belt");
     this.targets.set(avatar, state.body);
     this.arm(avatar, state);
-    this.followSeat(avatar, state.seat);
+    this.followSeat(avatar, state);
   }
 
   private readonly armed = new WeakMap<Avatar, { blade: string; gun: string }>();
@@ -612,6 +963,7 @@ export class Together {
   private dropAvatar(id: number): void {
     const avatar = this.avatars.get(id);
     if (!avatar) return;
+    if (this.seated?.by === id) this.standUp(); // nobody is left to let them out of it
     this.avatars.delete(id);
     this.targets.delete(avatar);
     avatar.character.group.removeFromParent();
@@ -623,35 +975,71 @@ export class Together {
 
   // ---- Seated together, and hidden together
 
-  private seated: { by: number; pos: Vec3; yaw: number } | null = null;
+  /** hidden: in a hiding place, which nobody walks out of before the scene lets them all go. */
+  private seated: { by: number; pos: Vec3; yaw: number; hidden: boolean } | null = null;
   private readonly seatOf = new Map<number, string>();
-  /** What someone nearby is being told: for whoever wants to show it. */
-  onHeard: (speaker: string, text: string) => void = () => {};
-  private lastHeard = "";
 
   /** A scene has put a friend in a chair, or in hiding: whoever is in the same room sits or hides with them. */
-  private followSeat(leader: Avatar, seat: MyState["seat"]): void {
+  private followSeat(leader: Avatar, { seat, camera }: MyState): void {
     const { game } = this;
     const id = leader.remote;
+    const hiding = !!seat && seat.group !== "sit";
+    if (this.seated?.by === id && this.seated.hidden) {
+      const [x, y, z] = this.targets.get(leader)!;
+      game.friendCamera = hiding && camera ? { eye: camera, at: { x, y, z } } : null;
+    }
     const key = seat ? `${seat.group}:${seat.locator}` : "";
     if ((this.seatOf.get(id) ?? "") === key) return;
     if (!seat) {
       this.seatOf.set(id, key);
-      if (this.seated?.by === id) this.standUp();
+      if (this.seated?.by !== id) return;
+      if (this.seated.hidden) {
+        // Out of hiding to where the scene has put the friend, not down from the loft on one's own.
+        const [x, y, z, yaw] = this.targets.get(leader)!;
+        this.seated.pos = this.spotBy({ x, y, z }, yaw, this.turnAfter(id));
+      }
+      this.standUp();
       return;
     }
-    if (this.downFor > 0 || game.status.dialog || game.groups.alarmActive) return; // later, if the friend still sits then
+    if (this.downFor > 0 || (game.status.dialog && !this.sharing) || (game.groups.alarmActive && !hiding)) return; // later, if the friend still sits then
     this.seatOf.set(id, key);
     if (game.seat || this.seated) return;
-    if (game.player.fighting) game.toggleFight(); // blades away at the table
+    game.sheathe(); // blades away at the table
     const [x, y, z, yaw] = this.targets.get(leader)!;
     // Everyone takes the next one along, so that no two take the same.
-    const turn = this.link.others.filter((p) => p.place === this.place && p.id !== id && p.id < this.link.id).length;
+    const turn = this.turnAfter(id);
     const bodies = [...game.people.filter((p) => !p.dead).map((p) => p.pos), { x, y, z }];
     const free = game.seats.filter((s) => !bodies.some((b) => Math.hypot(b.x - s.x, b.z - s.z) < 0.5)).sort((a, b) => Math.hypot(a.x - x, a.z - z) - Math.hypot(b.x - x, b.z - z));
     const chair = seat.group === "sit" ? free[turn] : undefined;
-    const side = (turn % 2 ? -0.75 : 0.75) * (1 + Math.floor(turn / 2));
-    this.seated = chair ? { by: id, pos: chair, yaw: chair.yaw } : { by: id, pos: { x: x + Math.cos(yaw) * side, y, z: z - Math.sin(yaw) * side }, yaw };
+    this.seated = chair ? { by: id, pos: chair, yaw: chair.yaw, hidden: false } : { by: id, pos: this.spotBy({ x, y, z }, yaw, turn), yaw, hidden: hiding };
+    if (hiding && camera) game.friendCamera = { eye: camera, at: { x, y, z } };
+  }
+
+  /**
+   * A place of one's own by a friend: on the floor they are on, and clear of whoever else is there. Every game goes down
+   * the same list, each player taking the next, so no two of them get the same.
+   */
+  private spotBy(friend: Vec3, yaw: number, turn: number): Vec3 {
+    const { people, mesh } = this.game;
+    const taken = people.filter((p) => !p.dead && Math.abs(p.pos.y - friend.y) < 1.5).map((p) => p.pos);
+    const spots: Vec3[] = [];
+    for (const away of [SPOT_APART, SPOT_APART * 2]) for (const angle of ROUND) spots.push({ x: friend.x + Math.sin(yaw + angle) * away, y: friend.y, z: friend.z + Math.cos(yaw + angle) * away });
+    const clear = (spot: Vec3, others: Vec3[]) => others.every((o) => Math.hypot(o.x - spot.x, o.z - spot.z) >= SPOT_ROOM);
+    const floor = (spot: Vec3) => {
+      const at = mesh?.nearestPoint(spot);
+      return !!at && Math.hypot(at.x - spot.x, at.z - spot.z) < 0.1 && Math.abs(at.y - spot.y) < 0.5;
+    };
+    const choose = (fits: (spot: Vec3) => boolean) => {
+      const own: Vec3[] = [];
+      for (const spot of spots) if (fits(spot) && clear(spot, own)) own.push(spot);
+      return own[turn];
+    };
+    return choose((s) => clear(s, taken) && floor(s)) ?? choose((s) => clear(s, taken)) ?? spots[turn];
+  }
+
+  /** How many of those here come before this player when each takes a place by a friend. */
+  private turnAfter(id: number): number {
+    return this.link.others.filter((p) => p.place === this.place && p.id !== id && p.id < this.link.id).length;
   }
 
   /** Every frame: held in the seat. Walking off is allowed. */
@@ -659,7 +1047,7 @@ export class Together {
     const { seated, game } = this;
     if (!seated) return false;
     const { forward, backward, left, right } = game.input;
-    if (forward || backward || left || right || this.downFor > 0 || game.player.fighting) {
+    if ((!seated.hidden && (forward || backward || left || right)) || this.downFor > 0 || (!seated.hidden && game.player.fighting)) {
       this.standUp();
       return false;
     }
@@ -671,16 +1059,223 @@ export class Together {
   private standUp(): void {
     const { game, seated } = this;
     this.seated = null;
+    game.friendCamera = null;
     if (seated && game.mesh) game.player.place(game.mesh, game.mesh.nearestPoint(seated.pos), seated.yaw);
   }
 
-  /** The others in the room read what is said to the one who talks. */
+  // ---- Talks everyone is in on
+
+  /** The talk of a friend's game, and the line of it that is on the screen here. */
+  private theirs: { from: number; talk: SharedTalk; shown: SharedTalk["dialog"] | null; line: number; left: boolean; asked: boolean } | null = null;
+  /** The line of this game's own talk the others were last told. */
+  private told: SharedTalk["dialog"] | null = null;
+  private telling = false;
+  private mainTalk = false;
+  private listeners = "";
+  private talks = 0;
+  private lines = 0;
+  private lineOf: SharedTalk["dialog"] | null = null;
+  private picked = { by: 0, said: "" };
+  private pickedAt = 0;
+  /** Whose answer is being carried out. */
+  private answering = 0;
+  private resume: SharedTalk | null = null;
+
+  /** The dialog on the screen is one a friend's game runs. */
+  get sharing(): boolean {
+    return !!this.theirs?.shown && this.game.status.dialog === this.theirs.shown;
+  }
+
+  /** The others in the place are told each line of a talk this game runs, and its end. */
   private shareTalk(): void {
-    const line = this.game.status.dialog;
-    const text = line?.text ?? "";
-    if (text === this.lastHeard) return;
-    this.lastHeard = text;
-    this.link.tell("place", "heard", { speaker: line?.speaker ?? "", text });
+    if (this.sharing) return;
+    const { game } = this;
+    const { dialog } = game.status;
+    if (dialog === this.told && !!dialog === this.telling) return;
+    if (!dialog) {
+      this.told = null;
+      this.telling = false;
+      this.picked = { by: 0, said: "" };
+      this.sync.flush();
+      return this.link.tell("place", "talk", null);
+    }
+    if (!this.telling) {
+      this.talks++;
+      this.mainTalk = false;
+    }
+    if (dialog !== this.lineOf) this.lines++;
+    this.lineOf = this.told = dialog;
+    this.telling = true;
+    const { person, node, quest } = game.talkState;
+    // Once of the main quest, always: it can come to it only in the middle.
+    this.mainTalk ||= dialog.links.some((l) => /^story_/i.test(l.go)) || (person?.sheet ? game.awaited(person.sheet) : false) || (!game.talkNow.asked && game.storyTalk(person, quest));
+    const talk: SharedTalk = { talk: this.talks, line: this.lines, dialog, main: this.mainTalk, ...game.talkNow, ...this.picked, person: person ? this.keyOf(person) : "", node, quest };
+    this.link.tell("place", "talk", talk);
+  }
+
+  private hearTalk(from: number, talk: SharedTalk | null): void {
+    const { theirs } = this;
+    if (!talk) return void (theirs?.from === from && this.talkOver());
+    const same = theirs?.from === from && theirs.talk.talk === talk.talk;
+    this.theirs = same ? { ...theirs, talk } : { from, talk, shown: null, line: 0, left: false, asked: false };
+    if (!same && theirs?.shown && this.game.status.dialog === theirs.shown) this.game.status.dialog = null;
+    this.joinTalk();
+  }
+
+  /** Into the friend's talk, as soon as nothing else is going on here. */
+  private joinTalk(): void {
+    const { theirs, game } = this;
+    if (!theirs) return;
+    const { talk, from, left } = theirs;
+    const free = !game.loading && !(this.downFor > 0) && !game.shops?.ui.open && (!game.status.dialog || this.sharing) && !game.talkStarting;
+    const speaker = this.avatars.get(from);
+    const near = !!speaker && Math.hypot(speaker.pos.x - game.player.pos.x, speaker.pos.y - game.player.pos.y, speaker.pos.z - game.player.pos.z) < EARSHOT;
+    const joins = !left && free && (!!theirs.shown || theirs.asked || (talk.main && (near || !talk.asked)));
+    this.offered = !joins && near && free;
+    if (!joins || theirs.line === talk.line) return;
+    if (!theirs.shown) {
+      game.sheathe();
+      if (talk.greeting) game.greet(talk.greeting);
+    } else if (talk.by !== this.link.id) this.answered(talk.by, talk.said);
+    theirs.line = talk.line;
+    theirs.shown = talk.dialog;
+    game.status.dialog = talk.dialog;
+  }
+
+  private offered = false;
+
+  /** E at the box of a friend's talk. After leaving one, whatever else is at hand comes first. */
+  joinOffer(other: boolean): boolean {
+    const { theirs } = this;
+    if (!theirs || !this.offered || (theirs.left && other)) return false;
+    Object.assign(theirs, { left: false, asked: true, shown: null, line: 0 });
+    this.joinTalk();
+    return true;
+  }
+
+  /** Everyone sees who said what. */
+  private answered(by: number, said: string): void {
+    this.pickedAt = performance.now();
+    const who = this.link.player(by)?.name;
+    if (who && said) this.game.showMessage(`${who}: ${said}`);
+  }
+
+  private talkOver(): void {
+    const { sharing } = this;
+    this.theirs = null;
+    this.offered = false;
+    if (sharing) this.game.status.dialog = null;
+  }
+
+  /** An answer picked here. True if this game is the one to carry it out. */
+  mayAnswer(index: number): boolean {
+    if (performance.now() - this.pickedAt < ANSWER_PAUSE_MS) return false;
+    const { dialog } = this.game.status;
+    if (!this.sharing) {
+      this.picked = { by: this.link.id, said: dialog?.links[index]?.text ?? "" };
+      return true;
+    }
+    const { player } = this.game.session;
+    this.link.tell(this.theirs!.from, "answer", { line: this.theirs!.line, index, own: player.get("id") === "Blaze" ? dumpOwn(player) : undefined });
+    return false;
+  }
+
+  /** Esc in a friend's talk: this player has heard enough, and the others go on. With nothing to answer, it is over for all. */
+  leaveTalk(): boolean {
+    if (!this.sharing) return false;
+    const { theirs, game } = this;
+    if (!game.status.dialog!.links.length) this.link.tell(theirs!.from, "answer", { line: theirs!.line, index: -1 });
+    theirs!.left = true;
+    game.status.dialog = null;
+    return true;
+  }
+
+  /** Rewards of an answer another player gave, for this one too once their own sheet is back. */
+  private owed: [string, (number | string)[]][] = [];
+
+  /**
+   * An answer is about whoever gives it: their purse pays, their skill is tried, their things are asked for. So their sheet
+   * stands in for this player's while it is carried out, and goes back to them as it has become.
+   */
+  private as(from: number, own: Record<string, SavedObj>, work: () => void): void {
+    const { player } = this.game.session;
+    const mine = dumpOwn(player);
+    const hp = toNumber(player.get("chr_ai.hp"));
+    restoreOwn(player, own);
+    this.owed = [];
+    let theirs = own;
+    let healed = false;
+    try {
+      work();
+    } finally {
+      theirs = dumpOwn(player);
+      healed = toNumber(player.get("chr_ai.hp")) > hp;
+      restoreOwn(player, mine);
+      if (healed) player.set("chr_ai.hp", hp);
+      const changed = Object.fromEntries(Object.entries(theirs).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(own[key])));
+      this.link.tell(from, "own", { own: changed, healed });
+      for (const [name, rest] of this.owed.splice(0)) this.receive(name, rest);
+    }
+  }
+
+  /** A reward another's game gave: here without passing it on. */
+  private receive(name: string, rest: (number | string)[]): void {
+    const { session } = this.game;
+    if (name === "arms") {
+      const [arm, group, on] = rest;
+      return this.hearArms({ name: String(arm), group: String(group), on: !!on });
+    }
+    const was = this.unshared;
+    this.unshared = true;
+    session.events?.run(name, [session.player, ...rest]);
+    this.unshared = was;
+  }
+
+  /** To everyone, but not twice to the one whose sheet it has just been put on. */
+  private tellReward(name: string, rest: (number | string)[]): void {
+    if (!this.answering) return this.link.tell("all", "reward", { name, rest });
+    this.owed.push([name, rest]);
+    for (const p of this.link.others) if (p.id !== this.answering) this.link.tell(p.id, "reward", { name, rest });
+  }
+
+  private hearAnswer(from: number, { line, index, own }: { line: number; index: number; own?: Record<string, SavedObj> }): void {
+    const { game } = this;
+    const { dialog } = game.status;
+    if (!dialog || this.sharing || dialog !== this.lineOf || line !== this.lines) return; // someone was quicker
+    if (index < 0) return dialog.links.length ? undefined : game.closeDialog();
+    if (!dialog.links[index]) return;
+    this.picked = { by: from, said: dialog.links[index].text };
+    this.answered(from, this.picked.said);
+    this.answering = from;
+    try {
+      if (own && game.session.player.get("id") === "Blaze") this.as(from, own, () => game.chooseAnswer(index, from));
+      else {
+        this.answering = 0;
+        game.chooseAnswer(index, from);
+      }
+    } finally {
+      this.answering = 0;
+    }
+    this.shareTalk();
+  }
+
+  /** The player whose game ran the talk is gone: whoever runs the place now goes on with it. */
+  private talkerGone(): void {
+    const { theirs } = this;
+    if (!theirs) return;
+    const talker = this.link.player(theirs.from);
+    if (talker?.place === this.place) return;
+    if (!talker && this.goesOn(this.place) && (this.sharing || theirs.talk.main || theirs.talk.quest)) this.resume = theirs.talk;
+    this.talkOver();
+  }
+
+  private resumeTalk(): void {
+    const { resume, game } = this;
+    if (!resume || this.guest || game.status.dialog || game.talkStarting) return;
+    this.resume = null;
+    const person = resume.person ? game.people.find((p) => this.keyOf(p) === resume.person) ?? null : null;
+    if (resume.person && !person) return void (resume.quest && game.session.events?.run("LAi_QuestDelay", [resume.quest, INHERIT_SECONDS]));
+    void game.resumeTalk(person, resume.node, resume.quest).catch((e) => console.warn(e));
   }
 
   // ---- Blows
@@ -769,7 +1364,35 @@ export class Together {
     const friend = this.fallen;
     if (friend) return this.helping > 0 ? `Helping ${friend.def.name} up: ${Math.max(0, this.link.rules.reviveSeconds - this.helping).toFixed(0)} s` : `Hold E to help ${friend.def.name} up`;
     if (this.invitation) return `The story goes on with ${this.link.player(this.invitation.from)?.name ?? "a friend"} in ${this.game.placeName(this.invitation.scene.place)}. Y: join (${Math.ceil(this.invitation.left)} s)`;
+    // After leaving a talk, whatever else E would do here is what it says.
+    if (this.offered && !(this.theirs!.left && this.game.status.prompt)) return `E  Join ${this.link.player(this.theirs!.from)?.name ?? "a friend"}'s talk with ${this.theirs!.talk.dialog.speaker}`;
     return "";
+  }
+
+  /** The friends on a map: where they stand if it is of their place, else the mark they are behind. */
+  friendsOn(id: string): MapFriend[] {
+    const { game } = this;
+    const at = id.toLowerCase();
+    return this.link.others.flatMap((p): MapFriend[] => {
+      if (!p.place) return []; // between two places
+      const friend = { name: p.name, colour: COLOUR_CODES[p.colour], where: this.whereabouts(p) };
+      const island = p.place.startsWith("sea:") && !p.place.startsWith("sea:@") ? p.place.slice(4).split("#")[0] : "";
+      const afloat = p.place === "map" || p.place.startsWith("sea:") || p.place.startsWith("deck:");
+      if (p.spot && (p.place === at || (island && at === islandKey(island)))) return [{ ...friend, spot: p.spot }];
+      if (afloat) return [at === WORLD && p.chart ? { ...friend, spot: p.chart } : friend];
+      return [{ ...friend, door: game.mapDoorTo(id, p.place) ?? undefined }];
+    });
+  }
+
+  private whereabouts(p: PlayerInfo): string {
+    if (p.battle) return "in battle";
+    return p.place === "map" ? "at sea" : p.place.startsWith("sea:") ? "at sea" : p.place.startsWith("deck:") ? "boarding a ship" : this.game.placeName(p.place);
+  }
+
+  /** What is being said in a friend's talk near here, whether this player is in it or not. */
+  get heard(): string {
+    const { theirs } = this;
+    return theirs ? `${theirs.talk.dialog.speaker}: ${theirs.talk.dialog.text}` : "";
   }
 
   private hearArms({ name, group, on }: { name: string; group: string; on: boolean }): void {
@@ -805,12 +1428,13 @@ export class Together {
     const { vm } = game.session;
     const mine = () => game.coop === this && !this.stopped;
     game.session.around = (work) => (mine() ? this.inStory(work) : work());
-    for (const name of ["QuestComplete", "BothQuestComplete"]) around(vm, name, (_, call) => (mine() ? this.inStory(call) : call()));
+    around(vm, "QuestComplete", ([quest], call) => (mine() ? this.inStory(() => this.withBelongings(toText(quest).toLowerCase(), call)) : call()));
+    around(vm, "BothQuestComplete", (_, call) => (mine() ? this.inStory(call) : call()));
     around(vm, "QuestsCheck", (_, call) => (mine() && this.company ? this.questsCheck() : call()));
     let giving = false;
     for (const name of REWARDS) {
       around(vm, name, (args, call) => {
-        if (giving || !mine() || !this.storyDepth || !this.link.rules.sharedRewards || args[0] !== game.session.player) return call();
+        if (giving || this.unshared || !mine() || !this.storyDepth || !this.link.rules.sharedRewards || args[0] !== game.session.player) return call();
         giving = true; // one of these calls another: the outermost says it all
         try {
           return call();
@@ -818,7 +1442,7 @@ export class Together {
           giving = false;
           const rest = args.slice(1).map((v) => (typeof v === "number" ? v : toText(v)));
           // What the one who talks pays, they pay alone.
-          if (!(name === "AddMoneyToCharacter" && toNumber(args[1]) < 0)) this.link.tell("all", "reward", { name, rest });
+          if (!(name === "AddMoneyToCharacter" && toNumber(args[1]) < 0)) this.tellReward(name, rest);
         }
       });
     }
@@ -828,6 +1452,7 @@ export class Together {
         const back = call();
         if (mine() && this.storyDepth && args[0] === game.session.player) {
           const on = name === "EnableEquip" && toNumber(args[2]) !== 0;
+          if (this.answering) this.owed.push(["arms", [name, toText(args[1]), on ? 1 : 0]]);
           this.link.tell(on ? "all" : "place", "arms", { name, group: toText(args[1]), on });
         }
         return back;
@@ -847,12 +1472,35 @@ export class Together {
       if (who) vm.call("AddPassenger", [args[0], who, 0]);
       return -1;
     });
-    around(vm, "DoQuestReloadToLocation", ([location, group, locator], call) => {
-      if (mine()) {
-        this.scene({ place: toText(location), group: toText(group), locator: toText(locator) });
-        this.leading = toText(location).toLowerCase();
-      }
+    // A ship that joins, joins the player who asked for her.
+    around(vm, "SetCompanionIndex", (args, call) => {
+      if (!mine() || !this.answering || args[0] !== game.session.player || toNumber(args[2]) < 0) return call();
+      this.link.tell(this.answering, "recruit", toNumber(args[2]));
+      return args[2];
+    });
+    // With no officers to be had, none is offered for money: they would only come along and do nothing.
+    game.session.withheld = (go) => mine() && !this.link.rules.officers && /^hire$/i.test(go) && /^enc_officer/i.test(game.talkState.person?.sheet?.get("Dialog.Filename") ?? "");
+    for (const name of LAUNCHES) {
+      around(vm, name, (args, call) => {
+        if (!mine() || !this.answering) return call();
+        this.link.tell(this.answering, "launch", { name, args: args.map((a) => (a instanceof Obj ? { who: game.session.characters.indexOf(a) } : toNumber(a))) });
+      });
+    }
+    // Passengers left behind for a chapter come back to whoever had them, whichever player ends it.
+    around(vm, "RestorePassengers", (_, call) => {
+      if (mine() && this.storyDepth) this.link.tell("all", "passengers");
       return call();
+    });
+    around(vm, "DoQuestReloadToLocation", ([location, group, locator, quest], call) => {
+      const back = call();
+      if (mine() && toNumber(back ?? 0)) { // it does nothing while another is on its way
+        const scene = { place: toText(location), group: toText(group), locator: toText(locator) };
+        this.scene(scene);
+        this.leading = scene.place.toLowerCase();
+        this.lastScene = { ...scene, quest: toText(quest) };
+        this.sayWill(); // nothing is said while the place loads
+      }
+      return back;
     });
   }
 
@@ -941,10 +1589,26 @@ export class Together {
     const { game } = this;
     if (this.fleet.hear(from, kind, data)) return;
     switch (kind) {
-      case "heard": {
-        const { speaker, text } = data as { speaker: string; text: string };
-        if (!game.status.dialog) this.onHeard(speaker, text);
+      case "talk":
+        if (this.link.player(from)?.place === this.place) this.hearTalk(from, data as SharedTalk | null);
         return;
+      case "answer":
+        return this.hearAnswer(from, data as { line: number; index: number });
+      case "own": {
+        const { own, healed } = data as { own: Record<string, SavedObj>; healed: boolean };
+        restoreOwn(game.session.player, own);
+        if (healed) game.session.player.set("chr_ai.hp", game.session.player.get("chr_ai.hp_max") || "40");
+        return;
+      }
+      case "recruit":
+        return this.takeCompanions([data as number]);
+      case "launch": {
+        // The answer was this player's, so what it opens is theirs too.
+        const { name, args } = data as { name: string; args: (number | { who: number })[] };
+        if (!LAUNCHES.includes(name)) return;
+        this.talkOver();
+        game.session.vm.call(name, args.map((a) => (typeof a === "number" ? a : game.session.characters[a.who])));
+        return void game.openPendingShop();
       }
       case "date":
         if ((data as number) > game.minutes + DATE_SLACK && !game.loading && !game.status.dialog) game.passTime(data as number);
@@ -993,7 +1657,23 @@ export class Together {
         return;
       }
       case "hand":
-        return this.link.tell(from, "handover", this.handOver());
+        this.sync.flush(); // ahead of it: whoever they turn to next has to know what was said here
+        this.link.tell(from, "handover", this.handOver());
+        return this.handedOver();
+      case "will":
+        return void this.wills.set(from, data as Will);
+      case "inherit":
+        if (this.goesOn(this.place, from)) this.inherit(data as Will);
+        return;
+      case "finale":
+        this.ended = this.endDue = true;
+        return;
+      case "belongings":
+        this.belongings = data as string;
+        return;
+      case "passengers":
+        if (game.session.player.has("Fellows.Old")) game.session.vm.call("__alone_restorepassengers", ["Blaze"]);
+        return;
       case "handover":
         this.handover = data as Handover;
         if (!this.guest) this.takeOver();
@@ -1002,8 +1682,11 @@ export class Together {
         const { key, damage, killed } = data as { key: string; damage: number; killed: boolean };
         const person = game.people.find((p) => this.keyOf(p) === key);
         if (this.guest || !person || person.dead) return;
+        const by = this.avatars.get(from) ?? null;
         person.fighter.hp = killed ? 0 : Math.max(0, person.fighter.hp - damage);
-        game.hurt(person, person.fighter.hp <= 0, this.avatars.get(from) ?? null);
+        game.hurt(person, person.fighter.hp <= 0, by);
+        // At peace until now: after the one who struck, and not a friend who happens to stand nearer.
+        if (by && !person.dead && !person.hostile && !person.foe && person.armed) Object.assign(person, { foe: by, hostile: true, pickIn: 8 });
         return;
       }
       case "struck": {
@@ -1044,7 +1727,7 @@ export class Together {
       case "scene": {
         const scene = data as Scene;
         if (this.link.player(from)?.place === this.place && this.place) void this.followScene(from, scene);
-        else this.invitation = { scene, from, left: this.link.rules.gatherSeconds };
+        else this.invitation = { scene, from, left: this.link.rules.gatherSeconds, begun: false };
       }
     }
   }
@@ -1054,20 +1737,36 @@ export class Together {
   update(dt: number): void {
     if (this.stopped) return;
     const { clocks, game } = this;
+    // By the wall's clock: a frame counts for so much at most, and on a slow page the others would hear of things late.
+    const now = performance.now();
+    const passed = Math.min(1, (now - this.updated) / 1000);
+    this.updated = now;
     if (this.invitation && (this.invitation.left -= dt) <= 0) this.invitation = null;
-    if ((clocks.here -= dt) <= 0) {
+    if ((clocks.here -= passed) <= 0 || this.busy !== this.saidBusy) { // at once: a friend may be asking for the place
       clocks.here = HERE_SECONDS / 4;
       this.sayHere();
     }
-    if ((clocks.story -= dt) <= 0) {
+    if ((clocks.story -= passed) <= 0) {
       clocks.story = STORY_SECONDS;
       this.sync.flush();
     }
-    if ((clocks.date -= dt) <= 0 && this.company) {
+    if ((clocks.date -= passed) <= 0 && this.company) {
       clocks.date = DATE_SECONDS;
       this.link.tell("all", "date", Math.floor(game.minutes));
     }
-    if (!this.company || game.loading || !this.place) return;
+    if (this.endDue && !game.loading && !game.over) {
+      this.endDue = false;
+      game.session.events?.run("QuestComplete", [LAST_QUEST]);
+    }
+    if (game.loading || !this.place) return;
+    this.takeBelongings();
+    this.saver.update();
+    this.resumeTalk();
+    if (!this.company) return;
+    if ((clocks.will -= passed) <= 0) {
+      clocks.will = WILL_SECONDS;
+      this.sayWill();
+    }
     this.updateDown(dt);
     this.fleet.update(dt);
     for (const avatar of this.avatars.values()) {
@@ -1077,11 +1776,12 @@ export class Together {
     }
     if (!this.mates) return;
     this.shareTalk();
-    if ((clocks.self -= dt) <= 0) {
+    this.joinTalk();
+    if ((clocks.self -= passed) <= 0) {
       clocks.self = SELF_SECONDS;
       if (game.mesh) this.link.tell("place", "me", this.myState());
     }
-    if (!this.guest && (clocks.cast -= dt) <= 0) {
+    if (!this.guest && (clocks.cast -= passed) <= 0) {
       clocks.cast = CAST_SECONDS;
       if (game.mesh) this.link.tell("place", "cast", { place: this.place, people: this.castState(), alarm: game.groups.alarmActive });
     }

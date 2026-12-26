@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { createReadStream, existsSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { defineConfig, type Plugin } from "vite";
+import { serveCheckpoints } from "./server/checkpoints";
+import { attachLobbies } from "./server/sockets";
 
 /** The retail install, read only. Override with POTC_GAME_DIR. */
 export const GAME_DIR =
@@ -94,8 +96,21 @@ function gameFiles(): Plugin {
   };
 }
 
+/**
+ * Lobbies on the dev server too, so New Game can open one however the game was started. It answers this computer alone;
+ * `npm run together`, which brings its own, is the one the others at home can reach.
+ */
+function lobbies(): Plugin {
+  return { name: "potc-lobbies", configureServer: (server) => void (server.httpServer && attachLobbies(server.httpServer as Parameters<typeof attachLobbies>[0], [])) };
+}
+
+/** The states of the main quest the side-by-side runs have saved, for a lobby to begin from. */
+function checkpoints(): Plugin {
+  return { name: "potc-checkpoints", configureServer: (server) => void server.middlewares.use("/checkpoints/", serveCheckpoints(path.join(import.meta.dirname, "sbs-checkpoints"))) };
+}
+
 export default defineConfig({
-  plugins: [gameFiles()],
+  plugins: [gameFiles(), lobbies(), checkpoints()],
   // Without these Vite reads every page of every side-by-side session at start, and answers nothing until it is done.
   optimizeDeps: { entries: ["index.html"] },
   server: {

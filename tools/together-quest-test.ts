@@ -23,7 +23,7 @@ try {
       const { G, until } = window as any;
       const same = (a: unknown) => String(a ?? "").toLowerCase() === npc.toLowerCase();
       const find = () => G.people.find((p: any) => same(p.def.id) || same(p.sheet?.get("id")));
-      await until(() => !G.loading && !G.fade && find(), 5000);
+      await until(() => !G.loading && !G.fade && !G.status.dialog && !G.coop.theirs && find(), 5000); // the friend's talk is over here too
       const person = find();
       if (!person) return { missing: true, people: G.people.length };
       const { guest } = G.coop;
@@ -42,7 +42,7 @@ try {
     }, [npc, node]);
     const heard = await friend.evaluate(async (text) => {
       const { until } = window as any;
-      const line = () => document.querySelector("#together-heard")?.textContent ?? "";
+      const line = () => (window as any).G.coop.heard;
       await until(() => text && line().includes(text), 2500);
       return line();
     }, (opened as any).text ?? "");
@@ -76,7 +76,16 @@ try {
       let differ = await unlike(ann, ben);
       check(`${tag} both games hold the same story`, !differ.length && seen[0].line === seen[1].line, { count: differ.length, differ: differ.slice(0, 6), line: seen[0].line });
       if (stop.npc) {
-        const [a, b] = seen.map((s) => s.npc);
+        let [a, b] = seen.map((s) => s.npc);
+        // Someone on the move is seen a step apart: they have to come together once they stand.
+        for (let i = 0; i < 12 && a && b && Math.hypot(a[0] - b[0], a[1] - b[1]) >= 1.5; i++) {
+          await ann.waitForTimeout(500);
+          [a, b] = await Promise.all(both.map((p) => p.evaluate((npc) => {
+            const same = (x: unknown) => String(x ?? "").toLowerCase() === npc.toLowerCase();
+            const who = (window as any).G.people.find((p: any) => same(p.def.id) || same(p.sheet?.get("id")));
+            return who ? [who.pos.x, who.pos.z] as number[] : null;
+          }, stop.npc!)));
+        }
         check(`${tag} ${stop.npc} is there for both or for neither`, a && b ? Math.hypot(a[0] - b[0], a[1] - b[1]) < 1.5 : !a && !b, { a, b });
         if (a && b) {
           const scene = await playOut(ann); // someone may have come up to her: until that is over nobody else is spoken to

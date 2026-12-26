@@ -44,11 +44,11 @@ export class Hall {
   private nextMember = 1;
   private nextLobby = 1;
 
-  constructor(private readonly rules: Rules = TOGETHER, private readonly now: () => number = Date.now) {}
+  constructor(private readonly rules: Rules = TOGETHER, private readonly now: () => number = Date.now, private readonly addresses: string[] = []) {}
 
   connect(send: (message: FromServer) => void): { id: number; receive: (message: unknown) => void; close: () => void } {
     const id = this.nextMember++;
-    const member: Member = { id, send, lobby: null, info: { id, name: "", colour: "red", place: "", chart: null, busy: false, battle: false, down: false } };
+    const member: Member = { id, send, lobby: null, info: { id, name: "", colour: "red", place: "", chart: null, spot: null, busy: false, battle: false, down: false } };
     this.members.set(id, member);
     send({ t: "hello", id });
     this.sendList(member);
@@ -69,7 +69,7 @@ export class Hall {
   }
 
   private sendList(member: Member): void {
-    member.send({ t: "lobbies", lobbies: this.list(), rules: this.rules });
+    member.send({ t: "lobbies", lobbies: this.list(), rules: this.rules, addresses: this.addresses });
   }
 
   /** Everyone still looking for a lobby sees the list as it changes. */
@@ -118,7 +118,10 @@ export class Hall {
         const { info } = member;
         const from = info.place;
         if (isText(message.place)) info.place = message.place.slice(0, 80);
-        if (message.chart !== undefined) info.chart = message.chart && [message.chart.x, message.chart.z, message.chart.yaw].every(Number.isFinite) ? { x: message.chart.x, z: message.chart.z, yaw: message.chart.yaw } : null;
+        for (const key of ["chart", "spot"] as const) {
+          const at = message[key];
+          if (at !== undefined) info[key] = at && [at.x, at.z, at.yaw].every(Number.isFinite) ? { x: at.x, z: at.z, yaw: at.yaw } : null;
+        }
         for (const key of ["busy", "battle", "down"] as const) if (typeof message[key] === "boolean") info[key] = message[key]!;
         if (info.place !== from) this.settle(lobby);
         return this.playersChanged(lobby);
@@ -189,7 +192,7 @@ export class Hall {
 
   private join(member: Member, lobby: Lobby, name: string): void {
     const taken = new Set(lobby.members.map((m) => m.info.colour));
-    member.info = { id: member.id, name: plainName(name, `Player ${lobby.members.length + 1}`), colour: COLOURS.find((c) => !taken.has(c)) ?? "red", place: "", chart: null, busy: false, battle: false, down: false };
+    member.info = { id: member.id, name: plainName(name, `Player ${lobby.members.length + 1}`), colour: COLOURS.find((c) => !taken.has(c)) ?? "red", place: "", chart: null, spot: null, busy: false, battle: false, down: false };
     member.lobby = lobby;
     lobby.members.push(member);
     member.send({

@@ -165,6 +165,23 @@ const STEPS: [Sign[], string, string, string?][] = [
   [[{ waits: "first_portal" }], "Climb to the statue in the treasure alcove on Khael Roa", "Treasure_Alcove"],
 ];
 
+/** Everyone the story has something with now, by id: a step of theirs is the newest of a quest still open. */
+export function peopleAwaited(story: StoryState): Set<string> {
+  const out = new Set<string>();
+  const next = currentObjective(story).who;
+  if (next) out.add(next.toLowerCase());
+  const known = new Set(STEPS.flatMap(([signs]) => signs.map((s) => (s.book ?? "").toLowerCase())));
+  const newest = new Set<string>();
+  for (const [name, quest] of story.player.path("QuestInfo", false)?.children ?? []) {
+    if (quest.get("Complete") === "1") continue;
+    const record = (quest.get("Text") ?? "").split(",").map((r) => `${name.toLowerCase()}:${r.trim()}`).find((r) => known.has(r));
+    if (record) newest.add(record);
+  }
+  const line = (story.player.get("quest.main_line") ?? "").toLowerCase();
+  for (const [signs, , , who] of STEPS) if (who && signs.some((s) => (s.book && newest.has(s.book.toLowerCase())) || (s.main && s.main.toLowerCase() === line))) out.add(who.toLowerCase());
+  return out;
+}
+
 export function currentObjective(story: StoryState): Objective {
   const lower = (s: string) => s.toLowerCase();
   const quests = story.player.path("quest", false);
